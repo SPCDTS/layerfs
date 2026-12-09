@@ -34,6 +34,19 @@ pub(crate) fn dial(
     let Loopback::Apart(this_host) = loopback else {
         return Ok(url.to_owned());
     };
+    if let Some(hosts) = cloudflare_hosts(url) {
+        let advice = advice(store, &this_host);
+        return match hosts.iter().find(|host| crate::table::postgresql_url::loopback(host)) {
+            None => Ok(url.to_owned()),
+            Some(host) => Err(refuse_cloudflare(
+                spec,
+                Code::Unsupported,
+                &format!(
+                    "its URL names this host's loopback ({host}), which the machine does not share; {advice}"
+                ),
+            )),
+        };
+    }
     let hosts = crate::table::postgresql_url::url_hosts(url).ok_or_else(|| {
         refuse(
             spec,
@@ -73,6 +86,20 @@ pub(crate) fn hint(spec: &Spec, (store, url): (&str, &str), loopback: Loopback) 
     let Loopback::Apart(this_host) = loopback else {
         return None;
     };
+    if let Some(hosts) = cloudflare_hosts(url) {
+        let named = hosts
+            .iter()
+            .any(|host| crate::table::postgresql_url::ip(host).is_none());
+        if !named {
+            return None;
+        }
+        return Some(format!(
+            "if its host is a loopback address on the {} machine {} (a hosts entry can make a name one), the machine does not share this host's loopback; {}",
+            spec.kind.name(),
+            spec.name,
+            advice(store, &this_host)
+        ));
+    }
     if crate::table::postgresql_url::url_hostaddr(url) {
         return None;
     }
@@ -111,5 +138,60 @@ fn refuse(spec: &Spec, code: Code, why: &str) -> MachineError {
             spec.kind.name(),
             spec.name
         ),
+    )
+}
+
+fn refuse_cloudflare(spec: &Spec, code: Code, why: &str) -> MachineError {
+    MachineError::new(
+        code,
+        format!(
+            "the {} machine {} cannot reach the Cloudflare Store's server: {why}",
+            spec.kind.name(),
+            spec.name
+        ),
+    )
+}
+
+fn cloudflare_hosts(url: &str) -> Option<Vec<String>> {
+    let rest = url
+        .strip_prefix("cloudflare+https://")
+        .or_else(|| url.strip_prefix("cloudflare+http://"))?;
+    let mut hosts = Vec::new();
+    let (base, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let authority = base.split('/').next().unwrap_or("");
+    if let Some(host) = extract_http_host(authority) {
+        hosts.push(host);
+    }
+    for pair in query.split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "r2" {
+            let r2_rest = val
+                .strip_prefix("https://")
+                .or_else(|| val.strip_prefix("http://"))
+                .unwrap_or(val);
+            let r2_auth = r2_rest.split('/').next().unwrap_or("");
+            if let Some(host) = extract_http_host(r2_auth) {
+                hosts.push(host);
+            }
+        }
+    }
+    Some(hosts)
+}
+
+fn extract_http_host(authority: &str) -> Option<String> {
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if let Some(v6) = host_port.strip_prefix('[') {
+        return v6.split_once(']').map(|(h, _)| h.to_owned());
+    }
+    Some(
+        host_port
+            .rsplit_once(':')
+            .map_or(host_port, |(h, _)| h)
+            .to_owned(),
     )
 }

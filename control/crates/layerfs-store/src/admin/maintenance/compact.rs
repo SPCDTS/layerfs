@@ -321,6 +321,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
                 Err(error) => Ok(Decision::CannotTell(unanswered(store, op, &error))),
             }
         }
+        StoreRef::Cloudflare { .. } => settled(false, "cloudflare".to_owned(), None),
     }
 }
 
@@ -402,6 +403,14 @@ pub fn compact_with(
         .inspect_err(note_refusal)?;
     let planned = match record.store_ref()? {
         StoreRef::Postgres { .. } => return compact_postgresql(&record, &home, events, store),
+        StoreRef::Cloudflare { .. } => {
+            return Err(refused(
+                "Unsupported",
+                format!(
+                    "Store {store} is a Cloudflare Store whose compaction runs in its Durable Object alarm GC"
+                ),
+            ));
+        }
         reference @ StoreRef::Sqlite { .. } => executor::plan(&home, reference),
     };
     let executor = match (planned, &fenced) {

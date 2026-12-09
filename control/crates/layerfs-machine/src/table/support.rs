@@ -47,6 +47,7 @@ pub struct SupportRow {
     /// this host.
     pub sqlite: Option<CallSite>,
     pub postgresql: PostgresqlSupport,
+    pub cloudflare: PostgresqlSupport,
     pub options: &'static [OptSpec],
     /// The platform and how its Sandboxes run.
     pub description: String,
@@ -58,6 +59,7 @@ pub struct SupportRow {
 pub struct Supports {
     pub sqlite: bool,
     pub postgresql_sandbox: bool,
+    pub cloudflare_sandbox: bool,
     pub reason: Option<&'static str>,
     /// Whether the machine has a worker log to read (layerfs-project#178):
     /// its calls go to a worker and the table refuses it nothing on this
@@ -114,6 +116,7 @@ pub fn sandbox_allowed(
     match store {
         StoreKind::Sqlite => Ok(()),
         StoreKind::Postgresql => postgresql_refusal(platform, host).map_or(Ok(()), Err),
+        StoreKind::Cloudflare => postgresql_refusal(platform, host).map_or(Ok(()), Err),
     }
 }
 
@@ -123,6 +126,7 @@ pub fn support(platform: Platform, host: HostOs) -> SupportRow {
     let on_host = host_refusal(platform, host).is_none();
     let backend = platform.backend(host).filter(|_| on_host);
     let postgresql = sandbox_allowed(platform, host, StoreKind::Postgresql);
+    let cloudflare = sandbox_allowed(platform, host, StoreKind::Cloudflare);
     SupportRow {
         platform,
         host,
@@ -137,6 +141,11 @@ pub fn support(platform: Platform, host: HostOs) -> SupportRow {
             store_calls: CallSite::InProcess,
             sandbox: postgresql.is_ok(),
             reason: postgresql.err(),
+        },
+        cloudflare: PostgresqlSupport {
+            store_calls: CallSite::InProcess,
+            sandbox: cloudflare.is_ok(),
+            reason: cloudflare.err(),
         },
         options: profile.options,
         description: match backend {
@@ -161,6 +170,7 @@ impl SupportRow {
         Supports {
             sqlite: sqlite.is_ok(),
             postgresql_sandbox: self.postgresql.sandbox,
+            cloudflare_sandbox: self.cloudflare.sandbox,
             reason: self.postgresql.reason,
             log: sqlite.is_ok() && self.sqlite == Some(CallSite::Worker),
         }
@@ -219,6 +229,18 @@ fn render(out: &mut String, row: &SupportRow) {
     });
     out.push_str(", \"reason\": ");
     maybe(out, row.postgresql.reason);
+    out.push_str(" },\n");
+    out.push_str(pad);
+    out.push_str("\"cloudflare\": { \"store_calls\": ");
+    text(out, row.cloudflare.store_calls.as_str());
+    out.push_str(", \"sandbox\": ");
+    out.push_str(if row.cloudflare.sandbox {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(", \"reason\": ");
+    maybe(out, row.cloudflare.reason);
     out.push_str(" },\n");
     out.push_str(pad);
     out.push_str("\"options\": [");

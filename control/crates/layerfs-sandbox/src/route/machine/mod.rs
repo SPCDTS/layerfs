@@ -6,6 +6,7 @@ mod call;
 pub mod dispatch;
 mod frame;
 mod held;
+mod report;
 #[doc(hidden)]
 pub mod send;
 

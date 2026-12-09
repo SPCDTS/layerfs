@@ -24,6 +24,7 @@ pub(crate) const ORDINAL_END: i64 = 4_294_967_296;
 pub(crate) enum Engine {
     Sqlite(Arc<super::Session>),
     Postgres(Arc<super::postgresql::session::connection::Session>),
+    Cloudflare(Arc<super::cloudflare::history::CloudflareSession>),
 }
 
 /// Named history statements in one open engine transaction.

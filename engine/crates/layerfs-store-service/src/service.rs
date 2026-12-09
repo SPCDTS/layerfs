@@ -230,6 +230,47 @@ impl StoreService {
         Ok(Self::serving(opened, Overlay::ReadOnly, 0))
     }
 
+    /// Opens a Cloudflare Store for this process's Store calls, with the
+    /// overlay template at `template`. The kernel guard checks `cache_dir`
+    /// so the local catalog replica stays on a WAL-safe local filesystem.
+    pub fn open_cloudflare(
+        selection: &layerfs_persistence::CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+        template: &Path,
+    ) -> Result<Self, OpenRefusal> {
+        kernel_guard::check(&selection.cache_dir.join("catalog.sqlite"))
+            .map_err(OpenRefusal::Unsupported)?;
+        let opened = open_store_observed(
+            selection.clone(),
+            binding,
+            cursor_key,
+            CALLS,
+            CACHE_BYTES,
+            ReservationBlocks::default(),
+        )
+        .map_err(open_refusal)?;
+        Ok(Self::later(opened, template))
+    }
+
+    /// Opens a read-only Cloudflare Store session for one-shot or held CLI reads.
+    pub fn open_cloudflare_read_only(
+        selection: &layerfs_persistence::CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+    ) -> Result<Self, OpenRefusal> {
+        kernel_guard::check(&selection.cache_dir.join("catalog.sqlite"))
+            .map_err(OpenRefusal::Unsupported)?;
+        let opened = crate::store::open::open_cloudflare_read_only(
+            selection,
+            binding,
+            cursor_key,
+            CACHE_BYTES,
+        )
+        .map_err(open_refusal)?;
+        Ok(Self::serving(opened, Overlay::ReadOnly, 0))
+    }
+
     /// The overlay owner, started over the template by the first call that
     /// needs it. A start that fails fails that call alone; nothing is retried
     /// for it.

@@ -57,6 +57,8 @@ fn host(root: &Path) -> Host {
         store_path: None,
         deploy: None,
         postgresql: None,
+        cloudflare: None,
+        cloudflare_others: Vec::new(),
         message: Message::Absent,
         started: None,
         reach_hint: None,

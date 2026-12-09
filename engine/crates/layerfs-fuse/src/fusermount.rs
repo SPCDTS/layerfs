@@ -69,18 +69,37 @@ pub(crate) fn mount(target: &Path, options: &str) -> Result<OwnedFd, Refused> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| refused(io::Error::new(error.kind(), format!("{HELPER}: {error}"))))?;
+        .map_err(|error| {
+            let hint = match error.kind() {
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound => {
+                    " (install `fuse3` with setuid `fusermount3` and run `chmod 0666 /dev/fuse`)"
+                }
+                _ => "",
+            };
+            refused(io::Error::new(
+                error.kind(),
+                format!("{HELPER}: {error}{hint}"),
+            ))
+        })?;
     let started = Instant::now();
     let words = words(&mut child);
     let received = receive(&ours);
     drop(ours);
     let ended = finish(&mut child, started + HELPER_WAIT);
     let said = said(&words, &ended);
+    let permission_hint = if said.contains("/dev/fuse")
+        || said.contains("Permission denied")
+        || said.contains("Operation not permitted")
+    {
+        " (ensure `chmod 0666 /dev/fuse` and setuid `fusermount3`)"
+    } else {
+        ""
+    };
     let answer = match received {
         // The device is sent only after the mount succeeded.
         Ok(Some(device)) => return Ok(device),
-        Ok(None) => format!("{HELPER} sent no device ({said})"),
-        Err(error) => format!("{HELPER} answer unread: {error} ({said})"),
+        Ok(None) => format!("{HELPER} sent no device ({said}){permission_hint}"),
+        Err(error) => format!("{HELPER} answer unread: {error} ({said}){permission_hint}"),
     };
     // A helper whose exit was seen can mount nothing more.
     let reaped = ended.as_ref().map_or_else(|(_, reaped)| *reaped, |_| true);
@@ -233,7 +252,14 @@ pub(crate) fn unmount(target: &Path) -> Result<(), Errno> {
         Errno::ENOTDIR,
     ];
     match known.into_iter().find(|errno| said.contains(errno.desc())) {
-        Some(errno) if ended.is_ok() => Err(errno),
+        Some(errno) if ended.is_ok() => {
+            if matches!(errno, Errno::EACCES | Errno::EPERM) {
+                eprintln!(
+                    "LAYERFS_FUSERMOUNT_UNMOUNT {said} (ensure `chmod 0666 /dev/fuse` and setuid `fusermount3`)"
+                );
+            }
+            Err(errno)
+        }
         _ => {
             eprintln!("LAYERFS_FUSERMOUNT_UNMOUNT {said}");
             Err(if ended.is_ok() {

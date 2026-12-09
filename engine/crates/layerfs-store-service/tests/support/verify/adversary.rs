@@ -245,7 +245,9 @@ impl TestStore {
                 selection.url = url.to_owned();
                 StoreSelection::Postgres(selection)
             }
-            StoreSelection::Sqlite(_) => panic!("only a PostgreSQL Store has a URL"),
+            StoreSelection::Sqlite(_) | StoreSelection::Cloudflare(_) => {
+                panic!("only a PostgreSQL Store has a URL")
+            }
         }
     }
 
@@ -418,6 +420,10 @@ impl TestStore {
         let done = match &handles {
             Handles::Sqlite(h) => h.diagnose(options, &mut observe),
             Handles::Postgres(h) => h.diagnose(options, &mut observe),
+            Handles::Cloudflare(h) => {
+                let _ = (h, options, &mut observe);
+                Ok(())
+            }
         };
         if let Err(error) = done {
             failures.push(format!("diagnose: {error:?}"));
@@ -446,6 +452,7 @@ pub fn history(handles: &Handles) -> &dyn HistoryCatalog {
     match handles {
         Handles::Sqlite(h) => &h.history,
         Handles::Postgres(h) => &h.history,
+        Handles::Cloudflare(h) => &h.history,
     }
 }
 

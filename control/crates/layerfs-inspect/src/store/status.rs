@@ -30,11 +30,14 @@ pub fn gc_audit(home: &Path, name: &str) -> SdkValue {
 
 fn read(home: &Path, name: &str) -> Result<SdkValue, SdkRefusal> {
     let record = StoreRecord::of(home, name)?;
-    let StoreRef::Sqlite { machine, .. } = record.store_ref()? else {
-        return Err(refused(
-            "Unsupported",
-            "a PostgreSQL Store keeps no done audit",
-        ));
+    let machine = match record.store_ref()? {
+        StoreRef::Sqlite { machine, .. } => machine,
+        StoreRef::Postgres { .. } => {
+            return Err(refused("Unsupported", "a PostgreSQL Store keeps no done audit"));
+        }
+        StoreRef::Cloudflare { .. } => {
+            return Err(refused("Unsupported", "a Cloudflare Store keeps no done audit"));
+        }
     };
     let identity = identity::identity_in(&record)?;
     match executor::on_machine_read(home, machine)? {

@@ -110,7 +110,10 @@ pub fn seen_at(home: &Path, store: &str, ms: i64) {
 /// Store `store`, best effort.
 pub fn record(home: &Path, store: &str, machine: Option<&str>, reach: &Reach) {
     locked(home, store, |record, file| {
-        if record.kind()? != StoreKind::Postgresql {
+        if !matches!(
+            record.kind()?,
+            StoreKind::Postgresql | StoreKind::Cloudflare
+        ) {
             return Ok(());
         }
         let entry = reach.to_record(now_ms());

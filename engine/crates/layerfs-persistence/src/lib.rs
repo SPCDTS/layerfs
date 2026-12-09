@@ -12,6 +12,8 @@ mod history;
 /// Test-only re-exports for unit checks that live outside product source.
 #[doc(hidden)]
 pub mod internals;
+/// One-attempt HTTP/1.1 + SigV4 + TLS S3 client for object storage.
+pub mod s3;
 mod storage;
 pub mod upgrade;
 pub use backend::error::{outdated_store, upgradable_store};
@@ -36,6 +38,10 @@ pub use backend::sqlite::session::connection::{ConnectionProfile, SqlWork};
 pub use backend::sqlite::session::statement_work::StatementPhaseWork;
 pub use backend::sqlite::session::thread_work::{
     profile_statements, take_statement_profile, thread_work, StatementCost,
+};
+pub use config::cloudflare::{
+    Acquisition as CloudflareAcquisition, CloudflareHandles, CloudflareLaneHold, CloudflareR2Config,
+    CloudflareSelection, Storage as CloudflareStorage,
 };
 pub use config::postgresql::{
     PostgresAcquisition, PostgresHandles, PostgresLaneHold, PostgresStorage,

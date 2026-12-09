@@ -1,0 +1,19 @@
+//! Cloudflare Store engine (`DoClient` + `LocalCatalog` + `PackCache` + R2 `S3Client`).
+pub(crate) mod acquisition;
+pub(crate) mod catalog_apply;
+pub(crate) mod catalog_apply_history;
+pub(crate) mod client;
+pub(crate) mod codec;
+pub(crate) mod fused;
+pub(crate) mod gc_ops;
+pub(crate) mod history;
+pub(crate) mod lease;
+pub(crate) mod local_catalog;
+pub(crate) mod merge_scratch;
+pub(crate) mod objects;
+pub(crate) mod objects_publish;
+pub(crate) mod objects_sql;
+pub(crate) mod pack_cache;
+pub(crate) mod prefetch;
+pub(crate) mod schema;
+pub(crate) mod statements;

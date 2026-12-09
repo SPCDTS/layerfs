@@ -231,20 +231,30 @@ pub fn summary(
     let (shown, shown_count) = layerfs_home::reply::values::shown_names(&projects);
     let (engine, sqlite) = match record.store_ref() {
         Ok(StoreRef::Postgres { .. }) => ("postgresql", false),
+        Ok(StoreRef::Cloudflare { .. }) => ("cloudflare", false),
         Ok(StoreRef::Sqlite { .. }) => ("sqlite", true),
         // a kind this build does not read: its own word, as recorded
         Err(_) => (record.text("kind").unwrap_or("unknown"), false),
     };
     let only = |yes: bool, value: SdkValue| if yes { value } else { SdkValue::Null };
     let postgresql = engine == "postgresql";
+    let cloudflare = engine == "cloudflare";
+    let remote = postgresql || cloudflare;
     let pg_text = |key: &str| only(postgresql, SdkValue::opt_text(record.text(key)));
     // a URL that may hold a login is never shown
-    let url = record
-        .text("url")
-        .map(crate::backend::postgresql::connect::shown);
-    let (saved, changed) = match postgresql {
-        true => crate::backend::postgresql::connect::password_changed(record),
-        false => (false, SdkValue::Null),
+    let url = record.text("url").map(|u| {
+        if cloudflare {
+            crate::backend::cloudflare::address::shown(u)
+        } else {
+            crate::backend::postgresql::connect::shown(u)
+        }
+    });
+    let (saved, changed) = if postgresql {
+        crate::backend::postgresql::connect::password_changed(record)
+    } else if cloudflare {
+        crate::backend::cloudflare::connect::password_changed(record)
+    } else {
+        (false, SdkValue::Null)
     };
     let links = record.links();
     let backups = links.iter().map(|(bucket, link)| backup_row(bucket, link));
@@ -257,16 +267,16 @@ pub fn summary(
         fields.push(("observed_at", at(observed)));
     }
     fields.extend([
-        // a sqlite Store's machine; null for a PostgreSQL Store
+        // a sqlite Store's machine; null for a PostgreSQL or Cloudflare Store
         ("machine", SdkValue::opt_text(state::placed(record))),
-        ("url", only(postgresql, SdkValue::opt_text(url))),
-        ("user", pg_text("user")),
-        ("password_saved", only(postgresql, SdkValue::Bool(saved))),
+        ("url", only(remote, SdkValue::opt_text(url))),
+        ("user", only(remote, SdkValue::opt_text(record.text("user")))),
+        ("password_saved", only(remote, SdkValue::Bool(saved))),
         ("password_changed_at", changed),
         (
             "binding",
             only(
-                postgresql,
+                remote,
                 record
                     .binding()
                     .map_or(SdkValue::Null, |id| hex_text(&id[..id.len().min(8)])),
@@ -275,15 +285,23 @@ pub fn summary(
         (
             "reach",
             only(
-                postgresql,
-                crate::backend::postgresql::connect::reach(record),
+                remote,
+                if cloudflare {
+                    crate::backend::cloudflare::connect::reach(record)
+                } else {
+                    crate::backend::postgresql::connect::reach(record)
+                },
             ),
         ),
         (
             "machines",
             only(
-                postgresql,
-                crate::backend::postgresql::connect::machines(record, rows),
+                remote,
+                if cloudflare {
+                    crate::backend::cloudflare::connect::machines(record, rows)
+                } else {
+                    crate::backend::postgresql::connect::machines(record, rows)
+                },
             ),
         ),
         ("projects", shown),

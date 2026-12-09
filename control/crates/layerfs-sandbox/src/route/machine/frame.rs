@@ -33,6 +33,8 @@ pub struct Sent {
     pub choice: Choice,
     /// A PostgreSQL Store's server, resolved by the caller (#535 §7.4).
     pub postgresql: Option<PgSelection>,
+    /// A Cloudflare Store's selection, resolved by the caller.
+    pub cloudflare: Option<layerfs_persistence::CloudflareSelection>,
     /// The machine a PostgreSQL reach check names.
     pub machine: Option<String>,
     /// What a failed reach check suggests.
@@ -40,7 +42,12 @@ pub struct Sent {
     /// The Sandbox's other daemons' Stores (records layout 4, D3): each
     /// one's record and, for a PostgreSQL Store an operation dials, its
     /// resolved server.
-    pub others: Vec<(String, StoreRecord, Option<PgSelection>)>,
+    pub others: Vec<(
+        String,
+        StoreRecord,
+        Option<PgSelection>,
+        Option<layerfs_persistence::CloudflareSelection>,
+    )>,
     /// The project a folder-scoped Workspace call's Workspace must be of
     /// (D4), checked by the worker before any effect.
     pub scope: Option<String>,
@@ -216,14 +223,22 @@ pub fn encode(sent: &Sent) -> Result<SdkValue, SdkRefusal> {
         frame.extend(sent.machine.as_deref().map(|m| ("machine", text(m))));
         frame.extend(sent.reach_hint.as_deref().map(|h| ("reach_hint", text(h))));
     }
+    if let Some(cloudflare) = &sent.cloudflare {
+        frame.push(("cloudflare", encode_cloudflare(cloudflare)));
+        if sent.postgresql.is_none() {
+            frame.extend(sent.machine.as_deref().map(|m| ("machine", text(m))));
+            frame.extend(sent.reach_hint.as_deref().map(|h| ("reach_hint", text(h))));
+        }
+    }
     if !sent.others.is_empty() {
         let others = (sent.others.iter())
-            .map(|(store, record, postgresql)| {
+            .map(|(store, record, postgresql, cloudflare)| {
                 let mut fields = vec![
                     ("store", text(store)),
                     ("store_record", record.to_record().clone()),
                 ];
                 fields.extend(postgresql.as_ref().map(|pg| ("postgresql", pg.encode())));
+                fields.extend(cloudflare.as_ref().map(|cf| ("cloudflare", encode_cloudflare(cf))));
                 map(fields)
             })
             .collect();
@@ -277,7 +292,8 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
                 let record =
                     StoreRecord::from_record(&store, without_url(item.get("store_record")));
                 let postgresql = item.get("postgresql").map(PgSelection::read);
-                Some((store, record, postgresql))
+                let cloudflare = item.get("cloudflare").and_then(decode_cloudflare);
+                Some((store, record, postgresql, cloudflare))
             })
             .collect(),
         _ => Vec::new(),
@@ -299,6 +315,7 @@ pub fn decode(frame: &SdkValue) -> Result<Sent, SdkRefusal> {
             archive: deploy.get_text("archive").map(str::to_owned),
         },
         postgresql: frame.get("postgresql").map(PgSelection::read),
+        cloudflare: frame.get("cloudflare").and_then(decode_cloudflare),
         machine: frame.get_text("machine").map(str::to_owned),
         reach_hint: frame.get_text("reach_hint").map(str::to_owned),
         others,
@@ -433,6 +450,7 @@ impl Host {
             store_path: self.store_path.clone(),
             store_record: self.store_record.as_ref().map(|r| r.to_record().clone()),
             postgresql: self.postgresql.clone(),
+            cloudflare: self.cloudflare.clone(),
         }
     }
 
@@ -457,6 +475,42 @@ impl Host {
         fields.extend(self::fields(call, &self.message, self.sandbox.as_deref()));
         map(fields)
     }
+}
+
+fn encode_cloudflare(sel: &layerfs_persistence::CloudflareSelection) -> SdkValue {
+    map(vec![
+        ("worker_url", text(&sel.worker_url)),
+        ("store_key", text(&sel.store_key)),
+        ("worker_token", text(&sel.worker_token)),
+        ("r2_endpoint", text(&sel.r2.endpoint)),
+        ("r2_bucket", text(&sel.r2.bucket)),
+        ("r2_prefix", text(&sel.r2.prefix)),
+        ("r2_region", text(&sel.r2.region)),
+        ("access_key", text(&sel.r2.access_key)),
+        ("secret_key", text(&sel.r2.secret_key)),
+        ("cache_dir", text(&sel.cache_dir.display().to_string())),
+    ])
+}
+
+fn decode_cloudflare(val: &SdkValue) -> Option<layerfs_persistence::CloudflareSelection> {
+    let t = |k: &str| val.get_text(k).map(str::to_owned);
+    let cache = t("cache_dir").unwrap_or_default();
+    Some(layerfs_persistence::CloudflareSelection::new(
+        t("worker_url")?,
+        t("store_key")?,
+        t("worker_token")?,
+        layerfs_persistence::CloudflareR2Config {
+            endpoint: t("r2_endpoint")?,
+            bucket: t("r2_bucket")?,
+            prefix: t("r2_prefix").unwrap_or_default(),
+            region: t("r2_region").unwrap_or_else(|| "auto".to_owned()),
+            access_key: t("access_key")?,
+            secret_key: t("secret_key")?,
+            allow_tls: true,
+            allow_endpoint_path: true,
+        },
+        cache,
+    ))
 }
 
 impl Started {

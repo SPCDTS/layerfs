@@ -26,6 +26,7 @@ fn sent(call: Call, message: Message) -> Sent {
             archive: None,
         },
         postgresql: None,
+        cloudflare: None,
         machine: None,
         reach_hint: None,
         others: Vec::new(),

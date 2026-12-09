@@ -205,6 +205,8 @@ fn serve_create_takes_over_matching_place_and_rejects_other_generation() {
             ..Deploy::default()
         }),
         postgresql: None,
+        cloudflare: None,
+        cloudflare_others: Vec::new(),
         message: Message::Absent,
         started: None,
         reach_hint: None,

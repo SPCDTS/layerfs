@@ -146,16 +146,63 @@ pub enum OpenedStore {
         )>,
     ),
     Postgres(Box<DaemonStore>),
+    Cloudflare(Box<DaemonStore>),
 }
 
 /// The Store a mount's project selected for its daemon (`host.store`,
-/// `host.project`): a PostgreSQL Store's (#506), whose URL is the call's,
-/// or the project's installed Store file.
+/// `host.project`): a PostgreSQL or Cloudflare Store, or the project's
+/// installed Store file.
 pub fn opened(host: &Host) -> Result<OpenedStore, SdkRefusal> {
-    match layerfs_store::backend::postgresql::open::sandbox_store(&host.open_args())? {
-        Some(selected) => Ok(OpenedStore::Postgres(Box::new(selected))),
-        None => installed(host),
+    if let Some(selected) = layerfs_store::backend::postgresql::open::sandbox_store(&host.open_args())? {
+        return Ok(OpenedStore::Postgres(Box::new(selected)));
     }
+    if let Some(selected) = opened_cloudflare(host)? {
+        return Ok(OpenedStore::Cloudflare(Box::new(selected)));
+    }
+    installed(host)
+}
+
+fn opened_cloudflare(host: &Host) -> Result<Option<DaemonStore>, SdkRefusal> {
+    let args = host.open_args();
+    let Some(record_val) = args.store_record.as_ref() else {
+        return Ok(None);
+    };
+    let record = layerfs_store::admin::record::store::StoreRecord::from_record(
+        &host.store,
+        record_val.clone(),
+    );
+    if !matches!(
+        record.store_ref(),
+        Ok(layerfs_store::admin::record::store::StoreRef::Cloudflare { .. })
+    ) {
+        return Ok(None);
+    }
+    let identity = layerfs_store::admin::record::identity::identity(&args)?;
+    let sel = if let Some(sel) = host.cloudflare.as_ref() {
+        let mut s = sel.clone();
+        s.cache_dir = layerfs_store::backend::cloudflare::open::cache_dir(Some(&host.home))?;
+        s
+    } else {
+        layerfs_store::backend::cloudflare::open::selection(&host.home, &record)?
+    };
+    Ok(Some(DaemonStore::Cloudflare {
+        worker_url: sel.worker_url,
+        store_key: sel.store_key,
+        worker_token: sel.worker_token,
+        r2: layerfs_protocol::R2DaemonConfig {
+            endpoint: sel.r2.endpoint,
+            bucket: sel.r2.bucket,
+            prefix: sel.r2.prefix,
+            region: sel.r2.region,
+            access_key: sel.r2.access_key,
+            secret_key: sel.r2.secret_key,
+        },
+        cache_dir: sel.cache_dir.display().to_string(),
+        authority: layerfs_protocol::StoreAuthority {
+            binding: identity.binding,
+            cursor_key: identity.cursor_key,
+        },
+    }))
 }
 
 /// The installed Store file of the project a call names.
@@ -524,9 +571,17 @@ pub fn close(host: &Host, force: bool, held: &[String], drain: &dyn WorkspaceDra
         let selected = host.select(store.as_str(), "");
         let pg = (selected.as_ref().ok())
             .and_then(|host| host.store_record.as_ref())
-            .is_some_and(|r| r.kind().ok() == Some(layerfs_protocol::StoreKind::Postgresql));
+            .is_some_and(|r| {
+                matches!(
+                    r.kind(),
+                    Ok(layerfs_protocol::StoreKind::Postgresql
+                        | layerfs_protocol::StoreKind::Cloudflare)
+                )
+            });
         match (selected, pg) {
-            (Ok(selected), true) if selected.postgresql.is_none() => {
+            (Ok(selected), true)
+                if selected.postgresql.is_none() && selected.cloudflare.is_none() =>
+            {
                 // a PostgreSQL Store's URL this machine cannot dial: the
                 // intents bound by id go back to the caller, which runs
                 // PostgreSQL Store calls and ends them

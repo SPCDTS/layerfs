@@ -25,7 +25,7 @@ pub(crate) struct Worker {
 pub(crate) fn local(home: &Path, record: &StoreRecord) -> Result<bool> {
     match record.store_ref()? {
         StoreRef::Sqlite { machine, .. } => layerfs_machine::runs_here(home, machine),
-        StoreRef::Postgres { .. } => Ok(false),
+        StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. } => Ok(false),
     }
 }
 

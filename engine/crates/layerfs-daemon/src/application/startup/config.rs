@@ -53,25 +53,48 @@ pub(super) fn read(path: &Path) -> io::Result<DaemonSetup> {
     }
     let overlay = Path::new(&config.overlay);
     let mounts = Path::new(&config.mounts);
-    if let layerfs_protocol::DaemonStore::Sqlite { locator, .. } = &config.store {
-        let store = Path::new(locator);
-        if store == overlay
-            || store.starts_with(mounts)
-            || overlay.starts_with(mounts)
-            || path.starts_with(mounts)
-        {
-            return Err(invalid("separate protected backing and mount paths"));
+    match &config.store {
+        layerfs_protocol::DaemonStore::Sqlite { locator, .. } => {
+            let store = Path::new(locator);
+            if store == overlay
+                || store.starts_with(mounts)
+                || overlay.starts_with(mounts)
+                || path.starts_with(mounts)
+            {
+                return Err(invalid("separate protected backing and mount paths"));
+            }
         }
-    } else if overlay.starts_with(mounts) || path.starts_with(mounts) {
-        return Err(invalid("separate protected backing and mount paths"));
+        layerfs_protocol::DaemonStore::Cloudflare { cache_dir, .. } => {
+            let cache = Path::new(cache_dir);
+            if cache == overlay
+                || cache.starts_with(mounts)
+                || overlay.starts_with(mounts)
+                || path.starts_with(mounts)
+            {
+                return Err(invalid("separate protected backing and mount paths"));
+            }
+        }
+        layerfs_protocol::DaemonStore::Postgres { .. } => {
+            if overlay.starts_with(mounts) || path.starts_with(mounts) {
+                return Err(invalid("separate protected backing and mount paths"));
+            }
+        }
     }
     private_directory(
         overlay.parent().ok_or_else(|| invalid("Overlay parent"))?,
         true,
     )?;
-    // a PostgreSQL Store (#506) has no file or volume here
+    // a PostgreSQL Store (#506) has no file or volume here; a Cloudflare Store
+    // holds a local catalog and pack cache in `cache_dir`.
     let (locator, install) = match &config.store {
         layerfs_protocol::DaemonStore::Postgres { .. } => return Ok(config),
+        layerfs_protocol::DaemonStore::Cloudflare { cache_dir, .. } => {
+            let cache = Path::new(cache_dir);
+            private_directory(cache, true)?;
+            layerfs_store_service::store::kernel_guard::check(&cache.join("catalog.sqlite"))
+                .map_err(|unsupported| io::Error::new(io::ErrorKind::Unsupported, unsupported.0))?;
+            return Ok(config);
+        }
         layerfs_protocol::DaemonStore::Sqlite { locator, install } => (locator, install),
     };
     let store = Path::new(locator);

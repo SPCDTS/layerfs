@@ -77,7 +77,8 @@ impl Application {
             connection,
             std::path::Path::new(match &self.setup.store {
                 layerfs_protocol::DaemonStore::Sqlite { locator, .. } => locator.as_str(),
-                layerfs_protocol::DaemonStore::Postgres { .. } => "",
+                layerfs_protocol::DaemonStore::Postgres { .. }
+                | layerfs_protocol::DaemonStore::Cloudflare { .. } => "",
             }),
             settings,
             manifest,

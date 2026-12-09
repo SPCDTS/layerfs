@@ -78,6 +78,8 @@ fn the_store_open_repairs_an_incomplete_sqlite_project_record() {
             ..Deploy::default()
         }),
         postgresql: None,
+        cloudflare: None,
+        cloudflare_others: Vec::new(),
         message: Message::Absent,
         started: None,
         reach_hint: None,

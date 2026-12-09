@@ -263,7 +263,9 @@ impl HistoryProvider {
                     Ok(mark)
                 })
             }
-            crate::backend::Engine::Postgres(_) => self.write_snapshot(|tx| mark(tx, budget)),
+            crate::backend::Engine::Postgres(_) | crate::backend::Engine::Cloudflare(_) => {
+                self.write_snapshot(|tx| mark(tx, budget))
+            }
         }
     }
 
@@ -325,11 +327,13 @@ impl HistoryProvider {
                 }
                 result
             }
-            crate::backend::Engine::Postgres(_) => self.write_snapshot(|tx| {
-                let mark = mark(tx, budget)?;
-                let keep = decide(tx, &mark)?;
-                Ok((mark, keep))
-            }),
+            crate::backend::Engine::Postgres(_) | crate::backend::Engine::Cloudflare(_) => {
+                self.write_snapshot(|tx| {
+                    let mark = mark(tx, budget)?;
+                    let keep = decide(tx, &mark)?;
+                    Ok((mark, keep))
+                })
+            }
         }
     }
 }

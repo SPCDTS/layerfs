@@ -263,6 +263,7 @@ fn a_store_on_another_machine_is_compacted_by_its_worker() {
                 .clone(),
         ),
         postgresql: None,
+        cloudflare: None,
     };
     let names = with_service(&open, |service| {
         let listed = service

@@ -79,6 +79,18 @@ pub(crate) fn open_device() -> io::Result<OwnedFd> {
         .write(true)
         .open(DEVICE)
         .map(OwnedFd::from)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{DEVICE}: {error} (for container/unprivileged FUSE, run `chmod 0666 /dev/fuse` and ensure setuid `fusermount3` is installed)"
+                    ),
+                )
+            } else {
+                error
+            }
+        })
 }
 /// The daemon is the mount owner; ordinary commands enter through allow_other
 /// under kernel permission checks, so they cannot abort this connection.

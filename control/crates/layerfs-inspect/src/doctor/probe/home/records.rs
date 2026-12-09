@@ -175,7 +175,7 @@ pub(super) fn check(home: &Path, scanned: &Scanned, findings: &mut Findings) {
                     findings.add(Finding::new(entity, message, REFERENCE).detail(detail));
                 }
             }
-            Ok(StoreRef::Postgres { .. }) => {}
+            Ok(StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. }) => {}
         }
     }
     sandboxes(scanned, findings);

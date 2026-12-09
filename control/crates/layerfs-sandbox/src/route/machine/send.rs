@@ -4,6 +4,8 @@
 //! layerfs-project#108), and spooled output streamed back as events.
 use crate::deploy::{self, Side};
 use crate::record::SandboxRecord;
+use crate::route::machine::report::{closed, drain, reporting, touched};
+pub use crate::route::machine::report::opened_for;
 use crate::route::machine::{Call, Deploy, Host, Message, Op, Sent, StoreUrl};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;
@@ -87,6 +89,8 @@ fn host_args(
         deploy: Some(deploy),
         // a PostgreSQL Store's URL with its password, never written (H §7.4)
         postgresql,
+        cloudflare: None,
+        cloudflare_others: Vec::new(),
         message,
         started: None,
         reach_hint: None,
@@ -216,8 +220,32 @@ fn reach_check(
 fn store_path(home: &Path, store: &str, record: &StoreRecord, kind: StoreKind) -> PathBuf {
     match kind {
         StoreKind::Postgresql => record.postgresql_key(home, store),
+        StoreKind::Cloudflare => record.cloudflare_key(home, store),
         StoreKind::Sqlite => paths::store_file(home, store),
     }
+}
+
+fn reach_check_cloudflare(
+    who: &str,
+    (home, record): (&Path, &StoreRecord),
+    selection: &layerfs_persistence::CloudflareSelection,
+    hint: Option<&str>,
+) -> Result<()> {
+    let mut bounded = selection.clone();
+    bounded.cache_dir = layerfs_store::backend::cloudflare::open::cache_dir(Some(home))?;
+    layerfs_store::backend::cloudflare::check::check(record, &bounded)
+        .map(|_| ())
+        .map_err(|refusal| {
+            let name = record.name();
+            let msg = match hint {
+                Some(h) if refusal.code == "Unavailable" => format!("{}; {h}", refusal.message),
+                _ => refusal.message,
+            };
+            refused(
+                &refusal.code,
+                format!("{who} cannot reach Cloudflare Store {name}: {msg}"),
+            )
+        })
 }
 
 /// How the side that runs a host operation runs it in its own process:
@@ -394,25 +422,47 @@ fn host_op(
     // cannot end, and `reach` ends them here. Any other reason the URL
     // cannot be made (a missing saved login, say) refuses the close, a
     // forced one too
-    let resolved = |target: &resolve::Target| -> Result<(Option<PgSelection>, Option<String>)> {
+    let resolved = |target: &resolve::Target| -> Result<(
+        Option<PgSelection>,
+        Option<layerfs_persistence::CloudflareSelection>,
+        Option<String>,
+    )> {
         Ok(match (target.store_ref.kind(), op.store_url()) {
             (StoreKind::Postgresql, StoreUrl::Dialled) => {
                 let (value, hint) = reached(&home, machine, &target.record)?;
-                (Some(value), hint)
+                (Some(value), None, hint)
             }
             (StoreKind::Postgresql, StoreUrl::Cleanup) => {
                 let url = layerfs_store::admin::record::store::url(&target.record)?;
                 match dialled(&home, machine, &target.record, url)? {
-                    Ok((value, hint)) => (Some(value), hint),
-                    Err(_cannot_dial) => (None, None),
+                    Ok((value, hint)) => (Some(value), None, hint),
+                    Err(_cannot_dial) => (None, None, None),
                 }
             }
-            _ => (None, None),
+            (StoreKind::Cloudflare, StoreUrl::Dialled) => {
+                let (sel, hint) = layerfs_store::backend::cloudflare::reach::dialled(
+                    &home,
+                    machine,
+                    &target.record,
+                )??;
+                (None, Some(sel), hint)
+            }
+            (StoreKind::Cloudflare, StoreUrl::Cleanup) => {
+                match layerfs_store::backend::cloudflare::reach::dialled(
+                    &home,
+                    machine,
+                    &target.record,
+                )? {
+                    Ok((sel, hint)) => (None, Some(sel), hint),
+                    Err(_cannot_dial) => (None, None, None),
+                }
+            }
+            _ => (None, None, None),
         })
     };
-    let (postgresql, hint) = match &target {
+    let (postgresql, cloudflare, hint) = match &target {
         Some(target) => resolved(target)?,
-        None => (None, None),
+        None => (None, None, None),
     };
     // the Sandbox's other daemons' Stores, each with its server when the
     // operation dials it (D3)
@@ -422,8 +472,8 @@ fn host_op(
             continue;
         }
         let other = store_target(&home, store)?;
-        let (postgresql, _) = resolved(&other)?;
-        others.push((other.store, other.record, postgresql));
+        let (postgresql, cf_other, _) = resolved(&other)?;
+        others.push((other.store, other.record, postgresql, cf_other));
     }
     // a mount whose Store's daemon has not started yet starts it: a
     // PostgreSQL Store's is checked to reach its server first
@@ -499,14 +549,25 @@ fn host_op(
                     hint.as_deref(),
                 )?;
             }
+            if let (Some(target), Some(cf_sel), true) = (&target, &cloudflare, starts) {
+                reach_check_cloudflare(
+                    &format!("machine {machine}"),
+                    (&home, &target.record),
+                    cf_sel,
+                    hint.as_deref(),
+                )?;
+            }
             let how = deploy::resolve(&Side::Home(&home), &choice)?;
             let named = |target: &Option<resolve::Target>| match target {
                 Some(target) => (target.store.clone(), target.project.clone()),
                 None => (String::new(), String::new()),
             };
             let (store, project) = named(&target);
+            let cf_others: Vec<_> = (others.iter())
+                .filter_map(|(store, _, _, cf)| Some((store.clone(), cf.clone()?)))
+                .collect();
             let others = (others.into_iter())
-                .filter_map(|(store, _, postgresql)| Some((store, postgresql?)))
+                .filter_map(|(store, _, postgresql, _)| Some((store, postgresql?)))
                 .collect();
             // `sandbox.get`'s reads ask only the Sandbox's daemon
             // (layerfs-project#181): no run root is made, no Store lease
@@ -521,11 +582,20 @@ fn host_op(
                     (sandbox, message),
                     RunRoot::AsFound,
                 )?;
-                return local(Host { others, ..host }, call);
+                return local(
+                    Host {
+                        others,
+                        cloudflare_others: cf_others,
+                        ..host
+                    },
+                    call,
+                );
             }
             let host = Host {
                 reach_hint: hint,
                 others,
+                cloudflare,
+                cloudflare_others: cf_others,
                 ..host_args(
                     &home,
                     (&store, &project, target.as_ref().map(|t| &t.record)),
@@ -549,7 +619,10 @@ fn host_op(
                 None => (None, None),
                 Some(target) => {
                     let lease = layerfs_store::admin::open::lease::hold(&home, &target.store)?;
-                    match target.store_ref.kind() == StoreKind::Postgresql {
+                    match matches!(
+                        target.store_ref.kind(),
+                        StoreKind::Postgresql | StoreKind::Cloudflare
+                    ) {
                         true => (Some(lease), None),
                         false => {
                             let held = layerfs_store::admin::open::cache::hold(
@@ -618,9 +691,18 @@ fn host_op(
                 store_record,
                 project_record,
                 choice,
-                machine: postgresql.as_ref().map(|_| machine.to_owned()),
-                reach_hint: postgresql.as_ref().and(hint),
+                machine: postgresql
+                    .as_ref()
+                    .or(cloudflare.as_ref().map(|_| &()).and(None))
+                    .map(|_| machine.to_owned())
+                    .or_else(|| cloudflare.as_ref().map(|_| machine.to_owned())),
+                reach_hint: postgresql
+                    .as_ref()
+                    .map(|_| ())
+                    .or_else(|| cloudflare.as_ref().map(|_| ()))
+                    .and(hint),
                 postgresql,
+                cloudflare,
                 others,
                 scope,
             };
@@ -693,6 +775,7 @@ pub fn in_worker(
         project_record,
         choice,
         postgresql,
+        cloudflare,
         machine,
         reach_hint,
         others,
@@ -719,8 +802,11 @@ pub fn in_worker(
     };
     let record = named.then(|| on_host(store_record));
     let kind = record.as_ref().map(StoreRecord::kind).transpose()?;
+    let cf_selections = (others.iter())
+        .filter_map(|(store, _, _, cf)| Some((store.clone(), cf.clone()?)))
+        .collect::<Vec<_>>();
     let selections = (others.iter())
-        .filter_map(|(store, _, postgresql)| Some((store.clone(), postgresql.clone()?)))
+        .filter_map(|(store, _, postgresql, _)| Some((store.clone(), postgresql.clone()?)))
         .collect::<Vec<_>>();
     // `sandbox.get`'s reads ask only the Sandbox's daemon
     // (layerfs-project#181): this side writes neither record, makes no run
@@ -740,6 +826,7 @@ pub fn in_worker(
         return runner(
             Host {
                 others: selections,
+                cloudflare_others: cf_selections,
                 ..host
             },
             call,
@@ -758,7 +845,7 @@ pub fn in_worker(
     .chain(
         others
             .into_iter()
-            .map(|(store, record, _)| (store, on_host(record))),
+            .map(|(store, record, _, _)| (store, on_host(record))),
     );
     for (name, sent) in thin_records {
         layerfs_home::names::StoreName::parse(&name)?;
@@ -791,6 +878,7 @@ pub fn in_worker(
     layerfs_home::log::trace::step("records");
     let how = deploy::resolve(&Side::Worker(root), &choice)?;
     let pg = kind == Some(StoreKind::Postgresql);
+    let cf = kind == Some(StoreKind::Cloudflare);
     // the operations that dial a PostgreSQL Store's URL carry it; the
     // others carry none, or one for a close's cleanup ([`Op::store_url`])
     if pg && op.store_url() == StoreUrl::Dialled && postgresql.is_none() {
@@ -799,7 +887,14 @@ pub fn in_worker(
             "a PostgreSQL Sandbox call carries its server's resolved postgresql value",
         ));
     }
+    if cf && op.store_url() == StoreUrl::Dialled && cloudflare.is_none() {
+        return Err(refused(
+            "InvalidInput",
+            "a Cloudflare Sandbox call carries its resolved cloudflare credentials",
+        ));
+    }
     let postgresql = postgresql.filter(|_| pg);
+    let cloudflare = cloudflare.filter(|_| cf);
     // a mount that starts its Store's daemon here checks it reaches its
     // server first
     if let (Some(record), Some(postgresql), Op::Mount) = (&record, &postgresql, op) {
@@ -818,10 +913,22 @@ pub fn in_worker(
             )?;
         }
     }
-    let held = pg || !named;
+    if let (Some(record), Some(cf_sel), Op::Mount) = (&record, &cloudflare, op) {
+        let folder = paths::sandbox_dir(root, sandbox.as_deref().unwrap_or_default());
+        if crate::record::discovery::daemon_record(&folder, store)?.is_none() {
+            let who = match &machine {
+                Some(machine) => format!("machine {machine}"),
+                None => "the worker's machine".to_owned(),
+            };
+            reach_check_cloudflare(&who, (root, record), cf_sel, reach_hint.as_deref())?;
+        }
+    }
+    let held = pg || cf || !named;
     let host = Host {
         reach_hint,
         others: selections,
+        cloudflare,
+        cloudflare_others: cf_selections,
         ..host_args(
             root,
             (store, project, record.as_ref()),
@@ -860,138 +967,4 @@ pub fn in_worker(
         touched(&Side::Worker(root), &choice, &out);
     }
     Ok(out)
-}
-
-/// Marks the image a Sandbox was just created from as used (its sidecar's
-/// `last_used`). A sidecar that cannot be written does not fail the create.
-fn touched(side: &Side<'_>, choice: &deploy::Choice, out: &SdkValue) {
-    if let Some(image) = out.get_text("image") {
-        let _ = crate::image::cache::touch(side, choice.archive.as_deref(), image);
-    }
-}
-
-/// Runs `call` (an exec whose record its caller keeps) with `runner` on a
-/// thread of its own, passing each event its exec sends through `started`
-/// to `events` as it comes, until it returns. The wait for events ends when
-/// the runner does: nothing here times it.
-fn reporting(
-    mut host: Host,
-    call: Call,
-    runner: Local,
-    events: &mut dyn FnMut(SdkValue),
-) -> Outcome {
-    let (sender, received) = std::sync::mpsc::channel();
-    host.started = Some(sender.clone());
-    // the runner serves the same request: it keeps the home id the request
-    // carried (`disk::guest`), which is this thread's
-    let home_id = layerfs_home::disk::guest::current_id();
-    std::thread::scope(|scope| {
-        let ran = std::thread::Builder::new()
-            .name("layerfs-exec-report".into())
-            .spawn_scoped(scope, move || {
-                let _home = layerfs_home::disk::guest::sent(home_id.as_deref());
-                // its end is told even when the runner panics
-                let _ended = Ended(sender);
-                runner(host, call)
-            })
-            // both senders went with the closure, so nothing is received
-            // and the runner never ran
-            .map_err(|error| {
-                refused(
-                    "Unavailable",
-                    format!("the exec could not start: its thread did not start ({error})"),
-                )
-            })?;
-        while let Ok(event) = received.recv() {
-            if event == SdkValue::Null {
-                break;
-            }
-            events(event);
-        }
-        ran.join()
-            .unwrap_or_else(|_| Err(refused("Failed", "the exec stopped before it answered")))
-    })
-}
-
-/// Tells [`reporting`] that its runner ended, when dropped.
-struct Ended(std::sync::mpsc::Sender<SdkValue>);
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        let _ = self.0.send(SdkValue::Null);
-    }
-}
-
-/// A closed Sandbox's sqlite Store, held open here at `opened`: its log is
-/// checkpointed and truncated before the close is answered (#86).
-/// The Store a call holds open while it runs, from its attempted open
-/// `held`. A close and an unmount need none: a Store of an older schema
-/// version (#776), which this build does not open, does not stop them. A
-/// worker's close names each mount intent it cannot end there in its
-/// `left`; an unmount asks only the Workspace's daemon, and one whose
-/// daemon is gone is forgotten from records alone
-/// (`discovery::forget_orphan`), so `store upgrade` is not needed first.
-/// Every other call keeps the refusal. The home side asks this for an
-/// unmount alone: a close there keeps `OldStore`, with its forced fix.
-pub fn opened_for(op: Op, held: Result<PathBuf>) -> Result<Option<PathBuf>> {
-    match held {
-        Ok(path) => Ok(Some(path)),
-        Err(refusal)
-            if matches!(op, Op::SandboxClose | Op::Unmount)
-                && layerfs_store::admin::status::state::outdated_status(&refusal).is_some() =>
-        {
-            Ok(None)
-        }
-        Err(refusal) => Err(refusal),
-    }
-}
-
-fn closed(op: Op, opened: Option<&Path>, out: &Outcome) {
-    if let (Some(path), Op::SandboxClose, true) = (opened, op, out.is_ok()) {
-        let _ = layerfs_store::admin::open::checkpoint::released(path);
-    }
-}
-
-/// An exec result whose output the host spooled (a stream over 1 MiB):
-/// each spooled stream goes to the caller as output events (`{ stream,
-/// bytes }`), one page at a time and in order, then the spool is closed.
-/// The reply keeps the stream null with its byte count and says
-/// `streamed`; the CLI's `--stream` and the front ends' sinks receive it.
-/// Any other result passes through.
-fn drain(out: SdkValue, emit: &mut dyn FnMut(SdkValue)) -> Outcome {
-    let Some(id) = out.get_text("output").map(str::to_owned) else {
-        return Ok(out);
-    };
-    let mut buffer = vec![0u8; crate::exec::output::INLINE];
-    let sent = (|| {
-        for (stream, size) in [("stdout", "stdoutBytes"), ("stderr", "stderrBytes")] {
-            if !matches!(out.get(stream), Some(SdkValue::Null)) || out.get_int(size) == Some(0) {
-                continue;
-            }
-            let mut offset = 0u64;
-            loop {
-                let (length, end) = crate::exec::output::page(&id, stream, offset, &mut buffer)?;
-                if length > 0 {
-                    emit(SdkValue::map([
-                        ("stream", SdkValue::text(stream)),
-                        ("bytes", SdkValue::Bytes(buffer[..length].to_vec())),
-                    ]));
-                }
-                offset += length as u64;
-                if end || length == 0 {
-                    break;
-                }
-            }
-        }
-        Ok::<(), SdkRefusal>(())
-    })();
-    crate::exec::output::release(&id)?;
-    sent?;
-    let out = match out {
-        SdkValue::Map(fields) => {
-            SdkValue::Map(fields.into_iter().filter(|(n, _)| n != "output").collect())
-        }
-        other => other,
-    };
-    Ok(disk::with_field(out, "streamed", SdkValue::Bool(true)))
 }

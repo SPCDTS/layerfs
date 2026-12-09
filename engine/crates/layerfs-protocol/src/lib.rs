@@ -10,7 +10,7 @@ mod wire;
 pub mod sdk;
 
 pub use provision::daemon_setup::{KernelRoute, StoreKind};
-pub use provision::store::{DaemonStore, StoreAuthority};
+pub use provision::store::{DaemonStore, R2DaemonConfig, StoreAuthority};
 pub mod daemon;
 pub mod initial_record;
 pub mod provision;

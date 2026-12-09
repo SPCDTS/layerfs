@@ -24,13 +24,10 @@ use std::time::{Duration, Instant};
 /// Short, so the server's own idle close is seen (by the quiet check)
 /// before a request is written rather than after.
 pub(crate) const KEPT_IDLE: Duration = Duration::from_secs(10);
-/// Idle connections one client keeps at most; more are closed.
-const MAX_KEPT: usize = 4;
 
 /// One connection: TCP, or TLS over it.
 pub(crate) enum Connection {
     Plain(TimedSocket),
-    #[cfg(feature = "tls")]
     Tls(Box<native_tls::TlsStream<TimedSocket>>),
 }
 
@@ -55,22 +52,16 @@ impl Connection {
         if !tls {
             return Ok(Self::Plain(socket));
         }
-        #[cfg(feature = "tls")]
-        {
-            let connector = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
-            let stream = connector
-                .connect(host, socket)
-                .map_err(|e| format!("TLS handshake with {host}: {e}"))?;
-            Ok(Self::Tls(Box::new(stream)))
-        }
-        #[cfg(not(feature = "tls"))]
-        Err(format!("TLS to {host}: this build has no tls feature"))
+        let connector = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
+        let stream = connector
+            .connect(host, socket)
+            .map_err(|e| format!("TLS handshake with {host}: {e}"))?;
+        Ok(Self::Tls(Box::new(stream)))
     }
 
     fn check_deadline(&self) -> io::Result<()> {
         let deadline = match self {
             Self::Plain(socket) => socket.deadline,
-            #[cfg(feature = "tls")]
             Self::Tls(stream) => stream.get_ref().deadline,
         };
         super::deadline::remaining(deadline, Duration::from_secs(60)).map(|_| ())
@@ -79,7 +70,6 @@ impl Connection {
     fn socket(&self) -> &TcpStream {
         match self {
             Self::Plain(socket) => &socket.socket,
-            #[cfg(feature = "tls")]
             Self::Tls(stream) => &stream.get_ref().socket,
         }
     }
@@ -102,7 +92,6 @@ impl Read for Connection {
         self.check_deadline()?;
         match self {
             Self::Plain(socket) => socket.read(buffer),
-            #[cfg(feature = "tls")]
             Self::Tls(stream) => stream.read(buffer),
         }
     }
@@ -113,7 +102,6 @@ impl Write for Connection {
         self.check_deadline()?;
         match self {
             Self::Plain(socket) => socket.write(buffer),
-            #[cfg(feature = "tls")]
             Self::Tls(stream) => stream.write(buffer),
         }
     }
@@ -122,15 +110,16 @@ impl Write for Connection {
         self.check_deadline()?;
         match self {
             Self::Plain(socket) => socket.flush(),
-            #[cfg(feature = "tls")]
             Self::Tls(stream) => stream.flush(),
         }
     }
 }
 
 /// A client's idle connections, newest last.
-#[derive(Default)]
-pub(crate) struct Kept(Mutex<Vec<(Connection, Instant)>>);
+pub(crate) struct Kept {
+    idle: Mutex<Vec<(Connection, Instant)>>,
+    max_kept: usize,
+}
 
 impl std::fmt::Debug for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -139,10 +128,17 @@ impl std::fmt::Debug for Kept {
 }
 
 impl Kept {
+    pub(crate) fn new(max_kept: usize) -> Self {
+        Self {
+            idle: Mutex::new(Vec::new()),
+            max_kept,
+        }
+    }
+
     /// The newest idle connection that is recent and quiet, with how long
     /// it was idle; every stale or noisy one met on the way is closed.
     pub(crate) fn take(&self) -> Option<(Connection, Duration)> {
-        let mut idle = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
         idle.retain(|(_, since)| since.elapsed() < KEPT_IDLE);
         while let Some((mut connection, since)) = idle.pop() {
             let quiet_for = since.elapsed();
@@ -156,9 +152,12 @@ impl Kept {
     /// Keeps `connection` for a later request, or closes it when enough
     /// are kept.
     pub(crate) fn put(&self, connection: Connection) {
-        let mut idle = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        if self.max_kept == 0 {
+            return;
+        }
+        let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
         idle.retain(|(_, since)| since.elapsed() < KEPT_IDLE);
-        if idle.len() < MAX_KEPT {
+        if idle.len() < self.max_kept {
             idle.push((connection, Instant::now()));
         }
     }
@@ -172,6 +171,7 @@ pub(crate) struct TimedSocket {
     read_timeout: Duration,
     write_timeout: Duration,
 }
+
 impl Read for TimedSocket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         if self.deadline.is_some() {
@@ -184,6 +184,7 @@ impl Read for TimedSocket {
         self.socket.read(buffer)
     }
 }
+
 impl Write for TimedSocket {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if self.deadline.is_some() {
@@ -195,6 +196,7 @@ impl Write for TimedSocket {
         }
         self.socket.write(buffer)
     }
+
     fn flush(&mut self) -> io::Result<()> {
         if self.deadline.is_some() {
             self.socket

@@ -187,6 +187,37 @@ impl Application {
                 authority.binding.as_slice(),
                 authority.cursor_key,
             )),
+            layerfs_protocol::DaemonStore::Cloudflare {
+                worker_url,
+                store_key,
+                worker_token,
+                r2,
+                cache_dir,
+                authority,
+            } => {
+                let mut selection = layerfs_persistence::CloudflareSelection::new(
+                    worker_url.clone(),
+                    store_key.clone(),
+                    worker_token.clone(),
+                    layerfs_persistence::CloudflareR2Config {
+                        endpoint: r2.endpoint.clone(),
+                        bucket: r2.bucket.clone(),
+                        prefix: r2.prefix.clone(),
+                        region: r2.region.clone(),
+                        access_key: r2.access_key.clone(),
+                        secret_key: r2.secret_key.clone(),
+                        allow_tls: true,
+                        allow_endpoint_path: true,
+                    },
+                    cache_dir,
+                );
+                selection.machine = "host".to_owned();
+                Some((
+                    layerfs_persistence::StoreSelection::Cloudflare(selection),
+                    authority.binding.as_slice(),
+                    authority.cursor_key,
+                ))
+            }
             layerfs_protocol::DaemonStore::Sqlite { install: None, .. } => None,
         };
         let existing = match selected {

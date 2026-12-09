@@ -111,8 +111,11 @@ fn placed(record: &StoreRecord) -> Option<String> {
     }
 }
 
-fn postgresql(record: &StoreRecord) -> bool {
-    matches!(record.kind(), Ok(StoreKind::Postgresql))
+fn remote(record: &StoreRecord) -> bool {
+    matches!(
+        record.kind(),
+        Ok(StoreKind::Postgresql | StoreKind::Cloudflare)
+    )
 }
 
 /// The records under `kind/` of the home that read (`Ok`) and the names of
@@ -185,7 +188,7 @@ impl Records {
         names.extend(
             readable
                 .iter()
-                .filter(|s| postgresql(s))
+                .filter(|s| remote(s))
                 .flat_map(|s| s.attached()),
         );
         names.extend(sandboxes.iter().map(|s| s.machine().to_owned()));
@@ -325,7 +328,7 @@ impl<'a> Reader<'a> {
         match (records.store(store), records.machine(machine)) {
             (Some(Ok(record)), Some(on))
                 if (include_here || !on.here)
-                    && postgresql(record)
+                    && remote(record)
                     && record.is_attached(machine) =>
             {
                 Ok(self.store_reach(record, on))
@@ -370,7 +373,7 @@ impl<'a> Reader<'a> {
                     if !machine.here {
                         children.nodes.extend(
                             (records.stores.iter().flatten())
-                                .filter(|s| postgresql(s) && s.is_attached(name))
+                                .filter(|s| remote(s) && s.is_attached(name))
                                 .map(|s| self.store_reach(s, machine)),
                         );
                     }
@@ -524,7 +527,7 @@ impl<'a> Reader<'a> {
         let on = record.machine();
         let reached = match (records.store(store), records.machine(on)) {
             (Some(Ok(seen)), Some(machine)) => {
-                !machine.here && postgresql(seen) && seen.is_attached(on)
+                !machine.here && remote(seen) && seen.is_attached(on)
             }
             _ => false,
         };
@@ -584,11 +587,13 @@ impl<'a> Reader<'a> {
             }
         }
         fields.push(("engine", SdkValue::opt_text(engine)));
-        if postgresql(record) {
-            fields.push((
-                "machines",
-                layerfs_store::backend::postgresql::connect::machines(record, false),
-            ));
+        if remote(record) {
+            let machines = if matches!(record.kind(), Ok(StoreKind::Cloudflare)) {
+                layerfs_store::backend::cloudflare::connect::machines(record, false)
+            } else {
+                layerfs_store::backend::postgresql::connect::machines(record, false)
+            };
+            fields.push(("machines", machines));
         }
         Node {
             id: Id::new(Kind::Store, name),
@@ -597,10 +602,14 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// PostgreSQL Store `record` as reached from `machine`: `reached` is
+    /// Remote Store `record` as reached from `machine`: `reached` is
     /// the word of its last recorded reach (`ok`, `failed`, null).
     fn store_reach(&self, record: &StoreRecord, machine: &Machine) -> Node {
-        let rows = layerfs_store::backend::postgresql::connect::machines(record, true);
+        let rows = if matches!(record.kind(), Ok(StoreKind::Cloudflare)) {
+            layerfs_store::backend::cloudflare::connect::machines(record, true)
+        } else {
+            layerfs_store::backend::postgresql::connect::machines(record, true)
+        };
         let reached = match &rows {
             SdkValue::List(rows) => (rows.iter())
                 .find(|row| row.get_text("machine") == Some(machine.name.as_str()))

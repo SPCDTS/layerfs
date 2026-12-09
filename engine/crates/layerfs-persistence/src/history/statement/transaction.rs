@@ -43,6 +43,7 @@ impl HistoryProvider {
                 .sqlite_read_session(session)
                 .run(false, |b| f(&Transaction { backend: b })),
             Engine::Postgres(session) => session.run(false, |b| f(&Transaction { backend: b })),
+            Engine::Cloudflare(session) => session.read_tx(f),
         }
     }
     /// One read statement in its own snapshot. On PostgreSQL it runs alone,
@@ -58,6 +59,7 @@ impl HistoryProvider {
                 .sqlite_read_session(session)
                 .run(false, |b| f(&Transaction { backend: b })),
             Engine::Postgres(session) => session.read_statement(|b| f(&Transaction { backend: b })),
+            Engine::Cloudflare(session) => session.read_tx(|tx| f(tx)),
         }
     }
     /// Migrate a read to a single autocommit statement without extending the
@@ -72,7 +74,7 @@ impl HistoryProvider {
             Engine::Postgres(session) => {
                 session.run_as(Mode::Statement, |b| f(&Transaction { backend: b }))
             }
-            Engine::Sqlite(_) => self.read(f),
+            Engine::Sqlite(_) | Engine::Cloudflare(_) => self.read(f),
         }
     }
     /// One mount-path read statement (a Workspace's snapshot by id or by
@@ -100,6 +102,9 @@ impl HistoryProvider {
                 .sqlite_write_session(session)?
                 .run(true, |b| f(&Transaction { backend: b })),
             Engine::Postgres(session) => session.run(true, |b| f(&Transaction { backend: b })),
+            Engine::Cloudflare(_) => Err(layerfs_history::HistoryError::Integrity(
+                "cloudflare history write requires DO RPC",
+            )),
         }
     }
     /// The mark's write: one fixed repeatable-read snapshot on PostgreSQL
@@ -116,6 +121,7 @@ impl HistoryProvider {
                 .sqlite_write_session(session)?
                 .run(true, |b| f(&Transaction { backend: b })),
             Engine::Postgres(session) => session.run_snapshot(|b| f(&Transaction { backend: b })),
+            Engine::Cloudflare(session) => session.read_tx(f),
         }
     }
 }

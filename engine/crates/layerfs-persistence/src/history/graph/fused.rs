@@ -61,6 +61,7 @@ impl HistoryProvider {
             engine: match &self.engine {
                 Engine::Sqlite(session) => Engine::Sqlite(session.clone()),
                 Engine::Postgres(session) => Engine::Postgres(session.clone()),
+                Engine::Cloudflare(session) => Engine::Cloudflare(session.clone()),
             },
         }
     }
@@ -133,6 +134,9 @@ impl Committer {
                 )
             }
             Engine::Sqlite(session) => sqlite(session, tail, request, hints),
+            Engine::Cloudflare(session) => crate::backend::cloudflare::history::commit_fused(
+                session, tail, stack, request, &blocks, time_ms,
+            ),
         }
     }
 }

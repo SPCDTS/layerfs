@@ -268,7 +268,9 @@ impl Observer {
                 )
                 .unwrap(),
             ),
-            StoreSelection::Postgres(_) => Self::Postgres(store.admin()),
+            StoreSelection::Postgres(_) | StoreSelection::Cloudflare(_) => {
+                Self::Postgres(store.admin())
+            }
         }
     }
 

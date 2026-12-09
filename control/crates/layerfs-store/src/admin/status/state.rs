@@ -131,7 +131,7 @@ pub fn recorded_under(record: &StoreRecord, under: Option<&State>) -> Result<Sta
                 return Ok(blocked);
             }
         }
-        Ok(StoreRef::Postgres { .. }) => {}
+        Ok(StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. }) => {}
     }
     Ok(seen(record).unwrap_or(State::Ready))
 }

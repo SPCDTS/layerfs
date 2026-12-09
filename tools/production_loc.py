@@ -523,6 +523,20 @@ def api_javascript_files(api: Path) -> list:
     return files
 
 
+def cloudflare_worker_files(root: Path) -> list:
+    """TypeScript/JavaScript/SQL implementation under cloudflare/worker/src/."""
+    worker_src = root / "cloudflare" / "worker" / "src"
+    if not worker_src.is_dir():
+        return []
+    return [
+        path
+        for path in sorted(worker_src.rglob("*"))
+        if path.is_file()
+        and path.suffix in JS_SUFFIXES + (".sql",)
+        and not any(part in SKIP_DIRS for part in path.relative_to(worker_src).parts)
+    ]
+
+
 def api_files(root: Path) -> list:
     """The binding's Rust and each package's src/ JavaScript, in either layout."""
     files = api_javascript_files(root / "api")
@@ -595,6 +609,8 @@ def crate_of(root: Path, scope: str, path: Path) -> str:
     base = scope_base(root, scope)
     if scope in {"core", "engine", "control", "api"} and rust_crate(root, path):
         return rust_crate(root, path)
+    if scope == "engine" and path.relative_to(root).parts[:3] == ("cloudflare", "worker", "src"):
+        return "cloudflare-worker"
     if scope == "api":
         return api_crate(root, path)
     if scope == "dsh":
@@ -637,6 +653,8 @@ def scope_files(root: Path, scope: str) -> list:
                 if package.parent == base and crate_layer(package_crate(root, package), package) == scope
             }
             files.extend(path for path in rust_files(base) if path.relative_to(base).parts[0] in names)
+        if scope == "engine":
+            files.extend(cloudflare_worker_files(root))
         if scope == "api":
             files.extend(api_files(root))
         return sorted(set(files))

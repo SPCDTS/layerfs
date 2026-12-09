@@ -554,11 +554,14 @@ pub fn store_allowed(
     #[cfg(not(feature = "machine"))]
     let _ = home;
     match target.store_ref {
-        StoreRef::Postgres { .. } if !target.record.is_attached(machine) => {
+        StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. }
+            if !target.record.is_attached(machine) =>
+        {
+            let kind = target.store_ref.kind().as_str();
             let refusal = refused(
                 "InvalidInput",
                 format!(
-                    "machine {machine} is not attached to PostgreSQL Store {}",
+                    "machine {machine} is not attached to {kind} Store {}",
                     target.store
                 ),
             );

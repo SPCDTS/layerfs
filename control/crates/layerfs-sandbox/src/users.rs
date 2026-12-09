@@ -155,6 +155,15 @@ fn forget(home: &Path, name: &str) -> Result<()> {
             ),
         )
     })?;
+    layerfs_store::backend::cloudflare::check::forget_machine(home, name).map_err(|refusal| {
+        layerfs_home::reply::outcome::refused(
+            &refusal.code,
+            format!(
+                "machine {name} was removed, but its Cloudflare Store attachments were not forgotten: {}",
+                refusal.message
+            ),
+        )
+    })?;
     // the home's image copy locks of the machine go with it
     let locks = crate::image::copy::lock::ImageLock::dir(home, name);
     match std::fs::remove_dir_all(&locks) {

@@ -11,6 +11,7 @@
           "kernel": "nfs",
           "sqlite": "in_process",
           "postgresql": { "store_calls": "in_process", "sandbox": true, "reason": null },
+          "cloudflare": { "store_calls": "in_process", "sandbox": true, "reason": null },
           "options": [],
           "description": "the host's own OS, with no VM; Sandboxes run as this user's processes, served over loopback NFS"
         },
@@ -21,6 +22,7 @@
           "kernel": "fuse",
           "sqlite": "worker",
           "postgresql": { "store_calls": "in_process", "sandbox": true, "reason": null },
+          "cloudflare": { "store_calls": "in_process", "sandbox": true, "reason": null },
           "options": [],
           "description": "Docker's kernel (Docker Desktop's VM, or the Linux host); Sandboxes run in Linux namespaces and a cgroup"
         },
@@ -31,6 +33,7 @@
           "kernel": "fuse",
           "sqlite": "worker",
           "postgresql": { "store_calls": "in_process", "sandbox": true, "reason": null },
+          "cloudflare": { "store_calls": "in_process", "sandbox": true, "reason": null },
           "options": [ { "name": "cpus", "kind": "int" }, { "name": "memory", "kind": "size" }, { "name": "disk", "kind": "size" }, { "name": "image", "kind": "text" }, { "name": "os_image", "kind": "text" } ],
           "description": "an Apple container VM (Apple silicon); Sandboxes run in Linux namespaces and a cgroup"
         },
@@ -41,6 +44,7 @@
           "kernel": "fuse",
           "sqlite": "worker",
           "postgresql": { "store_calls": "in_process", "sandbox": true, "reason": null },
+          "cloudflare": { "store_calls": "in_process", "sandbox": true, "reason": null },
           "options": [ { "name": "cpus", "kind": "int" }, { "name": "memory", "kind": "size" }, { "name": "disk", "kind": "size" }, { "name": "image", "kind": "text" }, { "name": "os_image", "kind": "text" } ],
           "description": "a Lima VM (vz); Sandboxes run in Linux namespaces and a cgroup"
         }
@@ -56,6 +60,7 @@
           "kernel": "fuse",
           "sqlite": "in_process",
           "postgresql": { "store_calls": "in_process", "sandbox": true, "reason": null },
+          "cloudflare": { "store_calls": "in_process", "sandbox": true, "reason": null },
           "options": [],
           "description": "the host's own OS, with no VM; Sandboxes run in Linux namespaces and a cgroup"
         },
@@ -66,6 +71,7 @@
           "kernel": "fuse",
           "sqlite": "worker",
           "postgresql": { "store_calls": "in_process", "sandbox": true, "reason": null },
+          "cloudflare": { "store_calls": "in_process", "sandbox": true, "reason": null },
           "options": [],
           "description": "Docker's kernel (Docker Desktop's VM, or the Linux host); Sandboxes run in Linux namespaces and a cgroup"
         },
@@ -76,6 +82,7 @@
           "kernel": null,
           "sqlite": null,
           "postgresql": { "store_calls": "in_process", "sandbox": false, "reason": "apple-container runs on macOS hosts only" },
+          "cloudflare": { "store_calls": "in_process", "sandbox": false, "reason": "apple-container runs on macOS hosts only" },
           "options": [ { "name": "cpus", "kind": "int" }, { "name": "memory", "kind": "size" }, { "name": "disk", "kind": "size" }, { "name": "image", "kind": "text" }, { "name": "os_image", "kind": "text" } ],
           "description": "an Apple container VM (Apple silicon)"
         },
@@ -86,6 +93,7 @@
           "kernel": null,
           "sqlite": null,
           "postgresql": { "store_calls": "in_process", "sandbox": false, "reason": "lima runs on macOS hosts only" },
+          "cloudflare": { "store_calls": "in_process", "sandbox": false, "reason": "lima runs on macOS hosts only" },
           "options": [ { "name": "cpus", "kind": "int" }, { "name": "memory", "kind": "size" }, { "name": "disk", "kind": "size" }, { "name": "image", "kind": "text" }, { "name": "os_image", "kind": "text" } ],
           "description": "a Lima VM (vz)"
         }
@@ -101,6 +109,7 @@
           "kernel": null,
           "sqlite": "worker",
           "postgresql": { "store_calls": "in_process", "sandbox": false, "reason": "no Sandbox backend on Windows" },
+          "cloudflare": { "store_calls": "in_process", "sandbox": false, "reason": "no Sandbox backend on Windows" },
           "options": [],
           "description": "the host's own OS, with no VM"
         },
@@ -111,6 +120,7 @@
           "kernel": null,
           "sqlite": null,
           "postgresql": { "store_calls": "in_process", "sandbox": false, "reason": "docker through WSL2 is not designed yet" },
+          "cloudflare": { "store_calls": "in_process", "sandbox": false, "reason": "docker through WSL2 is not designed yet" },
           "options": [],
           "description": "Docker's kernel (Docker Desktop's VM, or the Linux host)"
         },
@@ -121,6 +131,7 @@
           "kernel": null,
           "sqlite": null,
           "postgresql": { "store_calls": "in_process", "sandbox": false, "reason": "apple-container runs on macOS hosts only" },
+          "cloudflare": { "store_calls": "in_process", "sandbox": false, "reason": "apple-container runs on macOS hosts only" },
           "options": [ { "name": "cpus", "kind": "int" }, { "name": "memory", "kind": "size" }, { "name": "disk", "kind": "size" }, { "name": "image", "kind": "text" }, { "name": "os_image", "kind": "text" } ],
           "description": "an Apple container VM (Apple silicon)"
         },
@@ -131,6 +142,7 @@
           "kernel": null,
           "sqlite": null,
           "postgresql": { "store_calls": "in_process", "sandbox": false, "reason": "lima runs on macOS hosts only" },
+          "cloudflare": { "store_calls": "in_process", "sandbox": false, "reason": "lima runs on macOS hosts only" },
           "options": [ { "name": "cpus", "kind": "int" }, { "name": "memory", "kind": "size" }, { "name": "disk", "kind": "size" }, { "name": "image", "kind": "text" }, { "name": "os_image", "kind": "text" } ],
           "description": "a Lima VM (vz)"
         }

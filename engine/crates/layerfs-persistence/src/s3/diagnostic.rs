@@ -1,8 +1,8 @@
 //! Narrow diagnostic requests: one list page and version-owned temporary probes.
-use super::client::{refused, xml_text};
+use super::client::{refused, xml_text, S3Client};
 use super::http::Body;
-use super::{deadline, sign, S3Client};
-use crate::backup::bucket::RemoteError;
+use super::types::RemoteError;
+use super::{deadline, sign};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
@@ -17,11 +17,13 @@ pub struct DiagnosticObject {
     token: String,
     binding: (String, String, String),
 }
+
 impl DiagnosticObject {
     /// Relative generated key, never an existing backup's key.
     pub fn name(&self) -> &str {
         &self.name
     }
+
     /// Exact non-null immutable version this probe owns.
     pub fn version(&self) -> &str {
         &self.version
@@ -36,6 +38,7 @@ impl S3Client {
             self.config().prefix.clone(),
         )
     }
+
     fn diagnostic_owner(&self, object: &DiagnosticObject) -> Result<(), RemoteError> {
         if object.binding != self.diagnostic_binding() || object.name != probe_name(&object.token)?
         {
@@ -50,10 +53,11 @@ impl S3Client {
     /// Returned keys are validated and discarded rather than disclosed.
     pub fn diagnostic_list(&self, until: Instant) -> Result<(), RemoteError> {
         deadline::within(until, || {
+            let bucket_path = self.config().bucket_path()?;
             let prefix = self.config().key("");
             let reply = self.send(
                 "GET",
-                &format!("/{}", self.config().bucket),
+                &bucket_path,
                 &[
                     ("list-type", "2".into()),
                     ("prefix", prefix.clone()),
@@ -95,9 +99,10 @@ impl S3Client {
     /// Suspended/unversioned/denied/unsupported destinations are never written.
     pub fn diagnostic_versioning(&self, until: Instant) -> Result<(), RemoteError> {
         deadline::within(until, || {
+            let bucket_path = self.config().bucket_path()?;
             let reply = self.send(
                 "GET",
-                &format!("/{}", self.config().bucket),
+                &bucket_path,
                 &[("versioning", String::new())],
                 BTreeMap::new(),
                 Body::Empty,
@@ -146,7 +151,10 @@ impl S3Client {
                 None,
             )?;
             if reply.status == 501 {
-                return Err(RemoteError::Unsupported("provider does not implement the conditional probe operation; no fallback attempted".into()));
+                return Err(RemoteError::Unsupported(
+                    "provider does not implement the conditional probe operation; no fallback attempted"
+                        .into(),
+                ));
             }
             if reply.status >= 500 || ((200..300).contains(&reply.status) && reply.status != 200) {
                 return Err(RemoteError::Uncertain(
@@ -298,9 +306,11 @@ fn probe_name(token: &str) -> Result<String, RemoteError> {
     }
     Ok(format!("{DIAGNOSTIC_PREFIX}/{token}/probe"))
 }
+
 fn payload(token: &str) -> Vec<u8> {
     format!("LayerFS diagnostic probe v1\n{token}\n").into_bytes()
 }
+
 fn version(headers: &BTreeMap<String, String>) -> Result<String, RemoteError> {
     headers
         .get("x-amz-version-id")

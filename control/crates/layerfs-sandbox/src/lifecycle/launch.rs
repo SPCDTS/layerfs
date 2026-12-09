@@ -241,7 +241,8 @@ fn checked(request: &ProviderCreate, manifest: Option<&StoreManifest>) -> Result
             }
             Ok(())
         }
-        (layerfs_protocol::DaemonStore::Postgres { .. }, None) => Ok(()),
+        (layerfs_protocol::DaemonStore::Postgres { .. }, None)
+        | (layerfs_protocol::DaemonStore::Cloudflare { .. }, None) => Ok(()),
         (layerfs_protocol::DaemonStore::Sqlite { .. }, Some(_)) => Ok(()),
         _ => Err(SandboxCause::Setup(ControlError(
             "a Store file with no volume, or a PostgreSQL Store with one",

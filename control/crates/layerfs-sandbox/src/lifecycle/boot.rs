@@ -264,6 +264,20 @@ pub fn start_daemon(
             )
         }
         OpenedStore::Postgres(selected) => (None, *selected, None),
+        OpenedStore::Cloudflare(mut selected) => {
+            if namespaces {
+                if let Some(parent) = paths.overlay.parent() {
+                    let host_cache = parent.join("cloudflare-cache");
+                    layerfs_home::disk::private_dir(&host_cache)?;
+                    if let Ok(rel) = host_cache.strip_prefix(&env_dir) {
+                        if let DaemonStore::Cloudflare { cache_dir, .. } = &mut *selected {
+                            *cache_dir = path_text(&Path::new(crate::SANDBOX_DAEMON).join(rel))?;
+                        }
+                    }
+                }
+            }
+            (None, *selected, None)
+        }
     };
     let mut setup =
         crate::lifecycle::serve::setup(daemon.private, controller.public, daemon_store, route);
@@ -301,7 +315,7 @@ pub fn start_daemon(
                 .map(|hosts| hosts.join(","))
                 .unwrap_or_default(),
         ),
-        DaemonStore::Sqlite { .. } => None,
+        DaemonStore::Sqlite { .. } | DaemonStore::Cloudflare { .. } => None,
     };
     let request = ProviderCreate {
         launch: LaunchRequest {

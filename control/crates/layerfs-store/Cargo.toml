@@ -19,8 +19,8 @@ layerfs-home = { path = "../layerfs-home" }
 layerfs-machine = { path = "../layerfs-machine" }
 # The bucket drivers' sha256 manifests (backup/bucket/).
 sha2 = "=0.11.0"
-# https:// bucket endpoints, checked against the system's roots.
-native-tls = { version = "=0.2.18", optional = true }
+# https:// bucket and Cloudflare endpoints, checked against the system's roots.
+native-tls = "=0.2.18"
 libc = "=0.2.189"
 # `resource` and `process`: the host worker keeps a held PostgreSQL
 # password out of core dumps (#819 P-B).
@@ -36,7 +36,7 @@ s3_api = []
 # https:// remotes: Cloudflare R2, MinIO behind TLS, checked against the
 # system's roots. Off by default; the sealed Linux build the worker runs
 # turns it on.
-tls = ["s3_api", "dep:native-tls"]
+tls = ["s3_api"]
 # The MinIO provider over the S3 API.
 minio = ["s3_api"]
 # The host worker's fault switches and shorter waits, for its tests only

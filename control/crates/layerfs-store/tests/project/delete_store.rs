@@ -89,6 +89,7 @@ fn shop(tag: &str) -> Option<(PathBuf, OpenArgs, LayerStackId)> {
         store_path: Some(paths::store_file(&home, "shop").display().to_string()),
         store_record: Some(record.to_record().clone()),
         postgresql: None,
+        cloudflare: None,
     };
     let stack = with_service(&open, |service| {
         Ok(lookup::project(&service.store, "app").unwrap().id)

@@ -17,12 +17,21 @@ impl HistoryCatalog for HistoryProvider {
         )
     }
     fn statistics(&self) -> HistoryResult<StoreStatistics> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::statistics(session);
+        }
         HistoryProvider::statistics(self)
     }
     fn record_init(&self, totals: &InitStatistics) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::record_init(session, totals);
+        }
         HistoryProvider::record_init(self, totals)
     }
     fn record_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::record_bindings(session, rows);
+        }
         self.write(|tx| hints::record(tx, rows))
     }
     fn record_overflow_bindings(&self, rows: &[BindingHint]) -> HistoryResult<()> {
@@ -154,6 +163,13 @@ impl HistoryCatalog for HistoryProvider {
         Ok(out)
     }
     fn record_file_digests(&self, rows: &[layerfs_history::FileDigest]) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::record_file_digests(
+                session,
+                rows,
+                self.digest_floor,
+            );
+        }
         // A window of only small files records nothing: no write transaction,
         // so no lane row and no round trips (#768).
         if rows.iter().all(|row| row.length < self.digest_floor) {
@@ -220,6 +236,9 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn branch_snapshot(&self, id: BranchId) -> HistoryResult<Option<BranchSnapshot>> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            session.sync()?;
+        }
         self.read_statement(|tx| branch::branch_snapshot(tx, id))
     }
 
@@ -227,6 +246,9 @@ impl HistoryCatalog for HistoryProvider {
         &self,
         id: BranchId,
     ) -> HistoryResult<Option<(BranchSnapshot, HistoryName)>> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            session.sync()?;
+        }
         self.read_mount_statement(|tx| branch::branch_snapshot_with_stack_name(tx, id))
     }
 
@@ -235,6 +257,9 @@ impl HistoryCatalog for HistoryProvider {
         stack: &HistoryName,
         branch: &HistoryName,
     ) -> HistoryResult<NamedSnapshot> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            session.sync()?;
+        }
         self.read_mount_statement(|tx| branch::branch_snapshot_named(tx, stack, branch))
     }
 
@@ -250,6 +275,10 @@ impl HistoryCatalog for HistoryProvider {
             }
             // Today's statements in today's order: the default's body.
             crate::backend::Engine::Sqlite(_) => {
+                layerfs_history::catalog::read_context_serial(self, project, target)
+            }
+            crate::backend::Engine::Cloudflare(session) => {
+                session.sync()?;
                 layerfs_history::catalog::read_context_serial(self, project, target)
             }
         }
@@ -284,7 +313,7 @@ impl HistoryCatalog for HistoryProvider {
             crate::backend::Engine::Postgres(_) => self.read_statement_once(|tx| {
                 branch::branches_from_checked(tx, stack, from, inclusive, limit)
             }),
-            crate::backend::Engine::Sqlite(_) => {
+            crate::backend::Engine::Sqlite(_) | crate::backend::Engine::Cloudflare(_) => {
                 self.read(|tx| branch::branches_from(tx, stack, from, inclusive, limit))
             }
         }
@@ -307,6 +336,9 @@ impl HistoryCatalog for HistoryProvider {
     // A lost publication reply's one lookup (#776 R1): rare, so a read
     // transaction rather than a schema-qualified one-statement read.
     fn commit_by_attempt(&self, attempt: CommitAttempt) -> HistoryResult<Option<CommitRecord>> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::commit_by_attempt(session, attempt);
+        }
         self.read(|tx| commit::commit_by_attempt(tx, attempt))
     }
 
@@ -378,18 +410,34 @@ impl HistoryCatalog for HistoryProvider {
         &self,
         request: &StackInitialization,
     ) -> HistoryResult<LayerStackRecord> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::initialize_layerstack(session, request);
+        }
         self.write(|tx| layerstack::initialize_layerstack(tx, request))
     }
 
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::fork(session, request);
+        }
         self.write(|tx| branch::fork(tx, request))
     }
 
     fn remove_layerstack(&self, stack: LayerStackId) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::remove_layerstack(session, stack);
+        }
         self.write(|tx| super::graph::removal::remove_layerstack(tx, stack))
     }
 
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::mark_stack_deleted(
+                session,
+                stack,
+                deleted_ms,
+            );
+        }
         self.write(|tx| layerstack::mark_stack_deleted(tx, stack, deleted_ms))
     }
 
@@ -403,6 +451,9 @@ impl HistoryCatalog for HistoryProvider {
                 self.sqlite_write_session(session)?.hold_lane()?,
             ))),
             crate::backend::Engine::Postgres(session) => {
+                Ok(PublishLane::new(Box::new(session.hold_lane()?)))
+            }
+            crate::backend::Engine::Cloudflare(session) => {
                 Ok(PublishLane::new(Box::new(session.hold_lane()?)))
             }
         }
@@ -425,6 +476,10 @@ impl HistoryCatalog for HistoryProvider {
                 let (hold, unmoved) = session.hold_lane_unmoved(Some(probe))?;
                 Ok((PublishLane::new(Box::new(hold)), unmoved))
             }
+            crate::backend::Engine::Cloudflare(session) => {
+                let (hold, unmoved) = session.hold_lane_unmoved(Some((branch, head, base)))?;
+                Ok((PublishLane::new(Box::new(hold)), unmoved))
+            }
             crate::backend::Engine::Sqlite(_) => Ok((self.publish_lane()?, false)),
         }
     }
@@ -435,14 +490,21 @@ impl HistoryCatalog for HistoryProvider {
             // answered, even with an error, nothing applies it later.
             crate::backend::Engine::Sqlite(_) => Ok(()),
             crate::backend::Engine::Postgres(session) => Ok(session.pass_lane()?),
+            crate::backend::Engine::Cloudflare(session) => session.pass_lane(),
         }
     }
 
     fn commit_branch(&self, request: &CommitRequest) -> HistoryResult<CommitOutcome> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::commit_branch(session, request);
+        }
         self.write(|tx| commit::commit_branch(tx, request))
     }
 
     fn add_layer(&self, request: &AddLayerRequest) -> HistoryResult<AddLayerOutcome> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::add_layer(session, request, None);
+        }
         self.write(|tx| layerstack::add_layer(tx, request, None))
     }
 
@@ -451,22 +513,41 @@ impl HistoryCatalog for HistoryProvider {
         request: &AddLayerRequest,
         root: layerfs_content::ObjectId,
     ) -> HistoryResult<AddLayerOutcome> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::add_layer(session, request, Some(root));
+        }
         self.write(|tx| layerstack::add_layer(tx, request, Some(root)))
     }
 
     fn merge_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::merge_branch(session, request, false);
+        }
         self.write(|tx| merge::merge_branch(tx, request, merge::Into::New))
     }
 
     fn merge_into_branch(&self, request: &BranchMergeRequest) -> HistoryResult<BranchSnapshot> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::merge_branch(session, request, true);
+        }
         self.write(|tx| merge::merge_branch(tx, request, merge::Into::Existing))
     }
 
     fn mark_branch_removed(&self, branch: BranchId, removed_ms: i64) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::mark_branch_removed(
+                session,
+                branch,
+                removed_ms,
+            );
+        }
         self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms))
     }
 
     fn reserve_inodes(&self, request: &ReserveRequest) -> HistoryResult<Reservation> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::reserve_inodes(session, request);
+        }
         // #818 W4: on PostgreSQL, outside a held lane, one message whose
         // checks run on the server; a count of zero keeps the transaction
         // and its refusal order.
@@ -486,6 +567,15 @@ impl HistoryCatalog for HistoryProvider {
         frontier_serial: u64,
         removed_ms: i64,
     ) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::mark_path_removed(
+                session,
+                stack,
+                path,
+                frontier_serial,
+                removed_ms,
+            );
+        }
         self.write(|tx| {
             super::index::paths::mark(
                 tx,
@@ -499,6 +589,9 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn remove_path(&self, request: &PathRemovalRequest) -> HistoryResult<PathRemovalOutcome> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::remove_path(session, request);
+        }
         self.write(|tx| super::index::paths::remove_path(tx, request, &self.trace_salt))
     }
 
@@ -522,7 +615,7 @@ impl HistoryCatalog for HistoryProvider {
                 self.read_statement(|tx| super::lineage::records::chain_window(tx, head, count))
             }
             // Today's statements in today's order: the default's body.
-            crate::backend::Engine::Sqlite(_) => {
+            crate::backend::Engine::Sqlite(_) | crate::backend::Engine::Cloudflare(_) => {
                 layerfs_history::catalog::first_parent_window_serial(self, head, count)
             }
         }
@@ -545,12 +638,20 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn remove_unreachable(&self, stack: LayerStackId, dry_run: bool) -> HistoryResult<u64> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::remove_unreachable(
+                session, stack, dry_run,
+            );
+        }
         // The mark and the prune share one write transaction and one lane:
         // reachability can never be older than the rows it is about to delete.
         self.write(|tx| super::super::gc::mark::history::remove_unreachable(tx, stack, dry_run))
     }
 
     fn gc_register(&self, intent: &GcIntent) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_register(session, intent);
+        }
         super::super::gc::admission::intents::register(self, intent)
     }
 
@@ -560,18 +661,34 @@ impl HistoryCatalog for HistoryProvider {
         stack: LayerStackId,
         node: NodeId,
     ) -> HistoryResult<layerfs_history::MountMarkers> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_register_mount(
+                session,
+                intent,
+                Some((stack, node)),
+            );
+        }
         super::super::gc::admission::intents::register_mount(self, intent, Some((stack, node)))
     }
 
     fn gc_release(&self, op_id: &[u8; 16]) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_release(session, op_id);
+        }
         super::super::gc::admission::intents::release(self, op_id)
     }
 
     fn gc_release_done(&self, op_id: &[u8; 16], evidence: &str) -> HistoryResult<bool> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_release_done(session, op_id, evidence);
+        }
         super::super::gc::admission::intents::release_done(self, op_id, evidence)
     }
 
     fn gc_mark_uncertain(&self, op_id: &[u8; 16]) -> HistoryResult<bool> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_mark_uncertain(session, op_id);
+        }
         super::super::gc::admission::intents::mark_uncertain(self, op_id)
     }
 
@@ -585,6 +702,14 @@ impl HistoryCatalog for HistoryProvider {
         removed_ms: i64,
         intent: &GcIntent,
     ) -> HistoryResult<()> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_remove_branch(
+                session,
+                branch,
+                removed_ms,
+                intent,
+            );
+        }
         super::super::gc::admission::intents::remove_branch(self, branch, removed_ms, intent)
     }
 
@@ -594,6 +719,14 @@ impl HistoryCatalog for HistoryProvider {
         deleted_ms: i64,
         intent: &GcIntent,
     ) -> HistoryResult<GcDeletion> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_delete_stack(
+                session,
+                stack,
+                deleted_ms,
+                intent,
+            );
+        }
         super::super::gc::admission::intents::delete_stack(self, stack, deleted_ms, intent)
     }
 
@@ -603,6 +736,11 @@ impl HistoryCatalog for HistoryProvider {
         checked: &[NodeId],
         intent: &GcIntent,
     ) -> HistoryResult<PathRemovalOutcome> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_remove_path(
+                session, request, checked, intent,
+            );
+        }
         super::super::gc::admission::intents::remove_path(self, request, checked, intent)
     }
 
@@ -627,6 +765,13 @@ impl HistoryCatalog for HistoryProvider {
     }
 
     fn gc_reconcile_machine(&self, machine: &str, incarnation: &str) -> HistoryResult<GcReconcile> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::gc_ops::gc_reconcile_machine(
+                session,
+                machine,
+                incarnation,
+            );
+        }
         super::super::gc::admission::intents::reconcile_machine(self, machine, incarnation)
     }
 }

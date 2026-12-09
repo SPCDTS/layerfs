@@ -42,7 +42,7 @@ pub struct Worker {
 /// Where a call on Store `store` runs.
 pub fn plan(home: &Path, store: &StoreRef) -> Result<Executor> {
     match store {
-        StoreRef::Postgres { .. } => Ok(Executor::Local),
+        StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. } => Ok(Executor::Local),
         StoreRef::Sqlite { name, machine } => {
             on_machine(home, machine).map_err(|refusal| blocked(name, machine, refusal))
         }

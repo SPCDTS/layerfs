@@ -102,6 +102,12 @@ pub fn create_with(
             format!("Store {store} is a PostgreSQL database; back it up with PostgreSQL's tools"),
         ));
     }
+    if let StoreRef::Cloudflare { .. } = store_ref {
+        return Err(refused(
+            "InvalidInput",
+            format!("Store {store} is a Cloudflare Store stored in DO + R2"),
+        ));
+    }
     record.unblocked()?;
     let driver = bucket_record.driver(&home)?;
     let machine = store_ref.machine()?.to_owned();

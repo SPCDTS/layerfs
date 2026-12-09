@@ -9,6 +9,7 @@ use std::sync::Arc;
 pub(crate) enum Opened {
     Sqlite(SqliteHandles),
     Postgres(layerfs_persistence::PostgresHandles),
+    Cloudflare(layerfs_persistence::CloudflareHandles),
 }
 
 impl Opened {
@@ -26,6 +27,12 @@ impl Opened {
                 layerfs_persistence::PostgresHandles::open_writable(selection, binding, cursor_key)
                     .map(Self::Postgres)
             }
+            StoreSelection::Cloudflare(selection) => {
+                layerfs_persistence::CloudflareHandles::open_writable(
+                    selection, binding, cursor_key,
+                )
+                .map(Self::Cloudflare)
+            }
         };
         opened.map_err(InitError::Persistence)
     }
@@ -34,6 +41,7 @@ impl Opened {
         match self {
             Self::Sqlite(handles) => handles.storage.clone(),
             Self::Postgres(handles) => handles.storage.clone(),
+            Self::Cloudflare(handles) => handles.storage.clone(),
         }
     }
 
@@ -41,6 +49,7 @@ impl Opened {
         match self {
             Self::Sqlite(handles) => &handles.history,
             Self::Postgres(handles) => &handles.history,
+            Self::Cloudflare(handles) => &handles.history,
         }
     }
 
@@ -48,14 +57,16 @@ impl Opened {
         match self {
             Self::Sqlite(handles) => &handles.acquisition,
             Self::Postgres(handles) => &handles.acquisition,
+            Self::Cloudflare(handles) => &handles.acquisition,
         }
     }
 
-    /// The engine version: SQLite's, or `postgresql <server version>`.
+    /// The engine version: SQLite's, `postgresql <server version>`, or `cloudflare/1`.
     pub(crate) fn version(&self) -> String {
         match self {
             Self::Sqlite(handles) => handles.profile().sqlite_version.clone(),
             Self::Postgres(handles) => format!("postgresql {}", handles.storage.server_version()),
+            Self::Cloudflare(_) => "cloudflare/1".to_owned(),
         }
     }
 
@@ -64,6 +75,7 @@ impl Opened {
         match self {
             Self::Sqlite(handles) => handles.close(),
             Self::Postgres(handles) => handles.close(),
+            Self::Cloudflare(handles) => handles.close(),
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Runs the store node's checks in probe order.
 use super::super::Probe;
-use super::{leftovers, postgresql, sqlite};
+use super::{cloudflare, leftovers, postgresql, sqlite};
 use crate::doctor::verdict::{Status, Verdict};
 use layerfs_protocol::sdk::SdkValue;
 use layerfs_store::admin::record::identity::{self, Identity};
@@ -29,6 +29,7 @@ pub fn probe(probe: &Probe<'_>) -> Verdict {
     };
     let reached = match record.store_ref() {
         Ok(StoreRef::Postgres { .. }) => postgresql::probe(probe, &record, &identity),
+        Ok(StoreRef::Cloudflare { .. }) => cloudflare::probe(probe, &record, &identity),
         Ok(StoreRef::Sqlite { .. }) => sqlite::probe(probe, &record, &identity),
         Err(refusal) => Verdict::found(
             Status::Error,

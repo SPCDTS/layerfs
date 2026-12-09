@@ -17,6 +17,7 @@ pub fn version() -> ExitCode {
     let features = [
         ("machine", cfg!(feature = "machine")),
         ("postgresql", true),
+        ("cloudflare", true),
         ("tls", cfg!(feature = "tls")),
         // R5: a namespaces Sandbox runs its daemon through the bundle's
         // runtime layer (its loader and libraries, a static bash), so an

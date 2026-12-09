@@ -48,6 +48,9 @@ pub fn store_call(
     if let StoreRef::Postgres { .. } = target.store_ref {
         return postgresql(&home, target, method, (args, &record), lease);
     }
+    if let StoreRef::Cloudflare { .. } = target.store_ref {
+        return cloudflare(&home, target, method, (args, &record), lease);
+    }
     // the record read under the lock, parsed once (R4)
     match plan(&home, record.store_ref()?)? {
         Executor::Local => {
@@ -118,6 +121,7 @@ impl CallFrame {
             store_path: text("storePath"),
             store_record: fields.get("store_record").cloned(),
             postgresql: fields.get("postgresql").map(PgSelection::read),
+            cloudflare: None,
         }
     }
 
@@ -201,7 +205,26 @@ fn postgresql(
             url: Some(url),
             ..PgSelection::default()
         }),
+        ..OpenArgs::default()
     };
+    cache::run(
+        method,
+        &open,
+        SdkValue::Map(with_project(args, target)),
+        Some(lease),
+    )
+}
+
+fn cloudflare(
+    home: &Path,
+    target: &Target,
+    method: &str,
+    (args, record): (Vec<(String, SdkValue)>, &StoreRecord),
+    lease: lease::Lease,
+) -> Outcome {
+    let selection = crate::backend::cloudflare::open::selection(home, &target.record)?;
+    let mut open = OpenArgs::cloudflare_dialled(home, &target.store, record, &selection);
+    open.project = Some(target.project.clone());
     cache::run(
         method,
         &open,
