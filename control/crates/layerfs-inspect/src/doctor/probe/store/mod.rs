@@ -16,6 +16,7 @@
 //! mount holders' finding has a proven remedy; every other finding answers
 //! `no_fix_reason` (D6). An orphan holder is an error on the Store but
 //! blocks nothing below it: projects depend on the Store's connection.
+mod cloudflare;
 pub mod leftovers;
 pub mod mount_holders;
 mod postgresql;

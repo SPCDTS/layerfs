@@ -30,6 +30,10 @@ pub fn postgresql_record(home: &Path, name: &str) -> Result<StoreRecord> {
                 "Store {name} is a sqlite Store, which has no connection; `layerfs store remove {name}` deletes it"
             ),
         )),
+        StoreKind::Cloudflare => Err(refused(
+            "InvalidInput",
+            format!("Store {name} is a Cloudflare Store, not a PostgreSQL Store"),
+        )),
     }
 }
 

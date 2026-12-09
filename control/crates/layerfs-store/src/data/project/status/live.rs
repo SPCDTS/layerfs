@@ -59,6 +59,23 @@ fn projects_on(
                     crate::backend::postgresql::diagnostic::catalog_before(record, deadline)?;
                 listing::listed_catalog(&handles.history, stats).map_err(failed)
             }
+            StoreRef::Cloudflare { .. } => {
+                let mut selection = crate::backend::cloudflare::open::selection(home, record)?;
+                selection.prefetch_max_packs = 0;
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                selection.connect_timeout = selection.connect_timeout.min(rem);
+                selection.io_timeout = selection.io_timeout.min(rem);
+                let identity = crate::admin::record::identity::identity_in(record)?;
+                let handles = layerfs_persistence::CloudflareHandles::open_read_only(
+                    &selection,
+                    &identity.binding,
+                    identity.cursor_key,
+                )
+                .map_err(failed)?;
+                let out = listing::listed_catalog(&handles.history, stats).map_err(failed);
+                handles.close();
+                out
+            }
             StoreRef::Sqlite { .. } => {
                 let path = layerfs_home::disk::paths::store_file(home, store);
                 layerfs_store_service::store::kernel_guard::check(&path).map_err(|reason| {

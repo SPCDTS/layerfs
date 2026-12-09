@@ -20,7 +20,7 @@
 //! temporary tables of the writer's connection
 //! (`backend/postgresql/merge_records.rs`), which the connection's end removes.
 
-use crate::backend::{postgresql, sqlite};
+use crate::backend::{cloudflare, postgresql, sqlite};
 use layerfs_content::{
     ContentError, ContentResult, EditRecordApply, EditRecordChange, EditRecordExpected,
     EditRecordKey, IndexedEditBacking,
@@ -100,6 +100,8 @@ pub(crate) enum Scratch {
     Sqlite(Arc<sqlite::session::connection::Session>),
     /// A PostgreSQL writer connection's temporary tables (#506 d).
     Postgres(Arc<postgresql::session::connection::Session>),
+    /// Local temporary SQLite scratch for a Cloudflare Store.
+    Cloudflare(Arc<cloudflare::merge_scratch::CloudflareScratch>),
 }
 
 /// A key window: keys after a bound, or every key but one.
@@ -354,6 +356,7 @@ impl Scratch {
         match self {
             Self::Sqlite(session) => sqlite::merge_records::register(session),
             Self::Postgres(session) => postgresql::merge_records::register(session),
+            Self::Cloudflare(scratch) => scratch.register(),
         }
     }
 
@@ -363,6 +366,7 @@ impl Scratch {
         match self {
             Self::Sqlite(session) => sqlite::merge_records::remove(session, operation, token),
             Self::Postgres(session) => postgresql::merge_records::remove(session, operation, token),
+            Self::Cloudflare(scratch) => scratch.remove(operation, token),
         }
     }
 
@@ -373,6 +377,7 @@ impl Scratch {
             Self::Postgres(session) => {
                 postgresql::merge_records::refresh(session, operation, token)
             }
+            Self::Cloudflare(scratch) => scratch.refresh(operation, token),
         }
     }
 
@@ -393,6 +398,7 @@ impl Scratch {
             Self::Postgres(session) => {
                 postgresql::merge_records::keys(session, operation, token, window, kind, bound)
             }
+            Self::Cloudflare(scratch) => scratch.keys(operation, token, window, kind, bound),
         }
     }
 
@@ -409,6 +415,7 @@ impl Scratch {
             Self::Postgres(session) => {
                 postgresql::merge_records::stored(session, operation, token, keys)
             }
+            Self::Cloudflare(scratch) => scratch.stored(operation, token, keys),
         }
     }
 
@@ -426,6 +433,7 @@ impl Scratch {
             Self::Postgres(session) => {
                 postgresql::merge_records::flush(session, operation, token, pending)
             }
+            Self::Cloudflare(scratch) => scratch.flush(operation, token, pending),
         }
     }
 }

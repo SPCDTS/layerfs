@@ -95,6 +95,9 @@ fn compact(store: &TestStore, op: u64) -> String {
             handles.close();
             result
         }
+        StoreSelection::Cloudflare(_) => {
+            unreachable!("cloudflare compaction is tested separately")
+        }
         StoreSelection::Sqlite(config) => {
             match SqliteHandles::open_writable(config.clone(), &store.binding, adversary::CURSOR) {
                 Ok(handles) => handles.compact(&request),

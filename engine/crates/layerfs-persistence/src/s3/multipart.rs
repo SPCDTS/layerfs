@@ -1,11 +1,10 @@
 //! S3 multipart upload: create, equal-sized parts, complete; abort on any
 //! failure, a stop included. Each request is sent once. An abort is a new
 //! request that discards the upload, not a resend of the failed one.
-use crate::backup::bucket::driver::{Metadata, Span};
-use crate::backup::bucket::error::RemoteError;
-use crate::backup::s3_api::client::{hash_span, metadata_headers, refused, xml_text, S3Client};
-use crate::backup::s3_api::http::Body;
-use crate::backup::s3_api::sign;
+use super::client::{hash_span, metadata_headers, refused, xml_text, S3Client};
+use super::http::Body;
+use super::sign;
+use super::types::{check_stop, Metadata, RemoteError, Span, TransferObserver};
 use std::collections::BTreeMap;
 use std::fs::File;
 
@@ -35,39 +34,143 @@ pub fn part_size(length: u64, configured: u64) -> Result<u64, RemoteError> {
     Ok(size)
 }
 
-pub(crate) fn upload(
+enum UploadSource<'a> {
+    File { file: &'a mut File, offset: u64 },
+    Bytes(&'a [u8]),
+}
+
+impl UploadSource<'_> {
+    fn send_part(
+        &mut self,
+        client: &S3Client,
+        object: &str,
+        upload: &str,
+        number: u64,
+        offset: u64,
+        length: u64,
+        observer: Option<&dyn TransferObserver>,
+    ) -> Result<String, RemoteError> {
+        let query = [
+            ("partNumber", number.to_string()),
+            ("uploadId", upload.to_owned()),
+        ];
+        let reply = match self {
+            Self::File { file, offset: base } => {
+                let span = Span {
+                    offset: *base + offset,
+                    length,
+                };
+                let payload = hash_span(file, span, observer)?;
+                client.send_with(
+                    "PUT",
+                    object,
+                    &query,
+                    BTreeMap::new(),
+                    Body::File { file, span },
+                    payload,
+                    None,
+                    observer,
+                )?
+            }
+            Self::Bytes(all) => {
+                let start = offset as usize;
+                let end = start + length as usize;
+                let slice = &all[start..end];
+                let payload = sign::hash(slice);
+                client.send_with(
+                    "PUT",
+                    object,
+                    &query,
+                    BTreeMap::new(),
+                    Body::Bytes(slice),
+                    payload,
+                    None,
+                    observer,
+                )?
+            }
+        };
+        if reply.status != 200 {
+            return Err(refused(&reply));
+        }
+        reply
+            .headers
+            .get("etag")
+            .filter(|etag| !etag.is_empty())
+            .cloned()
+            .ok_or_else(|| RemoteError::Uncertain(format!("part {number} of {object}: no ETag")))
+    }
+}
+
+pub(crate) fn upload_file(
     client: &S3Client,
     object: &str,
     file: &mut File,
     span: Span,
     metadata: &Metadata,
+    observer: Option<&dyn TransferObserver>,
 ) -> Result<(), RemoteError> {
-    let size = part_size(span.length, client.config().part_size)?;
+    upload_source(
+        client,
+        object,
+        UploadSource::File {
+            file,
+            offset: span.offset,
+        },
+        span.length,
+        metadata,
+        observer,
+    )
+}
+
+pub(crate) fn upload_bytes(
+    client: &S3Client,
+    object: &str,
+    bytes: &[u8],
+    metadata: &Metadata,
+    observer: Option<&dyn TransferObserver>,
+) -> Result<(), RemoteError> {
+    upload_source(
+        client,
+        object,
+        UploadSource::Bytes(bytes),
+        bytes.len() as u64,
+        metadata,
+        observer,
+    )
+}
+
+fn upload_source(
+    client: &S3Client,
+    object: &str,
+    mut source: UploadSource<'_>,
+    total_length: u64,
+    metadata: &Metadata,
+    observer: Option<&dyn TransferObserver>,
+) -> Result<(), RemoteError> {
+    let size = part_size(total_length, client.config().part_size)?;
     let max_request = client.config().limits.max_request;
     if size > max_request {
         return Err(RemoteError::Invalid(format!(
-            "{} bytes need parts of {size}, above the provider's request limit {max_request}",
-            span.length
+            "{total_length} bytes need parts of {size}, above the provider's request limit {max_request}"
         )));
     }
-    let upload = create(client, object, metadata)?;
+    let upload = create(client, object, metadata, observer)?;
     let mut completing = false;
     let result = (|| {
         let mut etags = Vec::new();
         let mut offset = 0;
-        while offset < span.length {
-            crate::backup::bucket::progress::check_stop()?;
-            let part = Span {
-                offset: span.offset + offset,
-                length: size.min(span.length - offset),
-            };
+        while offset < total_length {
+            check_stop(observer)?;
+            let length = size.min(total_length - offset);
             let number = etags.len() as u64 + 1;
-            etags.push(send_part(client, object, &upload, number, file, part)?);
-            offset += part.length;
+            etags.push(source.send_part(
+                client, object, &upload, number, offset, length, observer,
+            )?);
+            offset += length;
         }
-        crate::backup::bucket::progress::check_stop()?;
+        check_stop(observer)?;
         completing = true;
-        complete(client, object, &upload, &etags)
+        complete(client, object, &upload, &etags, observer)
     })();
     match result {
         Ok(()) => Ok(()),
@@ -90,13 +193,18 @@ pub(crate) fn upload(
     }
 }
 
-fn create(client: &S3Client, object: &str, metadata: &Metadata) -> Result<String, RemoteError> {
+fn create(
+    client: &S3Client,
+    object: &str,
+    metadata: &Metadata,
+    observer: Option<&dyn TransferObserver>,
+) -> Result<String, RemoteError> {
     let mut headers = metadata_headers(metadata);
     headers.insert(
         "content-type".to_owned(),
         "application/octet-stream".to_owned(),
     );
-    let reply = client.send(
+    let reply = client.send_with(
         "POST",
         object,
         &[("uploads", String::new())],
@@ -104,6 +212,7 @@ fn create(client: &S3Client, object: &str, metadata: &Metadata) -> Result<String
         Body::Empty,
         sign::hash(&[]),
         None,
+        observer,
     )?;
     if reply.status != 200 {
         return Err(refused(&reply));
@@ -113,43 +222,12 @@ fn create(client: &S3Client, object: &str, metadata: &Metadata) -> Result<String
         .ok_or_else(|| RemoteError::Uncertain(format!("POST {object}?uploads: no UploadId")))
 }
 
-fn send_part(
-    client: &S3Client,
-    object: &str,
-    upload: &str,
-    number: u64,
-    file: &mut File,
-    span: Span,
-) -> Result<String, RemoteError> {
-    let payload = hash_span(file, span)?;
-    let reply = client.send(
-        "PUT",
-        object,
-        &[
-            ("partNumber", number.to_string()),
-            ("uploadId", upload.to_owned()),
-        ],
-        BTreeMap::new(),
-        Body::File { file, span },
-        payload,
-        None,
-    )?;
-    if reply.status != 200 {
-        return Err(refused(&reply));
-    }
-    reply
-        .headers
-        .get("etag")
-        .filter(|etag| !etag.is_empty())
-        .cloned()
-        .ok_or_else(|| RemoteError::Uncertain(format!("part {number} of {object}: no ETag")))
-}
-
 fn complete(
     client: &S3Client,
     object: &str,
     upload: &str,
     etags: &[String],
+    observer: Option<&dyn TransferObserver>,
 ) -> Result<(), RemoteError> {
     let mut body = String::from("<CompleteMultipartUpload>");
     for (index, etag) in etags.iter().enumerate() {
@@ -160,7 +238,7 @@ fn complete(
         ));
     }
     body.push_str("</CompleteMultipartUpload>");
-    let reply = client.send(
+    let reply = client.send_with(
         "POST",
         object,
         &[("uploadId", upload.to_owned())],
@@ -168,6 +246,7 @@ fn complete(
         Body::Bytes(body.as_bytes()),
         sign::hash(body.as_bytes()),
         None,
+        observer,
     )?;
     let text = String::from_utf8_lossy(&reply.body);
     if reply.status != 200 || text.contains("<Error>") {
@@ -182,20 +261,19 @@ fn complete(
 }
 
 /// Discards upload `upload` and its parts. An absent upload is not an error.
-/// It releases remote state, so it is sent whatever the stop says: a
+/// It releases remote state, so it is sent without stop checking: a
 /// stopped upload still aborts (layerfs-project#224 A1).
 pub(crate) fn abort(client: &S3Client, object: &str, upload: &str) -> Result<(), RemoteError> {
-    let reply = crate::backup::bucket::progress::unstoppable(|| {
-        client.send(
-            "DELETE",
-            object,
-            &[("uploadId", upload.to_owned())],
-            BTreeMap::new(),
-            Body::Empty,
-            sign::hash(&[]),
-            None,
-        )
-    })?;
+    let reply = client.send_with(
+        "DELETE",
+        object,
+        &[("uploadId", upload.to_owned())],
+        BTreeMap::new(),
+        Body::Empty,
+        sign::hash(&[]),
+        None,
+        None,
+    )?;
     match reply.status {
         200 | 204 | 404 => Ok(()),
         _ => Err(refused(&reply)),

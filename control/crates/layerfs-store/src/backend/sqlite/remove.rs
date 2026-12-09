@@ -43,6 +43,12 @@ pub fn remove(home: &Path, name: &str, related: Related) -> Outcome {
             format!("Store {name} is a PostgreSQL database; `layerfs store disconnect {name}` forgets it and keeps its data"),
         ));
     }
+    if let StoreRef::Cloudflare { .. } = store_ref {
+        return Err(refused(
+            "InvalidInput",
+            format!("Store {name} is a Cloudflare Store; `layerfs store disconnect {name}` forgets it and keeps its data"),
+        ));
+    }
     let staging = restore_staging(&record);
     stage!(when staging, "store.remove", "BeforeSweep", false);
     sweep_restores(home, name, staging)?;

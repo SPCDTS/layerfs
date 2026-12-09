@@ -191,6 +191,7 @@ pub(super) fn run_cancellable(
                 store_path: Some(file.display().to_string()),
                 store_record: args.get("store_record").cloned(),
                 postgresql: None,
+                cloudflare: None,
             };
             let place = layerfs_store_service::history::gc_admission::decode_place_view(
                 args.get("place_view"),
@@ -230,6 +231,7 @@ pub(super) fn run_cancellable(
                 store_path: Some(file.display().to_string()),
                 store_record: args.get("store_record").cloned(),
                 postgresql: None,
+                cloudflare: None,
             };
             let place = layerfs_store_service::history::gc_admission::decode_place_view(
                 args.get("place_view"),

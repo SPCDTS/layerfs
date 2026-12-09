@@ -95,7 +95,7 @@ fn needs_settle(store: &StoreRecord, rec: &ProjectRecord) -> Result<bool> {
     }
     match store.kind()? {
         StoreKind::Sqlite => Ok(rec.stack().is_some() && !complete(rec)),
-        StoreKind::Postgresql => Ok(false),
+        StoreKind::Postgresql | StoreKind::Cloudflare => Ok(false),
     }
 }
 
@@ -491,7 +491,9 @@ fn resolve_truth(
 ) -> Result<Truth> {
     let _lease = lease::claim(home, store)?;
     match record.store_ref()? {
-        StoreRef::Postgres { .. } => postgres_truth(home, store, name, record),
+        StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. } => {
+            postgres_truth(home, store, name, record)
+        }
         reference @ StoreRef::Sqlite { machine, .. } => match executor::plan(home, reference)? {
             Executor::Local => local_sqlite_truth(home, store, name, record, existing),
             Executor::Worker(worker) => {

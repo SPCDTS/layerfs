@@ -30,6 +30,8 @@ pub fn local_host(home: &Path, sandbox: &str) -> Result<Host, SdkRefusal> {
             ..Deploy::default()
         }),
         postgresql: None,
+        cloudflare: None,
+        cloudflare_others: Vec::new(),
         message: Message::Absent,
         started: None,
         reach_hint: None,

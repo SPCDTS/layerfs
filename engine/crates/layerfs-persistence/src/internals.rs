@@ -569,3 +569,130 @@ impl Drop for SweepTraceGuard {
         }
     }
 }
+
+/// Test-only helpers for Cloudflare codec, DO client one-attempt behavior, and NVMe pack cache.
+pub mod cloudflare {
+    use crate::backend::cloudflare::{codec, client, pack_cache};
+    use layerfs_storage::port::PersistenceError;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// Parses and re-serializes JSON through the Cloudflare wire codec.
+    pub fn json_roundtrip(input: &str) -> Result<String, String> {
+        let v = codec::JsonValue::parse(input)?;
+        Ok(v.to_json_string())
+    }
+
+    /// Encodes and decodes bytes through standard RFC 4648 base64.
+    pub fn b64_roundtrip(bytes: &[u8]) -> Option<Vec<u8>> {
+        let enc = codec::b64_encode(bytes);
+        codec::b64_decode(&enc)
+    }
+
+    /// Sends one `POST /v1/open` through `DoClient` and returns `(round_trips, ok_or_err)`.
+    pub fn do_client_open_once(
+        worker_url: &str,
+        store_key: &str,
+        worker_token: &str,
+        count: usize,
+    ) -> (u64, Result<String, PersistenceError>) {
+        let client = match client::DoClient::new(
+            worker_url,
+            store_key,
+            worker_token,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        ) {
+            Ok(c) => c,
+            Err(e) => return (0, Err(e.into_persistence())),
+        };
+        let mut last = String::new();
+        for _ in 0..count {
+            let body = codec::JsonValue::object([("discover", codec::JsonValue::Bool(true))]);
+            match client.post_checked("/v1/open", &body) {
+                Ok(v) => last = v.to_json_string(),
+                Err(e) => return (client.round_trips(), Err(e.into_persistence())),
+            }
+        }
+        (client.round_trips(), Ok(last))
+    }
+
+    /// Streams NDJSON lines from `GET /v1/snapshot` via `DoClient`.
+    pub fn do_client_stream_snapshot(
+        worker_url: &str,
+        store_key: &str,
+        worker_token: &str,
+    ) -> Result<Vec<String>, PersistenceError> {
+        let client = client::DoClient::new(
+            worker_url,
+            store_key,
+            worker_token,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .map_err(client::DoError::into_persistence)?;
+        let mut lines = Vec::new();
+        client
+            .stream_snapshot(None, |line| {
+                lines.push(line.to_owned());
+                Ok(())
+            })
+            .map_err(client::DoError::into_persistence)?;
+        Ok(lines)
+    }
+
+    /// Thin test handle over [`pack_cache::PackCache`].
+    pub struct TestPackCache(pack_cache::PackCache);
+
+    impl TestPackCache {
+        /// Opens a pack cache under `store_dir` with `max_bytes`.
+        pub fn open(store_dir: &Path, max_bytes: u64) -> Result<Self, PersistenceError> {
+            pack_cache::PackCache::open(store_dir, max_bytes).map(Self)
+        }
+
+        /// Writes a pack atomically (respecting budget + LRU eviction).
+        pub fn put(&self, digest: &[u8; 32], bytes: &[u8]) {
+            self.0.put_pack(digest, bytes);
+        }
+
+        /// Reads a whole cached pack if present.
+        pub fn get_whole(
+            &self,
+            digest: &[u8; 32],
+            expected_len: usize,
+        ) -> Result<Option<Vec<u8>>, PersistenceError> {
+            self.0.get_whole(digest, expected_len)
+        }
+
+        /// Reads a range from a cached pack if present.
+        pub fn get_range(
+            &self,
+            digest: &[u8; 32],
+            expected_pack_len: usize,
+            offset: usize,
+            len: usize,
+        ) -> Result<Option<Vec<u8>>, PersistenceError> {
+            self.0.get_range(digest, expected_pack_len, offset, len)
+        }
+
+        /// Pins digests so LRU eviction skips them.
+        pub fn pin(&self, digests: &[[u8; 32]]) {
+            self.0.pin_packs(digests);
+        }
+
+        /// Unpins all digests.
+        pub fn unpin_all(&self) {
+            self.0.unpin_all();
+        }
+
+        /// Returns whether `digest` is cached.
+        pub fn has(&self, digest: &[u8; 32]) -> bool {
+            self.0.has_pack(digest)
+        }
+
+        /// Returns total cached bytes tracked in index.
+        pub fn cached_bytes(&self) -> u64 {
+            self.0.cached_bytes()
+        }
+    }
+}

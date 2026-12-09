@@ -334,6 +334,8 @@ fn the_close_forgets_docker_and_unread_records_without_a_tombstone() {
         store_path: None,
         deploy: None,
         postgresql: None,
+        cloudflare: None,
+        cloudflare_others: Vec::new(),
         message: Message::Absent,
         started: None,
         reach_hint: None,

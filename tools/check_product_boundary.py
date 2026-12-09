@@ -6,7 +6,7 @@ import sys
 import tomllib
 from pathlib import Path
 
-from production_loc import api_javascript_files
+from production_loc import api_javascript_files, cloudflare_worker_files
 
 ATTR = re.compile(r"#\s*!?\s*\[([^\]]*)\]", re.DOTALL)
 TEST_ATTR = re.compile(r"^(?:\w+\s*::\s*)*(?:test|bench)\b")
@@ -1746,6 +1746,7 @@ def production_files(root, include_sdk=True):
             continue
         files.update(path for path in (package / "src").rglob("*") if path.is_file() and path.suffix in (".rs", ".sql"))
         files.update(path for path in (package / "sql").rglob("*.sql") if path.is_file())
+    files.update(cloudflare_worker_files(root))
     if not include_sdk:
         return sorted(files)
     files.update(api_javascript_files(root / "api"))
@@ -1812,7 +1813,7 @@ def main():
     if failures:
         print(f"FAIL: {failures} product-source boundary violations")
         return 1
-    print(f"PASS: scanned {len(files)} production Rust/SQL/JavaScript files; semantic review still required")
+    print(f"PASS: scanned {len(files)} production Rust/SQL/JavaScript/TypeScript files; semantic review still required")
     if not files:
         print("No product source exists yet; this is only a policy setup check.")
     return 0

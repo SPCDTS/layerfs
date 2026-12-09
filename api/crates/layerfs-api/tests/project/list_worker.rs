@@ -89,6 +89,7 @@ fn retire(home: &Path, store: &str, stack: &[u8]) {
         store_path: Some(paths::store_file(home, store).display().to_string()),
         store_record: Some(record.to_record().clone()),
         postgresql: None,
+        cloudflare: None,
     };
     let stack = LayerStackId::from_slice(stack).unwrap();
     with_service(&open, |service| {

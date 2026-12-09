@@ -44,7 +44,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
                     ),
                 ))
             }
-            Some(StoreKind::Postgresql)
+            Some(StoreKind::Postgresql | StoreKind::Cloudflare)
                 if !record.as_ref().is_some_and(|r| r.is_attached(machine)) =>
             {
                 return Err(layerfs_store::admin::with_users::not_attached(store, machine));

@@ -29,6 +29,7 @@ pub enum Kind {
         schema: String,
         synchronous_commit: String,
     },
+    Cloudflare,
 }
 
 /// A Store's authority: what any opener of it needs besides its location.
@@ -101,6 +102,7 @@ pub fn identity_in(record: &StoreRecord) -> Result<Identity> {
             schema: required(server.schema.clone(), "schema")?,
             synchronous_commit: required(server.synchronous_commit.clone(), "synchronous_commit")?,
         },
+        StoreRef::Cloudflare { .. } => Kind::Cloudflare,
     };
     let binding = record
         .binding()
@@ -130,6 +132,7 @@ pub fn save_record(home: &Path, store: &str, identity: &Identity) -> Result<()> 
             ("schema", SdkValue::text(schema)),
             ("synchronous_commit", SdkValue::text(synchronous_commit)),
         ]),
+        Kind::Cloudflare => fields.push(("kind", SdkValue::text("cloudflare"))),
     }
     // the identity fields are this module's; the record's other fields
     // (machine, backups) are kept, read and written under the Store's lock
@@ -160,6 +163,10 @@ pub fn sqlite_only(identity: &Identity, what: &str) -> Result<()> {
         Kind::Postgresql { .. } => Err(refused(
             "Unsupported",
             format!("{what} needs a SQLite Store; this one is a PostgreSQL schema"),
+        )),
+        Kind::Cloudflare => Err(refused(
+            "Unsupported",
+            format!("{what} needs a SQLite Store; this one is a Cloudflare Store"),
         )),
     }
 }

@@ -116,6 +116,21 @@ fn postgresql(record: &StoreRecord) -> Found {
     }
 }
 
+fn cloudflare(home: &Path, record: &StoreRecord) -> Found {
+    let status = crate::backend::cloudflare::connect::status(home, record);
+    if status.get("reachable") != Some(&SdkValue::Bool(true)) {
+        return Found {
+            wrong: Some(Reason::Unreachable),
+            ..Found::default()
+        };
+    }
+    Found {
+        server_version: status.get("server_version").cloned().unwrap_or_default(),
+        latency_ms: status.get("latency_ms").cloned().unwrap_or_default(),
+        ..Found::default()
+    }
+}
+
 /// The state a compaction's own record gives the Store when live (`busy`).
 /// Dead compaction leftovers never mark the Store `broken` (`unresolved`).
 fn compacting(compaction: &SdkValue) -> Option<State> {
@@ -174,6 +189,7 @@ pub fn read(home: &Path, record: StoreRecord, machines: state::Machines) -> Resu
     let found = match (&recorded, record.store_ref()) {
         (State::Blocked(_), _) | (_, Err(_)) => None,
         (_, Ok(StoreRef::Postgres { .. })) => Some(postgresql(&record)),
+        (_, Ok(StoreRef::Cloudflare { .. })) => Some(cloudflare(home, &record)),
         (_, Ok(store_ref)) => Some(sqlite(home, &record, store_ref)),
     };
     let section = |found: Option<&Found>, behind: SdkValue| {
@@ -236,7 +252,7 @@ pub fn read(home: &Path, record: StoreRecord, machines: state::Machines) -> Resu
         (None, _) => state::recorded(home, &record, machines)?,
     };
     let behind = match (&record.store_ref(), &found.heads) {
-        (Ok(StoreRef::Postgres { .. }), _) | (_, None) => SdkValue::Null,
+        (Ok(StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. }), _) | (_, None) => SdkValue::Null,
         (_, Some(heads)) => {
             let links = record.links();
             let behind = links

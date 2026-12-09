@@ -166,6 +166,7 @@ pub(super) fn storage(handles: &Handles) -> Storage {
     match handles {
         Handles::Sqlite(handles) => Storage::new(handles.storage.clone()).unwrap(),
         Handles::Postgres(handles) => Storage::new(handles.storage.clone()).unwrap(),
+        Handles::Cloudflare(handles) => Storage::new(handles.storage.clone()).unwrap(),
     }
 }
 

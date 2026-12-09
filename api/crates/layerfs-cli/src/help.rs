@@ -31,7 +31,7 @@ const CONCEPTS: &[&str] = &[
     "Sandbox     an isolated place to run commands; `host` is this host itself",
     "Workspace   a Branch mounted in a Sandbox; written <sandbox>:<name>",
     "Machine     where Stores and Sandboxes live: macos-host or linux-host, docker, lima, apple-container",
-    "Store       the database that holds projects: sqlite or postgresql",
+    "Store       the database that holds projects: sqlite, postgresql, or cloudflare",
 ];
 
 const START: &[&str] = &[

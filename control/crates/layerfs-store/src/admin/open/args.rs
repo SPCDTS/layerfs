@@ -42,6 +42,8 @@ pub struct OpenArgs {
     pub store_record: Option<SdkValue>,
     /// `postgresql`, when the call has one.
     pub postgresql: Option<PgSelection>,
+    /// `cloudflare`, when the call has one.
+    pub cloudflare: Option<layerfs_persistence::CloudflareSelection>,
 }
 
 /// A PostgreSQL Store's server as a call dials it (`postgresql: { url,
@@ -81,6 +83,10 @@ impl OpenArgs {
                 let postgresql = crate::backend::postgresql::connect::selection(record)?;
                 Ok(Self::dialled(home, store, record, postgresql))
             }
+            StoreRef::Cloudflare { .. } => {
+                let selection = crate::backend::cloudflare::open::selection(home, record)?;
+                Ok(Self::cloudflare_dialled(home, store, record, &selection))
+            }
         }
     }
 
@@ -99,6 +105,25 @@ impl OpenArgs {
             store_path: Some(key.display().to_string()),
             store_record: Some(record.to_record().clone()),
             postgresql: Some(postgresql),
+            ..Self::default()
+        }
+    }
+
+    /// Cloudflare Store `store` of `home`, at the key its record gives it,
+    /// using `selection`.
+    pub fn cloudflare_dialled(
+        home: &Path,
+        store: &str,
+        record: &StoreRecord,
+        selection: &layerfs_persistence::CloudflareSelection,
+    ) -> Self {
+        let key = record.cloudflare_key(home, store);
+        Self {
+            home: Some(home.to_path_buf()),
+            store: Some(store.to_owned()),
+            store_path: Some(key.display().to_string()),
+            store_record: Some(record.to_record().clone()),
+            cloudflare: Some(selection.clone()),
             ..Self::default()
         }
     }

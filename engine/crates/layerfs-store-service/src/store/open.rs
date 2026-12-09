@@ -16,23 +16,28 @@ use std::{
 enum Writer {
     /// A one-shot or held PostgreSQL read service's only session.
     ReadOnly(Arc<layerfs_persistence::PostgresStorage>),
+    /// A one-shot or held Cloudflare read service's only session.
+    #[allow(dead_code)]
+    CloudflareReadOnly(Arc<layerfs_persistence::CloudflareStorage>),
     Sqlite(Arc<StorageProvider>),
     DeferredSqlite {
         writer: Arc<DeferredSqliteWriter>,
         reader: Arc<StorageProvider>,
     },
     Postgres(Arc<layerfs_persistence::PostgresStorage>),
+    Cloudflare(Arc<layerfs_persistence::CloudflareStorage>),
 }
 impl Writer {
     fn diagnostics(&self) -> Result<Option<SqlWork>, PersistenceError> {
         match self {
-            Self::ReadOnly(_) => Ok(None),
+            Self::ReadOnly(_) | Self::CloudflareReadOnly(_) => Ok(None),
             Self::Sqlite(provider) => provider.diagnostics().map(Some),
             Self::DeferredSqlite { writer, .. } => writer
                 .get()
                 .map(|writer| writer.storage.diagnostics())
                 .transpose(),
             Self::Postgres(provider) => provider.diagnostics().map(Some),
+            Self::Cloudflare(storage) => storage.diagnostics().map(Some),
         }
     }
 }
@@ -46,6 +51,11 @@ impl Observed for StorageProvider {
     }
 }
 impl Observed for layerfs_persistence::PostgresStorage {
+    fn work(&self) -> Result<SqlWork, PersistenceError> {
+        self.diagnostics()
+    }
+}
+impl Observed for layerfs_persistence::CloudflareStorage {
     fn work(&self) -> Result<SqlWork, PersistenceError> {
         self.diagnostics()
     }
@@ -134,7 +144,11 @@ impl OpenedStore {
     /// SQLite.
     pub fn prepare_mounts(&self) -> StorageResult<()> {
         match &self.writer {
-            Writer::ReadOnly(_) | Writer::Sqlite(_) | Writer::DeferredSqlite { .. } => Ok(()),
+            Writer::ReadOnly(_)
+            | Writer::CloudflareReadOnly(_)
+            | Writer::Sqlite(_)
+            | Writer::DeferredSqlite { .. }
+            | Writer::Cloudflare(_) => Ok(()),
             Writer::Postgres(storage) => storage.prepare_mount_writes().map_err(StorageError::from),
         }
     }
@@ -147,12 +161,16 @@ impl OpenedStore {
     /// PostgreSQL service, which sends no writes.
     pub fn prepare_sdk_writes(&self) -> StorageResult<()> {
         match &self.writer {
-            Writer::ReadOnly(_) | Writer::Sqlite(_) | Writer::DeferredSqlite { .. } => Ok(()),
+            Writer::ReadOnly(_)
+            | Writer::CloudflareReadOnly(_)
+            | Writer::Sqlite(_)
+            | Writer::DeferredSqlite { .. }
+            | Writer::Cloudflare(_) => Ok(()),
             Writer::Postgres(storage) => storage.prepare_sdk_writes().map_err(StorageError::from),
         }
     }
     /// The Store-file operations of a SQLite session (`None` for a
-    /// PostgreSQL Store, which has no file).
+    /// PostgreSQL or Cloudflare Store, which has no file).
     pub fn file(&self) -> Option<&dyn layerfs_persistence::StoreFile> {
         match &self.writer {
             Writer::Sqlite(provider) => {
@@ -164,7 +182,10 @@ impl OpenedStore {
                     .map_or(reader, |writer| &writer.storage)
                     .as_ref(),
             ),
-            Writer::ReadOnly(_) | Writer::Postgres(_) => None,
+            Writer::ReadOnly(_)
+            | Writer::CloudflareReadOnly(_)
+            | Writer::Postgres(_)
+            | Writer::Cloudflare(_) => None,
         }
     }
     /// Checkpoints an owned SQLite writer. Explicit maintenance can start
@@ -175,7 +196,10 @@ impl OpenedStore {
             Writer::Sqlite(provider) => Some(provider),
             Writer::DeferredSqlite { writer, .. } if explicit => Some(&writer.start()?.storage),
             Writer::DeferredSqlite { writer, .. } => writer.get().map(|writer| &writer.storage),
-            Writer::ReadOnly(_) | Writer::Postgres(_) => None,
+            Writer::ReadOnly(_)
+            | Writer::CloudflareReadOnly(_)
+            | Writer::Postgres(_)
+            | Writer::Cloudflare(_) => None,
         };
         provider.map(|provider| provider.checkpoint()).transpose()
     }
@@ -273,6 +297,16 @@ pub fn open_store_observed(
         layerfs_persistence::StoreSelection::Postgres(selection) => {
             let _ = &selection;
             return open_postgres(
+                &selection,
+                binding,
+                cursor_key,
+                workspace_capacity,
+                cache_bytes,
+                reservations,
+            );
+        }
+        layerfs_persistence::StoreSelection::Cloudflare(selection) => {
+            return open_cloudflare(
                 &selection,
                 binding,
                 cursor_key,
@@ -472,6 +506,92 @@ fn open_postgres(
         store,
         sqlite_version: version,
         writer: Writer::Postgres(writer.storage),
+        readers: observations,
+    })
+}
+
+/// A one-shot read over a single Cloudflare Store session.
+pub(crate) fn open_cloudflare_read_only(
+    selection: &layerfs_persistence::CloudflareSelection,
+    binding: &[u8],
+    cursor_key: [u8; 32],
+    cache_bytes: usize,
+) -> StorageResult<OpenedStore> {
+    use layerfs_persistence::CloudflareHandles;
+    let mut selection = selection.clone();
+    selection.prefetch_max_packs = 0;
+    let opened = CloudflareHandles::open_read_only(&selection, binding, cursor_key)?;
+    let storage = opened.storage.clone();
+    let observations = registry();
+    let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
+    let history = Arc::new(opened.history);
+    let control = StoreReader::new(Storage::new(opened.storage)?, history.clone());
+    let control = observe(&observations, 0, provider, control)?;
+    let batches = layerfs_storage::port::PackPersistence::batched_chain_reads(&*storage);
+    let store = Store::with_control_reader(
+        history,
+        control,
+        Arc::new(|_| {
+            Err(StorageError::Integrity(
+                "one-shot read has no Workspace reader",
+            ))
+        }),
+        cache_bytes,
+        ReservationBlocks::default(),
+        1,
+    )?
+    .with_batched_read_session(batches);
+    Ok(OpenedStore {
+        store: Arc::new(store),
+        sqlite_version: "cloudflare/1".to_owned(),
+        writer: Writer::CloudflareReadOnly(storage),
+        readers: observations,
+    })
+}
+
+/// A Cloudflare Store: one writer session over DO catalog + R2 packs + local
+/// NVMe cache, with shared read-only sessions over the same local cache.
+fn open_cloudflare(
+    selection: &layerfs_persistence::CloudflareSelection,
+    binding: &[u8],
+    cursor_key: [u8; 32],
+    workspace_capacity: usize,
+    cache_bytes: usize,
+    reservations: ReservationBlocks,
+) -> StorageResult<OpenedStore> {
+    use layerfs_persistence::CloudflareHandles;
+    let writer = CloudflareHandles::open_writable(selection, binding, cursor_key)?;
+    let selection = selection.clone();
+    let binding = binding.to_vec();
+    let observations = registry();
+    let registry = observations.clone();
+    let factory: crate::store::ReaderFactory = Arc::new(move |index| {
+        let mut reader_sel = selection.clone();
+        reader_sel.prefetch_max_packs = 0;
+        reader_sel.holder = format!("{}-r{index}", selection.holder);
+        let opened = CloudflareHandles::open_read_only(&reader_sel, &binding, cursor_key)?;
+        let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
+        let reader = StoreReader::new(Storage::new(opened.storage)?, Arc::new(opened.history));
+        observe(&registry, index, provider, reader)
+    });
+    let committer = writer.history.committer();
+    let store = Arc::new(
+        Store::with_shared_readers(
+            writer.storage.clone(),
+            Arc::new(writer.history),
+            factory,
+            cache_bytes,
+            reservations,
+            workspace_capacity,
+        )?
+        .with_merge_scratch(writer.storage.merge_scratch())
+        .with_committer(committer)
+        .with_mount_on_writer(),
+    );
+    Ok(OpenedStore {
+        store,
+        sqlite_version: "cloudflare/1".to_owned(),
+        writer: Writer::Cloudflare(writer.storage),
         readers: observations,
     })
 }

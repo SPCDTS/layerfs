@@ -1,6 +1,8 @@
 //! The one Store selection: a SQLite file or a PostgreSQL schema.
-use crate::PostgresHandles;
-use crate::{PersistenceConfig, PostgresSelection, SqlWork, SqliteHandles, StorageProvider};
+use crate::{
+    CloudflareHandles, CloudflareSelection, PersistenceConfig, PostgresHandles, PostgresSelection,
+    SqlWork, SqliteHandles, StorageProvider,
+};
 use layerfs_storage::port::PersistenceError;
 use std::path::Path;
 /// The one Store selection: a SQLite Store file (the spec's `SqliteSelection`
@@ -11,6 +13,8 @@ pub enum StoreSelection {
     Sqlite(PersistenceConfig),
     /// A PostgreSQL Store.
     Postgres(PostgresSelection),
+    /// A Cloudflare Store (Durable Object + R2 + local cache).
+    Cloudflare(CloudflareSelection),
 }
 impl From<PersistenceConfig> for StoreSelection {
     fn from(config: PersistenceConfig) -> Self {
@@ -20,6 +24,11 @@ impl From<PersistenceConfig> for StoreSelection {
 impl From<PostgresSelection> for StoreSelection {
     fn from(selection: PostgresSelection) -> Self {
         Self::Postgres(selection)
+    }
+}
+impl From<CloudflareSelection> for StoreSelection {
+    fn from(selection: CloudflareSelection) -> Self {
+        Self::Cloudflare(selection)
     }
 }
 /// Operations only a Store file has (snapshot, heads digest), as a capability.
@@ -62,6 +71,8 @@ pub enum Handles {
     Sqlite(SqliteHandles),
     /// A PostgreSQL Store session (#506).
     Postgres(PostgresHandles),
+    /// A Cloudflare Store session.
+    Cloudflare(CloudflareHandles),
 }
 impl Handles {
     /// Opens validated authority for `selection` with the explicitly selected
@@ -80,6 +91,9 @@ impl Handles {
             StoreSelection::Postgres(selection) => {
                 Self::postgres(selection, true, binding, cursor_key)
             }
+            StoreSelection::Cloudflare(selection) => Ok(Self::Cloudflare(
+                CloudflareHandles::open_writable(selection, binding, cursor_key)?,
+            )),
         }
     }
     /// [`Self::open_writable`], read-only.
@@ -97,6 +111,9 @@ impl Handles {
             StoreSelection::Postgres(selection) => {
                 Self::postgres(selection, false, binding, cursor_key)
             }
+            StoreSelection::Cloudflare(selection) => Ok(Self::Cloudflare(
+                CloudflareHandles::open_read_only(selection, binding, cursor_key)?,
+            )),
         }
     }
     fn postgres(
@@ -116,6 +133,7 @@ impl Handles {
         match self {
             Self::Sqlite(handles) => handles.close(),
             Self::Postgres(handles) => handles.close(),
+            Self::Cloudflare(handles) => handles.close(),
         }
     }
     /// Actual SQL, VM, binding, transaction and BLOB counts.
@@ -123,13 +141,14 @@ impl Handles {
         match self {
             Self::Sqlite(handles) => handles.diagnostics(),
             Self::Postgres(handles) => handles.diagnostics(),
+            Self::Cloudflare(handles) => handles.diagnostics(),
         }
     }
-    /// The Store-file operations of a SQLite session; `None` for PostgreSQL.
+    /// The Store-file operations of a SQLite session; `None` for PostgreSQL or Cloudflare.
     pub fn file(&self) -> Option<&dyn StoreFile> {
         match self {
             Self::Sqlite(handles) => Some(handles.storage.as_ref()),
-            Self::Postgres(_) => None,
+            Self::Postgres(_) | Self::Cloudflare(_) => None,
         }
     }
 }

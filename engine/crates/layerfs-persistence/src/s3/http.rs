@@ -2,7 +2,7 @@
 //! streamed reply body, on a kept-alive connection of the client or a new
 //! one ([`super::connection`], #510). Revived from the retired `layerfs-s3`
 //! framing; bodies no longer have to fit in memory. An `https://` endpoint
-//! runs the same exchange over TLS (`tls` feature).
+//! runs the same exchange over TLS when enabled in [`super::config::S3Config`].
 //!
 //! Failures before the first byte is written, the connect and TLS handshake
 //! included, are `Unavailable`; after it, any failure to complete the
@@ -10,16 +10,17 @@
 //! connection or another; except that a 4xx reply the server sent before
 //! closing on the body is that refusal. A reply read to its exact end leaves its
 //! connection to the client's next request. A file body's bytes are
-//! reported to the thread's transfer progress as they are written.
+//! reported to the optional transfer observer as they are written.
 //!
 //! A stop is checked before the head and before each body buffer is
 //! written, never between the last body byte and the reply: a request it
 //! ends was not complete, so the server stored nothing, and a request whose
 //! body was all sent is answered by its reply (layerfs-project#224 A1).
-use crate::backup::bucket::driver::Span;
-use crate::backup::bucket::error::{local, RemoteError};
-use crate::backup::s3_api::config::S3Config;
-use crate::backup::s3_api::connection::{Connection, Kept};
+use super::config::S3Config;
+use super::connection::{Connection, Kept};
+use super::types::{
+    check_stop, local, DiagnosticResolver, RemoteError, Span, StopMeter, TransferObserver,
+};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -66,7 +67,8 @@ pub(crate) struct Reply {
 pub(crate) struct Transport<'a> {
     pub(crate) config: &'a S3Config,
     pub(crate) kept: &'a Kept,
-    pub(crate) resolver: Option<super::DiagnosticResolver>,
+    pub(crate) resolver: Option<DiagnosticResolver>,
+    pub(crate) observer: Option<&'a dyn TransferObserver>,
 }
 
 enum Framing {
@@ -79,7 +81,7 @@ enum Framing {
 /// Opens a new connection to the endpoint; nothing is sent yet.
 fn connect(
     config: &S3Config,
-    resolver: Option<super::DiagnosticResolver>,
+    resolver: Option<DiagnosticResolver>,
     host: &str,
     port: u16,
     tls: bool,
@@ -154,8 +156,9 @@ pub(crate) fn exchange(
         config,
         kept,
         resolver,
+        observer,
     } = transport;
-    let (host, port, _, tls) = config.address()?;
+    let endpoint = config.parse_endpoint()?;
     if let Body::File { file, span } = &mut body {
         file.seek(SeekFrom::Start(span.offset))
             .map_err(|e| local("seek", e))?;
@@ -170,7 +173,7 @@ pub(crate) fn exchange(
             ),
         ),
         None => (
-            connect(config, resolver, &host, port, tls)?,
+            connect(config, resolver, &endpoint.host, endpoint.port, endpoint.tls)?,
             format!("{method} {path}"),
         ),
     };
@@ -181,7 +184,7 @@ pub(crate) fn exchange(
     }
     head.push_str(&format!("content-length: {}\r\n\r\n", body.length()));
     let writer = &mut connection;
-    crate::backup::bucket::progress::check_stop()?;
+    check_stop(observer)?;
     writer
         .write_all(head.as_bytes())
         .map_err(|e| uncertain(format!("send: {e}")))?;
@@ -196,7 +199,7 @@ pub(crate) fn exchange(
             while left > 0 {
                 // bytes remain unsent, so a stop here leaves the request
                 // incomplete and nothing stored
-                crate::backup::bucket::progress::check_stop()?;
+                check_stop(observer)?;
                 let want = left.min(BUFFER as u64) as usize;
                 let n = file
                     .read(&mut buffer[..want])
@@ -212,7 +215,9 @@ pub(crate) fn exchange(
                     match writer.write(rest) {
                         Ok(0) => return Err(uncertain("send: connection closed".to_owned())),
                         Ok(sent) => {
-                            crate::backup::bucket::progress::add(sent as u64);
+                            if let Some(observer) = observer {
+                                observer.advance(sent as u64);
+                            }
                             rest = &rest[sent..];
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -268,10 +273,12 @@ pub(crate) fn exchange(
     let mut memory = Vec::new();
     let streamed = match sink {
         Some(sink) if sink.status == status => {
-            read_body(&mut reader, framing, sink.out, u64::MAX).map_err(|e| e.into(&what))?
+            read_body(&mut reader, framing, sink.out, u64::MAX, observer)
+                .map_err(|e| e.into(&what))?
         }
         _ => {
-            read_body(&mut reader, framing, &mut memory, SMALL_BODY).map_err(|e| e.into(&what))?;
+            read_body(&mut reader, framing, &mut memory, SMALL_BODY, observer)
+                .map_err(|e| e.into(&what))?;
             0
         }
     };
@@ -317,7 +324,7 @@ fn early_refusal(connection: &mut Connection, error: &io::Error) -> Option<Reply
         None => Framing::Close,
     };
     let mut body = Vec::new();
-    let _ = read_body(&mut reader, framing, &mut body, SMALL_BODY);
+    let _ = read_body(&mut reader, framing, &mut body, SMALL_BODY, None);
     Some(Reply {
         status,
         headers,
@@ -348,10 +355,11 @@ fn read_body(
     framing: Framing,
     out: &mut dyn Write,
     limit: u64,
+    observer: Option<&dyn TransferObserver>,
 ) -> Result<u64, BodyError> {
     let network = |e: io::Error| BodyError::Network(format!("reply body: {e}"));
     let mut total = 0_u64;
-    let mut meter = crate::backup::bucket::progress::StopMeter::new();
+    let mut meter = StopMeter::new();
     let mut copy = |reader: &mut dyn BufRead, length: Option<u64>| -> Result<(), BodyError> {
         let mut left = length;
         loop {
@@ -374,7 +382,7 @@ fn read_body(
             }
             out.write_all(&chunk[..n]).map_err(BodyError::Sink)?;
             reader.consume(n);
-            if meter.advance(n as u64).is_err() {
+            if meter.advance(n as u64, observer).is_err() {
                 return Err(BodyError::Stopped);
             }
             left = left.map(|left| left - n as u64);

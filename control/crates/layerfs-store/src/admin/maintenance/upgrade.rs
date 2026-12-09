@@ -118,6 +118,12 @@ pub fn upgrade_with(
     handoff::recover_stoppable(home, store, intent::UPGRADE, None, Some(&stop_flag))
         .map_err(|r| stop_as(initial_where.as_deref(), r))?;
     let seen = StoreRecord::of(home, store)?;
+    if matches!(seen.store_ref()?, StoreRef::Cloudflare { .. }) {
+        return Err(refused(
+            "Unsupported",
+            format!("Cloudflare Store {store} is managed by its Worker and does not use `store upgrade`"),
+        ));
+    }
     let postgres = matches!(seen.store_ref()?, StoreRef::Postgres { .. });
     if let Executor::Worker(mut worker) = executor::plan(home, seen.store_ref()?)? {
         worker.ready()?;
@@ -186,10 +192,12 @@ pub fn upgrade_with(
                 family::settle_stoppable(home, store, related, &run.op, Some(&stop_flag))
                     .map_err(|r| stop_as(where_machine.as_deref(), r))?
             }
+            StoreRef::Cloudflare { .. } => unreachable!("returned before upgrade op"),
         };
         let cancel = events.stop().share();
         match (store_ref, executor) {
             (StoreRef::Postgres { .. }, _) => run.postgresql(&record, events, &cancel),
+            (StoreRef::Cloudflare { .. }, _) => unreachable!("returned before upgrade op"),
             (StoreRef::Sqlite { .. }, Executor::Local) => {
                 // the file here: a compaction live beside it is `Busy`; a
                 // worker checks the file under its own root
@@ -488,6 +496,7 @@ pub(crate) fn settle(home: &Path, record: &StoreRecord, op: &Op, reach: Reach) -
     };
     let store_ref = record.store_ref()?;
     match store_ref {
+        StoreRef::Cloudflare { .. } => Ok(Decision::Before(Settled::kept(record))),
         StoreRef::Postgres { .. } if op.phase() != "convert" => {
             Ok(Decision::Before(Settled::kept(record)))
         }
@@ -625,7 +634,7 @@ pub(crate) fn call_stoppable(
 pub fn postgresql_schema(record: &StoreRecord) -> Result<String> {
     let schema = match record.store_ref()? {
         StoreRef::Postgres { server, .. } => server.schema.clone(),
-        StoreRef::Sqlite { .. } => None,
+        StoreRef::Sqlite { .. } | StoreRef::Cloudflare { .. } => None,
     };
     schema.ok_or_else(|| {
         refused(

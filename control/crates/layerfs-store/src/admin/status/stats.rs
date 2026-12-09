@@ -37,6 +37,7 @@ fn size(home: &Path, record: &StoreRecord) -> SdkValue {
                 _ => SdkValue::Null,
             }
         }
+        Ok(StoreRef::Cloudflare { .. }) => SdkValue::Null,
         Ok(store_ref) => {
             let stat = executor::plan(home, store_ref)
                 .and_then(|mut on| step_on(home, &mut on, record.name(), StoreStep::Stat));
@@ -64,7 +65,10 @@ pub fn stats(home: &Path, events: &mut Events<'_>, record: &StoreRecord) -> Resu
         store_ref: record.store_ref()?.clone(),
         record: record.clone(),
     };
-    let postgresql = matches!(target.store_ref, StoreRef::Postgres { .. });
+    let remote = matches!(
+        target.store_ref,
+        StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. }
+    );
     let counters = call::store_call(home, events, &target, &StoreOp::Statistics)?;
     // the engine names its counters in camelCase; the call boundary
     // renames them, so either spelling is read
@@ -91,7 +95,7 @@ pub fn stats(home: &Path, events: &mut Events<'_>, record: &StoreRecord) -> Resu
     Ok(SdkValue::map([
         (
             "size",
-            if postgresql {
+            if remote {
                 counters
                     .get("file")
                     .filter(|v| matches!(v, SdkValue::Int(_)))
@@ -111,7 +115,7 @@ pub fn stats(home: &Path, events: &mut Events<'_>, record: &StoreRecord) -> Resu
         ("file_bytes", of("file")),
         (
             "reusable_bytes",
-            if postgresql {
+            if remote {
                 SdkValue::Null
             } else {
                 of("free")

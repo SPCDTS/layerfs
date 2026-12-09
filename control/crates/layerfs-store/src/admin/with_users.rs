@@ -65,7 +65,7 @@ pub fn upgrade(
         }
         let kind = StoreRecord::read(home, store).ok().flatten();
         let call = match kind.and_then(|record| record.kind().ok()) {
-            Some(StoreKind::Postgresql) => "disconnect",
+            Some(StoreKind::Postgresql | StoreKind::Cloudflare) => "disconnect",
             Some(StoreKind::Sqlite) => "remove",
             None => return refusal,
         };
@@ -279,6 +279,11 @@ pub fn move_to(
 /// holds it or a Sandbox of its projects exists. A sqlite Store is
 /// `InvalidInput`, naming `store remove`.
 pub fn disconnect(home: &Path, name: &StoreName, users: &dyn StoreUsers) -> Outcome {
+    if let Some(record) = StoreRecord::read(home, name)? {
+        if record.kind().ok() == Some(StoreKind::Cloudflare) {
+            return crate::backend::cloudflare::connect::disconnect(home, name, users.related());
+        }
+    }
     connect::disconnect(home, name, users.related())
 }
 
@@ -299,6 +304,22 @@ pub fn connect(
     request: &StoreConnect,
     users: &dyn StoreUsers,
 ) -> Outcome {
+    if crate::backend::cloudflare::address::is_cloudflare_url(&request.url) {
+        let cf_request = crate::backend::cloudflare::connect::StoreConnect {
+            store: request.store.clone(),
+            url: request.url.clone(),
+            user: request.user.clone(),
+            password: request.password.clone(),
+            synchronous_commit: request.synchronous_commit.clone(),
+            dry_run: request.dry_run,
+        };
+        return crate::backend::cloudflare::reach::connect_with(
+            home,
+            events,
+            &cf_request,
+            &|h, m, r| users.nameless_fix(h, m, r),
+        );
+    }
     let Some(update) = connect::prepare(home, request)? else {
         return connect::connect(home, request);
     };
@@ -431,7 +452,7 @@ pub fn attach(
     let machine = machine.as_str();
     let record = attachable(home, name, machine)?;
     let record = crate::admin::record::settle::settle_dead(home, name)?.unwrap_or(record);
-    runs_postgresql_sandboxes(home, name, machine)?;
+    runs_remote_sandboxes(home, name, &record, machine)?;
     let attached = record.is_attached(machine);
     let checked = check_from(home, events, &record, machine, users).1;
     if dry_run {
@@ -442,7 +463,12 @@ pub fn attach(
         crate::admin::status::observed::record(home, name, Some(machine), &seen);
     }
     let checked = checked?;
-    let new = check::attach(home, name, machine, record.binding())?;
+    let new = match record.kind()? {
+        StoreKind::Cloudflare => {
+            crate::backend::cloudflare::check::attach(home, name, machine, record.binding())?
+        }
+        _ => check::attach(home, name, machine, record.binding())?,
+    };
     let outcome = if new { "attached" } else { "checked" };
     Ok(attach_answer(outcome, name, machine, &checked))
 }
@@ -472,10 +498,15 @@ pub fn detach(
     users: &dyn StoreUsers,
 ) -> Outcome {
     let machine = machine.as_str();
-    attachable(home, name, machine)?;
+    let record = attachable(home, name, machine)?;
     crate::admin::record::settle::settle_dead(home, name)?;
     let idle = |home: &Path| users.store_idle_on(home, name, machine);
-    check::detach(home, name, machine, &idle)?;
+    match record.kind()? {
+        StoreKind::Cloudflare => {
+            crate::backend::cloudflare::check::detach(home, name, machine, &idle)?
+        }
+        _ => check::detach(home, name, machine, &idle)?,
+    }
     Ok(SdkValue::map([
         ("ok", SdkValue::Bool(true)),
         ("outcome", SdkValue::text("detached")),
@@ -503,16 +534,23 @@ pub fn not_attached(store: &str, machine: &str) -> SdkRefusal {
 /// Refused unless machine `machine` exists and its platform runs
 /// PostgreSQL Sandboxes on this host (the support table's reason, word for
 /// word), as `sandbox.create` refuses one.
-fn runs_postgresql_sandboxes(home: &Path, store: &str, machine: &str) -> Result<(), SdkRefusal> {
+fn runs_remote_sandboxes(
+    home: &Path,
+    store: &str,
+    record: &StoreRecord,
+    machine: &str,
+) -> Result<(), SdkRefusal> {
+    let kind = record.kind()?;
     #[cfg(feature = "machine")]
     {
         use layerfs_machine::platform::{sandbox_allowed, HostOs};
         let platform = layerfs_machine::machine_of(home, machine)?.platform()?;
-        sandbox_allowed(platform, HostOs::current(), StoreKind::Postgresql).map_err(|reason| {
+        sandbox_allowed(platform, HostOs::current(), kind).map_err(|reason| {
             refused(
                 "Unsupported",
                 format!(
-                    "a Sandbox of postgresql Store {store} cannot run on machine {machine} ({}): {reason}",
+                    "a Sandbox of {} Store {store} cannot run on machine {machine} ({}): {reason}",
+                    kind.as_str(),
                     platform.name()
                 ),
             )
@@ -520,7 +558,7 @@ fn runs_postgresql_sandboxes(home: &Path, store: &str, machine: &str) -> Result<
     }
     #[cfg(not(feature = "machine"))]
     {
-        let _ = store;
+        let _ = (store, kind);
         match layerfs_machine::record::machine::MachineRecord::read(home, machine)? {
             Some(_) => Ok(()),
             None => Err(refused("NotFound", format!("no machine named {machine}"))),
@@ -610,6 +648,17 @@ fn check_from_on(
     users: &dyn StoreUsers,
     deadline: Option<std::time::Instant>,
 ) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
+    if record.kind().ok() == Some(StoreKind::Cloudflare) {
+        return crate::backend::cloudflare::reach::check_from(
+            home,
+            events,
+            record,
+            machine,
+            None,
+            &|h, m, r| users.nameless_fix(h, m, r),
+            deadline,
+        );
+    }
     match crate::admin::record::store::url(record) {
         Ok(url) => check_dialling(home, events, record, machine, url, users, deadline),
         Err(refusal) => {
@@ -732,26 +781,31 @@ pub fn reach_in_worker(args: &SdkValue) -> Outcome {
     StoreName::parse(store)?;
     let record =
         StoreRecord::from_record(store, args.get("store_record").cloned().unwrap_or_default());
-    if record.kind()? != StoreKind::Postgresql {
-        return Err(refused(
-            "InvalidInput",
-            format!("Store {store} is not a PostgreSQL Store"),
-        ));
-    }
-    let postgresql = args
-        .get("postgresql")
-        .map(crate::admin::open::args::PgSelection::read)
-        .ok_or_else(|| {
-            refused(
-                "InvalidInput",
-                "store.reach carries the resolved postgresql value",
-            )
-        })?;
-    match args.get_int("timeout_ms") {
-        Some(ms) => {
-            let limit = std::time::Duration::from_millis(ms.clamp(1, 5_000) as u64);
-            check::check_before(&record, &postgresql, std::time::Instant::now() + limit)
+    match record.kind()? {
+        StoreKind::Postgresql => {
+            let postgresql = args
+                .get("postgresql")
+                .map(crate::admin::open::args::PgSelection::read)
+                .ok_or_else(|| {
+                    refused(
+                        "InvalidInput",
+                        "store.reach carries the resolved postgresql value",
+                    )
+                })?;
+            match args.get_int("timeout_ms") {
+                Some(ms) => {
+                    let limit = std::time::Duration::from_millis(ms.clamp(1, 5_000) as u64);
+                    check::check_before(&record, &postgresql, std::time::Instant::now() + limit)
+                }
+                None => check::check(&record, &postgresql),
+            }
         }
-        None => check::check(&record, &postgresql),
+        StoreKind::Cloudflare => {
+            crate::backend::cloudflare::reach::reach_in_worker(&record, args)
+        }
+        StoreKind::Sqlite => Err(refused(
+            "InvalidInput",
+            format!("Store {store} is not a PostgreSQL or Cloudflare Store"),
+        )),
     }
 }

@@ -54,6 +54,16 @@ pub enum StoreRef {
         name: String,
         server: PgServer,
     },
+    Cloudflare {
+        name: String,
+        worker_url: String,
+        store_key: String,
+        r2_endpoint: String,
+        r2_bucket: String,
+        r2_prefix: String,
+        r2_region: String,
+        access_key: String,
+    },
 }
 
 /// The fix of Store `name` whose record this build does not read (no
@@ -94,6 +104,52 @@ impl StoreRef {
                     synchronous_commit: record.get_text("synchronous_commit").map(str::to_owned),
                 },
             },
+            StoreKind::Cloudflare => {
+                let parsed = record
+                    .get_text("url")
+                    .and_then(|u| crate::backend::cloudflare::address::parse(u, &name).ok());
+                let worker_url = record
+                    .get_text("worker_url")
+                    .map(str::to_owned)
+                    .or_else(|| parsed.as_ref().map(|p| p.worker_url.clone()))
+                    .unwrap_or_default();
+                let store_key = record
+                    .get_text("store_key")
+                    .map(str::to_owned)
+                    .or_else(|| parsed.as_ref().map(|p| p.store_key.clone()))
+                    .unwrap_or_else(|| name.clone());
+                let r2_endpoint = record
+                    .get_text("r2_endpoint")
+                    .map(str::to_owned)
+                    .or_else(|| parsed.as_ref().map(|p| p.r2_endpoint.clone()))
+                    .unwrap_or_default();
+                let r2_bucket = record
+                    .get_text("r2_bucket")
+                    .map(str::to_owned)
+                    .or_else(|| parsed.as_ref().map(|p| p.r2_bucket.clone()))
+                    .unwrap_or_default();
+                let r2_prefix = record
+                    .get_text("r2_prefix")
+                    .map(str::to_owned)
+                    .or_else(|| parsed.as_ref().map(|p| p.r2_prefix.clone()))
+                    .unwrap_or_default();
+                let r2_region = record
+                    .get_text("r2_region")
+                    .map(str::to_owned)
+                    .or_else(|| parsed.as_ref().map(|p| p.r2_region.clone()))
+                    .unwrap_or_else(|| "auto".to_owned());
+                let access_key = record.get_text("user").map(str::to_owned).unwrap_or_default();
+                Self::Cloudflare {
+                    name,
+                    worker_url,
+                    store_key,
+                    r2_endpoint,
+                    r2_bucket,
+                    r2_prefix,
+                    r2_region,
+                    access_key,
+                }
+            }
         })
     }
 
@@ -101,16 +157,21 @@ impl StoreRef {
         match self {
             Self::Sqlite { .. } => StoreKind::Sqlite,
             Self::Postgres { .. } => StoreKind::Postgresql,
+            Self::Cloudflare { .. } => StoreKind::Cloudflare,
         }
     }
 
-    /// The machine a sqlite Store is on. A PostgreSQL Store is on none.
+    /// The machine a sqlite Store is on. A remote Store is on none.
     pub fn machine(&self) -> Result<&str> {
         match self {
             Self::Sqlite { machine, .. } => Ok(machine),
             Self::Postgres { name, .. } => Err(refused(
                 "InvalidInput",
                 format!("Store {name} is a PostgreSQL database; it is on no machine"),
+            )),
+            Self::Cloudflare { name, .. } => Err(refused(
+                "InvalidInput",
+                format!("Store {name} is a Cloudflare Store; it is on no machine"),
             )),
         }
     }
@@ -387,6 +448,13 @@ impl StoreRecord {
         paths::store_dir(home, store).join(format!("postgresql-{bound}"))
     }
 
+    /// The path a process's open-Store cache keys this Cloudflare Store by under `home`.
+    pub fn cloudflare_key(&self, home: &Path, store: &str) -> std::path::PathBuf {
+        let binding = self.binding().unwrap_or_default();
+        let bound = layerfs_protocol::sdk::hex(&binding[..binding.len().min(8)]);
+        paths::store_dir(home, store).join(format!("cloudflare-{bound}"))
+    }
+
     /// The Store's binding, as its record holds it.
     pub fn binding(&self) -> Option<&[u8]> {
         match self.fields.get("binding") {
@@ -603,6 +671,30 @@ impl StoreRecord {
             ("user", SdkValue::text(user)),
             ("schema", SdkValue::text(schema)),
             ("synchronous_commit", SdkValue::text(synchronous_commit)),
+            ("created", SdkValue::Int(disk::now_ms())),
+        ]);
+        Self::from_record(name, fields)
+    }
+
+    /// A Cloudflare Store `store.connect` records: its URL without credentials,
+    /// its R2 access key ID (`user`), Worker/R2 routing parameters, and timestamp.
+    pub fn cloudflare_connected(
+        name: &str,
+        url: &str,
+        user: &str,
+        parsed: &crate::backend::cloudflare::address::ParsedAddress,
+    ) -> Self {
+        let fields = SdkValue::map([
+            ("name", SdkValue::text(name)),
+            ("kind", SdkValue::text("cloudflare")),
+            ("url", SdkValue::text(url)),
+            ("user", SdkValue::text(user)),
+            ("worker_url", SdkValue::text(&parsed.worker_url)),
+            ("store_key", SdkValue::text(&parsed.store_key)),
+            ("r2_endpoint", SdkValue::text(&parsed.r2_endpoint)),
+            ("r2_bucket", SdkValue::text(&parsed.r2_bucket)),
+            ("r2_prefix", SdkValue::text(&parsed.r2_prefix)),
+            ("r2_region", SdkValue::text(&parsed.r2_region)),
             ("created", SdkValue::Int(disk::now_ms())),
         ]);
         Self::from_record(name, fields)

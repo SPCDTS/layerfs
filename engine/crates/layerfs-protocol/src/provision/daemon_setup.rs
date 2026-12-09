@@ -273,6 +273,8 @@ pub enum StoreKind {
     Sqlite,
     /// A PostgreSQL Store (#506).
     Postgresql,
+    /// A Cloudflare Durable Object + R2 Store.
+    Cloudflare,
 }
 impl StoreKind {
     /// Its stable lowercase name.
@@ -280,6 +282,7 @@ impl StoreKind {
         match self {
             Self::Sqlite => "sqlite",
             Self::Postgresql => "postgresql",
+            Self::Cloudflare => "cloudflare",
         }
     }
     /// The kind named `text`, or `None`.
@@ -287,6 +290,7 @@ impl StoreKind {
         match text {
             "sqlite" => Some(Self::Sqlite),
             "postgresql" => Some(Self::Postgresql),
+            "cloudflare" => Some(Self::Cloudflare),
             _ => None,
         }
     }

@@ -5,6 +5,7 @@ mod call;
 #[doc(hidden)]
 pub mod dispatch;
 mod frame;
+mod report;
 #[doc(hidden)]
 pub mod send;
 

@@ -100,7 +100,7 @@ pub fn run(home: &Path, context: &mut Events<'_>, request: &ProjectExport) -> Ou
     };
     let store_ref = record.store_ref()?.clone();
     let worker = match &store_ref {
-        StoreRef::Postgres { .. } => None,
+        StoreRef::Postgres { .. } | StoreRef::Cloudflare { .. } => None,
         StoreRef::Sqlite { .. } => match executor::plan(&home, &store_ref)? {
             Executor::Local => None,
             Executor::Worker(worker) => Some(worker),

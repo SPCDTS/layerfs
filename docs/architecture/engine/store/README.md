@@ -2,7 +2,9 @@
 
 > **Status:** Current architecture guide for LayerFS 2.0.0; maintained with the source.
 
-The one global Store: every project's history and immutable objects in one SQLite file or one PostgreSQL schema, written by one writer at a time.
+The one global Store: every project's history and immutable objects in one SQLite file, one PostgreSQL schema, or one Cloudflare Durable Object + R2 bucket, written by one writer at a time.
+
+* Engine backends: [SQLite](sqlite.md), [PostgreSQL](postgresql.md), [Cloudflare](cloudflare.md).
 
 | | |
 | --- | --- |
@@ -50,10 +52,10 @@ except the statements PostgreSQL replaces
 | Behaviour | Detail | Source |
 | --- | --- | --- |
 | What one Store holds | Every project (LayerStack), its Layers, Branches and Commits, and every pack, object location, inode value block and binding hint block they reach. Nothing converts a Store from one kind to the other. | [`history.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/history.sql), [`metadata.sql`](../../../../engine/crates/layerfs-persistence/sql/sqlite/schema/metadata.sql), [`store.sql`](../../../../engine/crates/layerfs-persistence/sql/postgresql/schema/store.sql) |
-| Selection | `StoreSelection` is `Sqlite(PersistenceConfig)` or `Postgres(PostgresSelection)`; both engines are always built. | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs), [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs) |
-| Open | `Handles::open_writable` / `open_read_only` with a binding key and a nonzero cursor key; the open checks the table set, binding, catalog id and recorded schema. A read-only open refuses every write before `BEGIN`. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`postgresql.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql.rs) |
-| Handles | `storage` (pack publication, reads, allocation), `history` (`HistoryProvider`) and `acquisition` (Init's working tables) share one session: one connection and one admission queue. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs) |
-| File-only operations | `Handles::file` gives `StoreFile` for SQLite (`snapshot`, `heads_digest`, idle `checkpoint`); `None` for PostgreSQL. | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs) |
+| Selection | `StoreSelection` is `Sqlite(PersistenceConfig)`, `Postgres(PostgresSelection)`, or `Cloudflare(CloudflareSelection)`; all three engines are always built. | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs), [`postgresql_options.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql_options.rs), [`cloudflare.rs`](../../../../engine/crates/layerfs-persistence/src/config/cloudflare.rs) |
+| Open | `Handles::open_writable` / `open_read_only` with a binding key and a nonzero cursor key; the open checks the table set, binding, catalog id and recorded schema. A read-only open refuses every write before `BEGIN`. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`postgresql.rs`](../../../../engine/crates/layerfs-persistence/src/config/postgresql.rs), [`cloudflare.rs`](../../../../engine/crates/layerfs-persistence/src/config/cloudflare.rs) |
+| Handles | `storage` (pack publication, reads, allocation), `history` (`HistoryProvider`) and `acquisition` (Init's working tables) share one session: one connection and one admission queue. | [`sqlite.rs`](../../../../engine/crates/layerfs-persistence/src/config/sqlite.rs), [`cloudflare.rs`](../../../../engine/crates/layerfs-persistence/src/config/cloudflare.rs) |
+| File-only operations | `Handles::file` gives `StoreFile` for SQLite (`snapshot`, `heads_digest`, idle `checkpoint`); `None` for PostgreSQL and Cloudflare. | [`selection.rs`](../../../../engine/crates/layerfs-persistence/src/config/selection.rs) |
 | Close | `Handles::close` closes admission; queued and later calls fail `Closed`. | [`admission.rs`](../../../../engine/crates/layerfs-persistence/src/backend/admission.rs) |
 | History catalog | `HistoryProvider` implements the core `HistoryCatalog`; each call is one transaction (`run(false, ..)` to read, `run(true, ..)` to write) on either engine. | [`catalog.rs`](../../../../engine/crates/layerfs-persistence/src/history/catalog.rs), [`transaction.rs`](../../../../engine/crates/layerfs-persistence/src/history/statement/transaction.rs) |
 | Allocation | `reserve` advances `next_pack_id` and `next_ordinal` in one write; a publication may hand back an unused ordinal tail only while the cursor still ends there. | [`metadata/allocation.rs`](../../../../engine/crates/layerfs-persistence/src/storage/metadata/allocation.rs) |

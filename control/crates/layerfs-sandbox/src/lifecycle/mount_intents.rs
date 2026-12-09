@@ -185,6 +185,10 @@ pub fn remedy(home: &Path, record: &SandboxRecord, store: &str) -> String {
             "its PostgreSQL Store is shared, so nothing can prove its owner gone and it stays"
                 .to_owned()
         }
+        (StoreKind::Cloudflare, ..) => {
+            "its Cloudflare Store is shared, so nothing can prove its owner gone and it stays"
+                .to_owned()
+        }
         (_, true, _) if cfg!(target_os = "macos") => {
             "nothing on this computer can prove its owner gone, so it stays".to_owned()
         }

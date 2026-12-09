@@ -1,8 +1,7 @@
 //! Header-based SigV4 with a SHA-256 payload. Revived from the retired
 //! `layerfs-s3` signer, with a canonical query string added for multipart.
-use crate::backup::bucket::error::RemoteError;
-use crate::backup::bucket::pieces::hex;
-use crate::backup::s3_api::config::S3Config;
+use super::config::S3Config;
+use super::types::{hex, RemoteError};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -109,10 +108,10 @@ pub(crate) fn authorize(
     headers: &mut BTreeMap<String, String>,
     payload: &[u8; 32],
 ) -> Result<(), RemoteError> {
-    let (_, _, host, _) = config.address()?;
+    let endpoint = config.parse_endpoint()?;
     let stamp = timestamp()?;
     let date = &stamp[..8];
-    headers.insert("host".to_owned(), host);
+    headers.insert("host".to_owned(), endpoint.host_header);
     headers.insert("x-amz-content-sha256".to_owned(), hex(payload));
     headers.insert("x-amz-date".to_owned(), stamp.clone());
     let canonical = headers

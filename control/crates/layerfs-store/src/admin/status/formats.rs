@@ -109,6 +109,12 @@ pub fn of(home: &Path, record: &StoreRecord, unanswered: &mut Vec<String>) -> Sd
                 }
             }
         }
+        Ok(StoreRef::Cloudflare { .. }) => SdkValue::map([
+            ("version", SdkValue::Int(1)),
+            ("latest", SdkValue::Int(1)),
+            ("status", SdkValue::text("current")),
+            ("fix", SdkValue::Null),
+        ]),
         // a kind this build does not read has no format it can name
         Err(_) => SdkValue::Null,
     }

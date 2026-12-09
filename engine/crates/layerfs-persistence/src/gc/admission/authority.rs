@@ -44,6 +44,9 @@ pub(crate) fn release(provider: &HistoryProvider, op_id: &[u8; 16]) -> HistoryRe
                 released(session, op_id)?.answer
             }
         }
+        Engine::Cloudflare(session) => {
+            crate::backend::cloudflare::gc_ops::gc_release(session, op_id)
+        }
     }
 }
 
@@ -121,6 +124,9 @@ pub(crate) fn release_done(
             }
             Ok(retained)
         }
+        Engine::Cloudflare(session) => {
+            crate::backend::cloudflare::gc_ops::gc_release_done(session, op_id, evidence)
+        }
     }
 }
 
@@ -135,11 +141,11 @@ pub(crate) fn liveness(
     provider: &HistoryProvider,
     intents: &[GcIntent],
 ) -> HistoryResult<Vec<Liveness>> {
-    let postgres = postgres(provider);
+    let shared = postgres(provider) || matches!(provider.engine, Engine::Cloudflare(_));
     let owners = OwnerView::now();
     let mut place = PlaceView::supplied();
     (intents.iter())
-        .map(|intent| place.liveness(intent, postgres, &owners))
+        .map(|intent| place.liveness(intent, shared, &owners))
         .collect()
 }
 

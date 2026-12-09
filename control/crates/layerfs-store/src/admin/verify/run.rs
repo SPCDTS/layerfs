@@ -49,6 +49,18 @@ pub fn verify(
                 )
             },
         ),
+        StoreRef::Cloudflare { .. } => audit(
+            store,
+            project,
+            "cloudflare",
+            cancelled,
+            events,
+            |options, observer| {
+                crate::backend::cloudflare::check::verify(
+                    home, &record, &identity, project, options, observer,
+                )
+            },
+        ),
         StoreRef::Sqlite { machine, .. } => match executor::on_machine_read(home, machine)? {
             Executor::Local => sqlite(home, store, project, &identity, cancelled, events),
             Executor::Worker(mut worker) => {

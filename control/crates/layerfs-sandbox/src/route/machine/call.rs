@@ -327,6 +327,10 @@ pub struct Host {
     /// PostgreSQL Store's server (`layerfs_machine::platform::loopback_hint`,
     /// from the caller), never written.
     pub reach_hint: Option<String>,
+    /// Resolved Cloudflare Stores for the Sandbox's other daemons.
+    pub cloudflare: Option<layerfs_persistence::CloudflareSelection>,
+    /// Resolved servers of the Sandbox's other daemons' Cloudflare Stores.
+    pub cloudflare_others: Vec<(String, layerfs_persistence::CloudflareSelection)>,
     /// The resolved servers of the Sandbox's other daemons' PostgreSQL
     /// Stores (records layout 4, D3), by Store name, never written: a
     /// Workspace call runs on its Workspace's Store ([`Host::select`]).
@@ -363,9 +367,14 @@ impl Host {
             )
         })?;
         let postgresql = (self.others.iter()).find(|(name, _)| name == store);
+        let cloudflare = (self.cloudflare_others.iter()).find(|(name, _)| name == store);
         host.store_path = Some(match record.kind() {
             Ok(layerfs_protocol::StoreKind::Postgresql) => record
                 .postgresql_key(&self.home, store)
+                .display()
+                .to_string(),
+            Ok(layerfs_protocol::StoreKind::Cloudflare) => record
+                .cloudflare_key(&self.home, store)
                 .display()
                 .to_string(),
             _ => layerfs_home::disk::paths::store_file(&self.home, store)
@@ -375,6 +384,7 @@ impl Host {
         host.store = store.to_owned();
         host.store_record = Some(record);
         host.postgresql = postgresql.map(|(_, selection)| selection.clone());
+        host.cloudflare = cloudflare.map(|(_, selection)| selection.clone());
         Ok(host)
     }
 }

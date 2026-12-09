@@ -424,7 +424,7 @@ pub(super) fn settle_dead(
 /// The refusal a non-empty conflict set reports: an uncertain owner is
 /// `Unresolved`, a live mount is `MountsActive`, any other live operation is
 /// `Busy`.
-pub(super) fn classify(found: &[GcIntent]) -> HistoryError {
+pub(crate) fn classify(found: &[GcIntent]) -> HistoryError {
     if let Some(dead) = found.iter().find(|intent| intent.uncertain) {
         return HistoryError::Unresolved(Box::new(conflict(dead)));
     }
@@ -444,7 +444,7 @@ pub(super) fn classify(found: &[GcIntent]) -> HistoryError {
     }
 }
 
-pub(super) fn query(
+pub(crate) fn query(
     tx: &Transaction<'_>,
     key: &str,
     params: Vec<crate::backend::seam::Param>,
@@ -855,7 +855,7 @@ impl HistoryProvider {
                 let keys = [(1u8, self.catalog_id.as_slice().to_vec(), false)];
                 session_lock(session, self.catalog_id, &keys)?
             }
-            Engine::Sqlite(_) => (Vec::new(), 0),
+            Engine::Sqlite(_) | Engine::Cloudflare(_) => (Vec::new(), 0),
         };
         Ok(StoreClaim {
             provider: self,

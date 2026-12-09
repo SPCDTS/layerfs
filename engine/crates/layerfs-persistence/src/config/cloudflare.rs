@@ -1,0 +1,450 @@
+//! A Cloudflare Store: explicit creation, open, discovery attach, and
+//! handle composition over Durable Object catalog + R2 pack storage.
+use crate::backend::{
+    cloudflare::{
+        acquisition::CloudflareAcquisition,
+        client::{DoClient, DoError},
+        codec::{hex_decode, hex_encode, JsonValue},
+        history::CloudflareSession,
+        lease::LeaseHandle,
+        local_catalog::{store_cache_dir, LocalCatalog, OpenMetadata},
+        merge_scratch::CloudflareScratch,
+        objects::CloudflareStorage,
+        pack_cache::PackCache,
+        prefetch::PrefetchHandle,
+    },
+    Engine,
+};
+use crate::s3::{Credentials, Limits, S3Client, S3Config};
+use crate::{HistoryProvider, SqlWork};
+use layerfs_history::{CatalogId, HistoryCatalogConfig};
+use layerfs_storage::{port::PersistenceError, StoragePolicy};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use crate::backend::cloudflare::acquisition::CloudflareAcquisition as Acquisition;
+pub use crate::backend::cloudflare::history::CloudflareLaneHold;
+pub use crate::backend::cloudflare::objects::CloudflareStorage as Storage;
+
+const DEFAULT_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+const DEFAULT_PREFETCH_PACKS: usize = 64;
+const DEFAULT_PART_SIZE: u64 = 16 * 1024 * 1024;
+
+/// R2 / S3-compatible object storage parameters for a Cloudflare Store.
+#[derive(Clone)]
+pub struct CloudflareR2Config {
+    /// S3 endpoint URL (`https://...` or `http://...`).
+    pub endpoint: String,
+    /// R2 bucket name.
+    pub bucket: String,
+    /// Optional slash-separated prefix within the bucket.
+    pub prefix: String,
+    /// SigV4 region (`"auto"` for Cloudflare R2).
+    pub region: String,
+    /// Access key ID.
+    pub access_key: String,
+    /// Secret access key (redacted in `Debug`).
+    pub secret_key: String,
+    /// Whether `https://` endpoints are permitted (default: `true`).
+    pub allow_tls: bool,
+    /// Whether an endpoint URL may include a base path (default: `true`).
+    pub allow_endpoint_path: bool,
+}
+
+impl fmt::Debug for CloudflareR2Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudflareR2Config")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("region", &self.region)
+            .field("access_key", &self.access_key)
+            .field("secret_key", &"<redacted>")
+            .field("allow_tls", &self.allow_tls)
+            .field("allow_endpoint_path", &self.allow_endpoint_path)
+            .finish()
+    }
+}
+
+/// Connection, authentication, and local cache settings for a Cloudflare Store.
+#[derive(Clone)]
+pub struct CloudflareSelection {
+    /// Store Worker base URL (e.g. `https://layerfs-store.example.workers.dev`).
+    pub worker_url: String,
+    /// Store identifier routed to `/stores/<store_key>/v1/...`.
+    pub store_key: String,
+    /// Bearer token for authenticating to the Worker (redacted in `Debug`).
+    pub worker_token: String,
+    /// Direct R2 S3-compatible connection settings.
+    pub r2: CloudflareR2Config,
+    /// Root cache directory holding `cloudflare/<store_hash>/catalog.sqlite` and packs.
+    pub cache_dir: PathBuf,
+    /// Maximum local pack cache bytes (`min(configured, floor(avail * 0.25))`).
+    pub pack_cache_max_bytes: u64,
+    /// Maximum packs warmed in background closure prefetch on mount open.
+    pub prefetch_max_packs: usize,
+    /// Connect timeout for DO and R2 HTTP/1.1 connections.
+    pub connect_timeout: Duration,
+    /// Socket I/O timeout for DO and R2 HTTP/1.1 requests.
+    pub io_timeout: Duration,
+    /// Machine label recorded in DO mount leases.
+    pub machine: String,
+    /// Holder label recorded in DO mount leases.
+    pub holder: String,
+}
+
+impl fmt::Debug for CloudflareSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudflareSelection")
+            .field("worker_url", &self.worker_url)
+            .field("store_key", &self.store_key)
+            .field("worker_token", &"<redacted>")
+            .field("r2", &self.r2)
+            .field("cache_dir", &self.cache_dir)
+            .field("pack_cache_max_bytes", &self.pack_cache_max_bytes)
+            .field("prefetch_max_packs", &self.prefetch_max_packs)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .field("machine", &self.machine)
+            .field("holder", &self.holder)
+            .finish()
+    }
+}
+
+impl CloudflareSelection {
+    /// Builds a selection with default timeouts, cache limits, and lease metadata.
+    pub fn new(
+        worker_url: impl Into<String>,
+        store_key: impl Into<String>,
+        worker_token: impl Into<String>,
+        r2: CloudflareR2Config,
+        cache_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            worker_url: worker_url.into(),
+            store_key: store_key.into(),
+            worker_token: worker_token.into(),
+            r2,
+            cache_dir: cache_dir.into(),
+            pack_cache_max_bytes: DEFAULT_CACHE_MAX_BYTES,
+            prefetch_max_packs: DEFAULT_PREFETCH_PACKS,
+            connect_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(30),
+            machine: "host".to_owned(),
+            holder: format!("pid-{}", std::process::id()),
+        }
+    }
+
+    fn s3_config(&self) -> S3Config {
+        S3Config {
+            endpoint: self.r2.endpoint.clone(),
+            bucket: self.r2.bucket.clone(),
+            prefix: self.r2.prefix.trim_matches('/').to_owned(),
+            region: self.r2.region.clone(),
+            credentials: Credentials {
+                access_key: self.r2.access_key.clone(),
+                secret_key: self.r2.secret_key.clone(),
+            },
+            connect_timeout: self.connect_timeout,
+            io_timeout: self.io_timeout,
+            part_size: DEFAULT_PART_SIZE,
+            limits: Limits {
+                max_file: 16 * 1024 * 1024 * 1024,
+                max_request: 16 * 1024 * 1024,
+                piece_size: 16 * 1024 * 1024,
+            },
+            allow_endpoint_path: self.r2.allow_endpoint_path,
+            max_kept: 64,
+            allow_tls: self.r2.allow_tls,
+        }
+    }
+}
+
+/// Physical, history, and acquisition handles over one Cloudflare Store.
+pub struct CloudflareHandles {
+    /// Bounded pack publication/read/allocation port backed by DO + R2 + local cache.
+    pub storage: Arc<CloudflareStorage>,
+    /// History authority synchronized with local `catalog.sqlite`.
+    pub history: HistoryProvider,
+    /// Init's acquisition working state backed by local SQLite scratch.
+    pub acquisition: CloudflareAcquisition,
+    session: Arc<CloudflareSession>,
+}
+
+impl CloudflareHandles {
+    /// Initializes an uninitialized Cloudflare Store Durable Object via `POST /v1/init`,
+    /// then opens it writable.
+    pub fn create(
+        selection: &CloudflareSelection,
+        policy: StoragePolicy,
+        history: &HistoryCatalogConfig,
+    ) -> Result<Self, PersistenceError> {
+        let policy = policy.validated().map_err(|_| PersistenceError::Malformed)?;
+        history.check().map_err(|_| PersistenceError::Malformed)?;
+        let catalog_id =
+            CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
+        let client = DoClient::new(
+            &selection.worker_url,
+            &selection.store_key,
+            &selection.worker_token,
+            selection.connect_timeout,
+            selection.io_timeout,
+        )
+        .map_err(DoError::into_persistence)?;
+
+        let trace_salt = generate_trace_salt(&history.binding_key);
+        let init_body = JsonValue::object([
+            ("schema_version", JsonValue::Int(1)),
+            ("r2_prefix", JsonValue::Str(selection.r2.prefix.clone())),
+            (
+                "binding_key",
+                JsonValue::Str(hex_encode(&history.binding_key)),
+            ),
+            (
+                "catalog_id",
+                JsonValue::Str(hex_encode(&catalog_id.to_bytes())),
+            ),
+            (
+                "store_policy",
+                JsonValue::object([
+                    ("format_profile", JsonValue::Int(1)),
+                    (
+                        "small_file_threshold_bytes",
+                        JsonValue::Int(policy.small_file_threshold_bytes() as i64),
+                    ),
+                    (
+                        "whole_file_delta_max_depth",
+                        JsonValue::Int(i64::from(policy.whole_file_delta_max_depth())),
+                    ),
+                    (
+                        "chunk_delta_max_depth",
+                        JsonValue::Int(i64::from(policy.chunk_delta_max_depth())),
+                    ),
+                    (
+                        "metadata_delta_max_depth",
+                        JsonValue::Int(i64::from(policy.metadata_delta_max_depth())),
+                    ),
+                    ("trace_salt", JsonValue::Str(hex_encode(&trace_salt))),
+                ]),
+            ),
+        ]);
+        client
+            .post_checked("/v1/init", &init_body)
+            .map_err(DoError::into_persistence)?;
+        Self::open_writable(selection, &history.binding_key, history.cursor_key)
+    }
+
+    /// Opens validated authority for reads and writes.
+    pub fn open_writable(
+        selection: &CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+    ) -> Result<Self, PersistenceError> {
+        Self::open_internal(selection, Some(binding), cursor_key, true)
+    }
+
+    /// Opens one read-only session with binding validation.
+    pub fn open_read_only(
+        selection: &CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+    ) -> Result<Self, PersistenceError> {
+        Self::open_internal(selection, Some(binding), cursor_key, false)
+    }
+
+    /// Discovers the Store's `binding_key` via `POST /v1/open { discover: true }`
+    /// and opens one read-only session.
+    pub fn attach_read_only(
+        selection: &CloudflareSelection,
+        cursor_key: [u8; 32],
+    ) -> Result<Self, PersistenceError> {
+        Self::open_internal(selection, None, cursor_key, false)
+    }
+
+    /// Discovers and returns the Store's `binding_key` via `POST /v1/open { discover: true }`.
+    pub fn binding(selection: &CloudflareSelection) -> Result<Vec<u8>, PersistenceError> {
+        let client = DoClient::new(
+            &selection.worker_url,
+            &selection.store_key,
+            &selection.worker_token,
+            selection.connect_timeout,
+            selection.io_timeout,
+        )
+        .map_err(DoError::into_persistence)?;
+        let reply = client
+            .post_checked(
+                "/v1/open",
+                &JsonValue::object([
+                    ("discover", JsonValue::Bool(true)),
+                    ("schema_version", JsonValue::Int(1)),
+                ]),
+            )
+            .map_err(DoError::into_persistence)?;
+        let hex = reply
+            .get_str("binding_key")
+            .ok_or(PersistenceError::Malformed)?;
+        hex_decode(hex).ok_or(PersistenceError::Malformed)
+    }
+
+    fn open_internal(
+        selection: &CloudflareSelection,
+        binding: Option<&[u8]>,
+        cursor_key: [u8; 32],
+        writable: bool,
+    ) -> Result<Self, PersistenceError> {
+        let client = Arc::new(
+            DoClient::new(
+                &selection.worker_url,
+                &selection.store_key,
+                &selection.worker_token,
+                selection.connect_timeout,
+                selection.io_timeout,
+            )
+            .map_err(DoError::into_persistence)?,
+        );
+        let r2 = Arc::new(
+            S3Client::new(selection.s3_config()).map_err(crate::backend::cloudflare::objects::s3_to_persistence)?,
+        );
+        let mut open_fields = vec![
+            ("schema_version", JsonValue::Int(1)),
+            ("r2_prefix", JsonValue::Str(selection.r2.prefix.clone())),
+        ];
+        if let Some(b) = binding {
+            open_fields.push(("binding_key", JsonValue::Str(hex_encode(b))));
+        } else {
+            open_fields.push(("discover", JsonValue::Bool(true)));
+        }
+        let open_reply = client
+            .post_checked("/v1/open", &JsonValue::object(open_fields))
+            .map_err(DoError::into_persistence)?;
+        let meta = OpenMetadata::from_open_json(&open_reply)?;
+        let resolved_binding = match (binding, meta.binding_key.as_ref()) {
+            (Some(expected), Some(got)) if expected != got.as_slice() => {
+                return Err(PersistenceError::Refused {
+                    status: "binding_key mismatch".to_owned(),
+                });
+            }
+            (Some(expected), _) => expected.to_vec(),
+            (None, Some(got)) => got.clone(),
+            (None, None) => return Err(PersistenceError::Malformed),
+        };
+        let derived_cid =
+            CatalogId::derive(&resolved_binding).map_err(|_| PersistenceError::Malformed)?;
+        if derived_cid.to_bytes() != meta.catalog_id {
+            return Err(PersistenceError::Malformed);
+        }
+
+        let catalog = Arc::new(LocalCatalog::open_or_rehydrate(
+            &selection.cache_dir,
+            &client,
+            &meta,
+        )?);
+        let cache = Arc::new(PackCache::open(
+            catalog.store_dir(),
+            selection.pack_cache_max_bytes,
+        )?);
+        let scratch = Arc::new(CloudflareScratch::new(catalog.store_dir()));
+
+        let policy_json = open_reply
+            .get("store_policy")
+            .ok_or(PersistenceError::Malformed)?;
+        let digest_floor = policy_json
+            .get_u64("small_file_threshold_bytes")
+            .unwrap_or(131_072);
+        let trace_salt_hex = policy_json
+            .get_str("trace_salt")
+            .ok_or(PersistenceError::Malformed)?;
+        let trace_salt_bytes = hex_decode(trace_salt_hex).ok_or(PersistenceError::Malformed)?;
+        let trace_salt: [u8; 32] = trace_salt_bytes
+            .try_into()
+            .map_err(|_| PersistenceError::Malformed)?;
+
+        let lease = Some(LeaseHandle::start(
+            Arc::clone(&client),
+            selection.machine.clone(),
+            selection.holder.clone(),
+        ));
+        let prefetch = if selection.prefetch_max_packs > 0 {
+            Some(PrefetchHandle::start(
+                Arc::clone(&catalog),
+                Arc::clone(&cache),
+                Arc::clone(&r2),
+                selection.prefetch_max_packs,
+            ))
+        } else {
+            None
+        };
+
+        let storage = Arc::new(CloudflareStorage::new(
+            client,
+            catalog.clone(),
+            cache,
+            r2,
+            scratch,
+            meta.incarnation,
+            resolved_binding.clone(),
+            lease,
+            prefetch,
+        ));
+        let session = Arc::new(CloudflareSession::new(
+            Arc::clone(&storage),
+            writable,
+            meta.catalog_id,
+            meta.incarnation,
+        ));
+        let history = HistoryProvider {
+            engine: Engine::Cloudflare(Arc::clone(&session)),
+            sqlite_writer: None,
+            catalog_id: derived_cid,
+            incarnation: meta.incarnation as u64,
+            cursor_key,
+            digest_floor,
+            trace_salt,
+            mark_budget: AtomicU64::new(crate::history::spill::BUDGET_BYTES),
+        };
+        let acquisition = CloudflareAcquisition::new(
+            store_cache_dir(&selection.cache_dir, &selection.store_key),
+            resolved_binding,
+            cursor_key,
+            writable,
+        );
+        Ok(Self {
+            storage,
+            history,
+            acquisition,
+            session,
+        })
+    }
+
+    /// Cancels background prefetch, releases DO mount lease, and marks session closed.
+    pub fn close(&self) {
+        self.session.close();
+    }
+
+    /// Returns diagnostic counters for this Cloudflare Store session.
+    pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
+        self.storage.diagnostics()
+    }
+}
+
+fn generate_trace_salt(binding_key: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut buf = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut buf).is_ok() {
+            return buf;
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(b"layerfs-trace-salt");
+    h.update(binding_key);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    h.update(now.to_le_bytes());
+    h.finalize().into()
+}

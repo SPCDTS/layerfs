@@ -85,6 +85,12 @@ pub fn restore(
                 format!("Store {store} is a PostgreSQL database"),
             ));
         }
+        if record.kind()? == StoreKind::Cloudflare {
+            return Err(refused(
+                "InvalidInput",
+                format!("Store {store} is a Cloudflare Store"),
+            ));
+        }
         handoff::recover_stoppable(&home, store, intent::RESTORE, None, Some(&stop_flag))
             .map_err(|r| stop_as(Some(&where_machine), "check", false, r))?;
         let caller = leftovers::Caller::before(related);

@@ -1,3 +1,4 @@
+mod cloudflare;
 mod doctor_busy;
 mod doctor_read_only;
 mod family;

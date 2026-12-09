@@ -140,6 +140,9 @@ fn open(store: &Path, args: &OpenArgs, owner: Route) -> Result<Opened, SdkRefusa
                 &template,
             )
         }
+        crate::admin::record::identity::Kind::Cloudflare => {
+            crate::backend::cloudflare::open::open_cloudflare_args(args, &identity, &template)
+        }
     };
     // an older-format Store names the call that clears it (`state::outdated_fix`)
     let opened = opened.map_err(|refusal| with_upgrade_fix(args, &identity, refusal));
@@ -179,6 +182,16 @@ fn with_upgrade_fix(
 ) -> SdkRefusal {
     match (&args.store, refusal.code.as_str()) {
         (Some(store), crate::admin::status::state::OLD_STORE) => {
+            if matches!(
+                identity.kind,
+                crate::admin::record::identity::Kind::Cloudflare { .. }
+            ) {
+                let fix = format!(
+                    "layerfs store disconnect {}",
+                    layerfs_home::reply::outcome::shell_word(store)
+                );
+                return with_fix(refusal, fix);
+            }
             let postgresql = matches!(
                 identity.kind,
                 crate::admin::record::identity::Kind::Postgresql { .. }
@@ -214,6 +227,19 @@ pub(crate) fn is_one_shot_read(method: &str) -> bool {
 /// Checks the authoritative record's binding on the only session this read uses.
 pub(crate) fn postgres_read(method: &str, args: &OpenArgs, fields: SdkValue) -> Outcome {
     let service = open_postgres_read(args)?;
+    layerfs_home::log::trace::step("store_open");
+    let outcome = dispatch(&service, method, fields);
+    layerfs_home::log::trace::step("call");
+    drop(service);
+    layerfs_home::log::trace::step("store_close");
+    outcome
+}
+
+/// One-shot read over a Cloudflare Store session.
+pub(crate) fn cloudflare_read(method: &str, args: &OpenArgs, fields: SdkValue) -> Outcome {
+    let identity = crate::admin::record::identity::identity(args)?;
+    let service = crate::backend::cloudflare::open::open_cloudflare_read_args(args, &identity)
+        .map_err(|refusal| with_upgrade_fix(args, &identity, refusal))?;
     layerfs_home::log::trace::step("store_open");
     let outcome = dispatch(&service, method, fields);
     layerfs_home::log::trace::step("call");

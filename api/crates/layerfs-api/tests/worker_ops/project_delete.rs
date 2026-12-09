@@ -94,6 +94,7 @@ fn worker_open(root: &Path, record: &StoreRecord) -> OpenArgs {
         store_path: Some(paths::store_file(root, "shop").display().to_string()),
         store_record: Some(record.to_record().clone()),
         postgresql: None,
+        cloudflare: None,
     }
 }
 
@@ -170,6 +171,7 @@ fn the_worker_path_writes_the_sidecar_then_admits_and_releases_after_the_marker(
         store_path: Some(paths::store_file(&home, "shop").display().to_string()),
         store_record: Some(record.to_record().clone()),
         postgresql: None,
+        cloudflare: None,
     };
     let (stack, branch) = with_service(&caller_open, |service| {
         let stack = lookup::project(&service.store, "app").unwrap();

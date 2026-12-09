@@ -186,6 +186,8 @@ pub fn host(home: &Path, record: &SandboxRecord, target: &Target, message: Messa
         store_path: None,
         deploy: None,
         postgresql: None,
+        cloudflare: None,
+        cloudflare_others: Vec::new(),
         message,
         started: None,
         reach_hint: None,

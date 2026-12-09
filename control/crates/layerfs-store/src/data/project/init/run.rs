@@ -260,6 +260,9 @@ fn route(
     if let StoreRef::Postgres { .. } = store_ref {
         return init_postgresql(&home, events, store, name, folder, timeout, record);
     }
+    if let StoreRef::Cloudflare { .. } = store_ref {
+        return init_cloudflare(&home, events, store, name, folder, timeout, record);
+    }
     // Init runs where the Store's calls run (H11)
     if let Executor::Worker(worker) = executor::plan(&home, store_ref)? {
         let call = InitCall {
@@ -567,6 +570,53 @@ fn init_postgresql(
                 }
             },
         )
+    })??;
+    let stack = added.get("stack").cloned().unwrap_or_default();
+    progress(events, "record", None);
+    {
+        let _lock = layerfs_home::lock::home::take(&home)?;
+        ProjectRecord::initialised(store, name, stack)
+            .with("folder", SdkValue::text(folder))
+            .write(&home)?;
+    }
+    created(&home, store, name, &record, &added)
+}
+
+fn init_cloudflare(
+    home: &Path,
+    events: &mut Events<'_>,
+    store: &StoreName,
+    name: &str,
+    folder: &str,
+    timeout: i64,
+    _record: &StoreRecord,
+) -> Outcome {
+    let home = home.to_path_buf();
+    let (_lease, record) = lease::claim(&home, store)?;
+    let add = ProjectAdd {
+        store_record: Some(record.to_record().clone()),
+        ..project_add(&home, store, name, folder, timeout)
+    };
+    if events.stopped() {
+        return Err(stopped(Some("check"), false, None));
+    }
+    progress(events, "install", None);
+    intent::phase(&home, store.as_str(), name, "install")?;
+    let stop = events.stop().share();
+    let added = events.run_alive("install", || {
+        crate::data::project::init::cloudflare::add_project_stoppable(
+            &home,
+            &record,
+            &add,
+            Some(stop),
+        )
+        .map_err(|r| {
+            if r.code == "Stopped" {
+                stopped(Some("install"), false, None)
+            } else {
+                r
+            }
+        })
     })??;
     let stack = added.get("stack").cloned().unwrap_or_default();
     progress(events, "record", None);

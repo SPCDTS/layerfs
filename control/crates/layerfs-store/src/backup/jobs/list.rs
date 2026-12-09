@@ -270,6 +270,9 @@ pub fn store_heads(home: &Path, record: &StoreRecord) -> Result<String, String> 
     if let Ok(StoreKind::Postgresql) = record.kind() {
         return Err(format!("Store {store} is a PostgreSQL database"));
     }
+    if let Ok(StoreKind::Cloudflare) = record.kind() {
+        return Err(format!("Store {store} is a Cloudflare Store"));
+    }
     let store_ref = record.store_ref().map_err(|refusal| refusal.message)?;
     let executor = executor::plan(home, store_ref).map_err(|refusal| refusal.message)?;
     match executor {
