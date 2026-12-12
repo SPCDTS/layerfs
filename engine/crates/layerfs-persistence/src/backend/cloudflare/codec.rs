@@ -103,7 +103,13 @@ impl JsonValue {
     }
 
     pub(crate) fn to_json_string(&self) -> String {
-        let mut out = String::new();
+        let cap = match self {
+            Self::Object(m) => m.len().saturating_mul(36).max(64),
+            Self::Array(a) => a.len().saturating_mul(24).max(32),
+            Self::Str(s) => s.len().saturating_add(2),
+            _ => 16,
+        };
+        let mut out = String::with_capacity(cap);
         self.write_to(&mut out);
         out
     }
@@ -198,20 +204,31 @@ impl<T: Into<JsonValue>> From<Option<T>> for JsonValue {
 
 fn write_json_str(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b >= 0x20 && b != b'"' && b != b'\\' {
+            continue;
         }
+        if i > start {
+            out.push_str(&s[start..i]);
+        }
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            _ => {
+                let _ = write!(out, "\\u{b:04x}");
+            }
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -461,59 +478,92 @@ impl<'a> Parser<'a> {
     }
 }
 
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_INVALID: u8 = 0xff;
+const HEX_DECODE: [u8; 256] = {
+    let mut t = [HEX_INVALID; 256];
+    let mut i = 0u8;
+    while i < 10 {
+        t[(b'0' + i) as usize] = i;
+        i += 1;
     }
-    out
+    let mut j = 0u8;
+    while j < 6 {
+        t[(b'a' + j) as usize] = 10 + j;
+        t[(b'A' + j) as usize] = 10 + j;
+        j += 1;
+    }
+    t
+};
+
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX_LOWER[(byte >> 4) as usize]);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize]);
+    }
+    String::from_utf8(out).expect("hex digits are ASCII")
 }
 
 pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    let raw = text.as_bytes();
+    if raw.len() % 2 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        let hi = HEX_DECODE[usize::from(pair[0])];
+        let lo = HEX_DECODE[usize::from(pair[1])];
+        if (hi | lo) & 0x80 != 0 {
+            return None;
+        }
         out.push((hi << 4) | lo);
     }
     Some(out)
 }
 
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
-}
-
 const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_INVALID: u8 = 0xff;
+const B64_DECODE: [u8; 256] = {
+    let mut t = [B64_INVALID; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        t[B64_ALPHA[i] as usize] = i as u8;
+        i += 1;
+    }
+    t
+};
 
 pub(crate) fn b64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_ALPHA[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(B64_ALPHA[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            B64_ALPHA[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64_ALPHA[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
+    let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let triple =
+            (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(B64_ALPHA[((triple >> 18) & 0x3f) as usize]);
+        out.push(B64_ALPHA[((triple >> 12) & 0x3f) as usize]);
+        out.push(B64_ALPHA[((triple >> 6) & 0x3f) as usize]);
+        out.push(B64_ALPHA[(triple & 0x3f) as usize]);
     }
-    out
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let b0 = u32::from(rem[0]);
+            out.push(B64_ALPHA[(b0 >> 2) as usize]);
+            out.push(B64_ALPHA[((b0 & 0x03) << 4) as usize]);
+            out.push(b'=');
+            out.push(b'=');
+        }
+        2 => {
+            let v = (u32::from(rem[0]) << 8) | u32::from(rem[1]);
+            out.push(B64_ALPHA[(v >> 10) as usize]);
+            out.push(B64_ALPHA[((v >> 4) & 0x3f) as usize]);
+            out.push(B64_ALPHA[((v & 0x0f) << 2) as usize]);
+            out.push(b'=');
+        }
+        _ => {}
+    }
+    String::from_utf8(out).expect("base64 alphabet is ASCII")
 }
 
 pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
@@ -524,39 +574,49 @@ pub(crate) fn b64_decode(text: &str) -> Option<Vec<u8>> {
     if raw.is_empty() {
         return Some(Vec::new());
     }
-    let mut out = Vec::with_capacity((raw.len() / 4) * 3);
-    for (idx, quad) in raw.chunks_exact(4).enumerate() {
-        let is_last = idx + 1 == raw.len() / 4;
-        let a = b64_val(quad[0])?;
-        let b = b64_val(quad[1])?;
-        let pad2 = quad[2] == b'=';
-        let pad3 = quad[3] == b'=';
-        if (pad2 || pad3) && !is_last {
-            return None;
-        }
-        if pad2 && !pad3 {
+    let quads = raw.len() / 4;
+    let body_end = (quads - 1) * 4;
+    let last = &raw[body_end..];
+    let pad2 = last[2] == b'=';
+    let pad3 = last[3] == b'=';
+    if pad2 && !pad3 {
+        return None;
+    }
+    let pad = usize::from(pad2) + usize::from(pad3);
+    let mut out = Vec::with_capacity(quads * 3 - pad);
+
+    for quad in raw[..body_end].chunks_exact(4) {
+        let a = B64_DECODE[usize::from(quad[0])];
+        let b = B64_DECODE[usize::from(quad[1])];
+        let c = B64_DECODE[usize::from(quad[2])];
+        let d = B64_DECODE[usize::from(quad[3])];
+        if (a | b | c | d) & 0x80 != 0 {
             return None;
         }
         out.push((a << 2) | (b >> 4));
-        if !pad2 {
-            let c = b64_val(quad[2])?;
-            out.push((b << 4) | (c >> 2));
-            if !pad3 {
-                let d = b64_val(quad[3])?;
-                out.push((c << 6) | d);
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+
+    let a = B64_DECODE[usize::from(last[0])];
+    let b = B64_DECODE[usize::from(last[1])];
+    if (a | b) & 0x80 != 0 {
+        return None;
+    }
+    out.push((a << 2) | (b >> 4));
+    if !pad2 {
+        let c = B64_DECODE[usize::from(last[2])];
+        if c & 0x80 != 0 {
+            return None;
+        }
+        out.push((b << 4) | (c >> 2));
+        if !pad3 {
+            let d = B64_DECODE[usize::from(last[3])];
+            if d & 0x80 != 0 {
+                return None;
             }
+            out.push((c << 6) | d);
         }
     }
     Some(out)
-}
-
-fn b64_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
 }
