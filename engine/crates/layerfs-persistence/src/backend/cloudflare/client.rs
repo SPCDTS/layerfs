@@ -1,6 +1,13 @@
 //! One-attempt HTTP/1.1 + `native-tls` keep-alive client for the Cloudflare
 //! Store Worker / Durable Object API.
+#[path = "client_wire.rs"]
+mod client_wire;
+
 use super::codec::JsonValue;
+use client_wire::{
+    has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
+    read_head, response_framing, FramedStream, Framing,
+};
 use crate::backend::error::BackendError;
 use layerfs_history::error::{
     GcHolder, HistoryError, HolderKind, HolderState, Missing, MountHolders, MovedState, NameHolder,
@@ -17,7 +24,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-const HEADER_LIMIT: usize = 16 * 1024;
 const SMALL_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 const IO_BUF_SIZE: usize = 64 * 1024;
 const KEPT_IDLE: Duration = Duration::from_secs(10);
@@ -256,11 +262,14 @@ enum Connection {
 }
 
 impl Connection {
-    fn open(socket: TcpStream, host: &str, tls: bool) -> Result<Self, String> {
-        if !tls {
+    fn open(
+        socket: TcpStream,
+        host: &str,
+        tls: Option<&native_tls::TlsConnector>,
+    ) -> Result<Self, String> {
+        let Some(connector) = tls else {
             return Ok(Self::Plain(socket));
-        }
-        let connector = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
+        };
         let stream = connector
             .connect(host, socket)
             .map_err(|e| format!("TLS handshake with {host}: {e}"))?;
@@ -358,11 +367,15 @@ pub(crate) struct HttpReply {
     pub(crate) body: Vec<u8>,
 }
 
+const COALESCE_BODY_LIMIT: usize = 16 * 1024;
+
 /// Keep-alive HTTP/1.1 + TLS client for one Cloudflare DO Store.
 pub(crate) struct DoClient {
     endpoint: Endpoint,
     store_key: String,
-    worker_token: String,
+    store_path_prefix: String,
+    common_headers: String,
+    tls_connector: Option<native_tls::TlsConnector>,
     connect_timeout: Duration,
     io_timeout: Duration,
     kept: Kept,
@@ -401,10 +414,26 @@ impl DoClient {
         if connect_timeout.is_zero() || io_timeout.is_zero() {
             return Err(DoError::Invalid("timeouts must be non-zero".to_owned()));
         }
+        let tls_connector = if endpoint.tls {
+            Some(
+                native_tls::TlsConnector::new()
+                    .map_err(|e| DoError::Unavailable(format!("TLS: {e}")))?,
+            )
+        } else {
+            None
+        };
+        let encoded_key = percent_encode_segment(store_key);
+        let store_path_prefix = format!("{}/stores/{encoded_key}", endpoint.base_path);
+        let common_headers = format!(
+            " HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {worker_token}\r\nX-Layerfs-Store: {store_key}\r\nConnection: keep-alive\r\n",
+            endpoint.host_header
+        );
         Ok(Self {
             endpoint,
             store_key: store_key.to_owned(),
-            worker_token: worker_token.to_owned(),
+            store_path_prefix,
+            common_headers,
+            tls_connector,
             connect_timeout,
             io_timeout,
             kept: Kept::new(DEFAULT_MAX_KEPT),
@@ -448,19 +477,40 @@ impl DoClient {
             .and_then(|()| socket.set_read_timeout(Some(self.io_timeout)))
             .and_then(|()| socket.set_write_timeout(Some(self.io_timeout)))
             .map_err(|e| DoError::Unavailable(format!("socket setup: {e}")))?;
-        let conn = Connection::open(socket, &self.endpoint.host, self.endpoint.tls)
+        let conn = Connection::open(socket, &self.endpoint.host, self.tls_connector.as_ref())
             .map_err(DoError::Unavailable)?;
         self.connect_ns
             .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         Ok(conn)
     }
 
-    fn target_path(&self, v1_path_and_query: &str) -> String {
-        let encoded_key = percent_encode_segment(&self.store_key);
-        format!(
-            "{}/stores/{encoded_key}{v1_path_and_query}",
-            self.endpoint.base_path
-        )
+    fn write_head_buf(
+        &self,
+        method: &str,
+        v1_path_and_query: &str,
+        has_json_body: bool,
+        payload_len: usize,
+        extra_cap: usize,
+    ) -> Vec<u8> {
+        use std::io::Write as _;
+        let cap = method.len()
+            + 1
+            + self.store_path_prefix.len()
+            + v1_path_and_query.len()
+            + self.common_headers.len()
+            + 64
+            + extra_cap;
+        let mut buf = Vec::with_capacity(cap);
+        buf.extend_from_slice(method.as_bytes());
+        buf.push(b' ');
+        buf.extend_from_slice(self.store_path_prefix.as_bytes());
+        buf.extend_from_slice(v1_path_and_query.as_bytes());
+        buf.extend_from_slice(self.common_headers.as_bytes());
+        if has_json_body {
+            buf.extend_from_slice(b"Content-Type: application/json\r\n");
+        }
+        let _ = write!(buf, "Content-Length: {payload_len}\r\n\r\n");
+        buf
     }
 
     fn send_raw(
@@ -474,21 +524,23 @@ impl DoClient {
             None => self.connect()?,
         };
         self.round_trips.fetch_add(1, Ordering::Relaxed);
-        let target = self.target_path(v1_path_and_query);
         let payload = body.unwrap_or(&[]);
-        let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-Layerfs-Store: {}\r\nConnection: keep-alive\r\n",
-            self.endpoint.host_header, self.worker_token, self.store_key
+        let coalesce = !payload.is_empty() && payload.len() <= COALESCE_BODY_LIMIT;
+        let mut req_buf = self.write_head_buf(
+            method,
+            v1_path_and_query,
+            body.is_some(),
+            payload.len(),
+            if coalesce { payload.len() } else { 0 },
         );
-        if body.is_some() {
-            head.push_str("Content-Type: application/json\r\n");
+        if coalesce {
+            req_buf.extend_from_slice(payload);
         }
-        head.push_str(&format!("Content-Length: {}\r\n\r\n", payload.len()));
 
         let uncertain = |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
-        conn.write_all(head.as_bytes())
+        conn.write_all(&req_buf)
             .map_err(|e| uncertain(format!("send head: {e}")))?;
-        if !payload.is_empty() {
+        if !coalesce && !payload.is_empty() {
             conn.write_all(payload)
                 .map_err(|e| uncertain(format!("send body: {e}")))?;
         }
@@ -572,13 +624,9 @@ impl DoClient {
             None => self.connect()?,
         };
         self.round_trips.fetch_add(1, Ordering::Relaxed);
-        let target = self.target_path(&path);
-        let head = format!(
-            "GET {target} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nX-Layerfs-Store: {}\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n",
-            self.endpoint.host_header, self.worker_token, self.store_key
-        );
+        let head = self.write_head_buf("GET", &path, false, 0, 0);
         let uncertain = |why: String| DoError::Unknown(format!("GET {path}: {why}"));
-        conn.write_all(head.as_bytes())
+        conn.write_all(&head)
             .map_err(|e| uncertain(format!("send: {e}")))?;
         conn.flush()
             .map_err(|e| uncertain(format!("flush: {e}")))?;
@@ -679,274 +727,4 @@ pub(crate) fn parse_change_entries(val: &JsonValue) -> Result<Vec<ChangeEntry>, 
         });
     }
     Ok(out)
-}
-
-fn parse_endpoint(raw: &str) -> Result<Endpoint, DoError> {
-    let invalid = || DoError::Invalid(format!("invalid worker_url {raw:?}"));
-    let (rest, tls) = if let Some(rest) = raw.strip_prefix("https://") {
-        (rest, true)
-    } else if let Some(rest) = raw.strip_prefix("http://") {
-        (rest, false)
-    } else {
-        return Err(invalid());
-    };
-    let default_port = if tls { 443 } else { 80 };
-    let (authority, base_path) = match rest.split_once('/') {
-        Some((auth, path)) => {
-            let trimmed = path.trim_end_matches('/');
-            let base = if trimmed.is_empty() {
-                String::new()
-            } else {
-                format!("/{trimmed}")
-            };
-            (auth, base)
-        }
-        None => (rest, String::new()),
-    };
-    if authority.is_empty() || authority.contains('@') {
-        return Err(invalid());
-    }
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let (addr, after) = bracketed.split_once(']').ok_or_else(invalid)?;
-        let port = match after.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().map_err(|_| invalid())?,
-            None if after.is_empty() => default_port,
-            None => return Err(invalid()),
-        };
-        (addr, port)
-    } else {
-        match authority.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| invalid())?),
-            None => (authority, default_port),
-        }
-    };
-    if host.is_empty() || port == 0 {
-        return Err(invalid());
-    }
-    Ok(Endpoint {
-        host: host.to_owned(),
-        port,
-        host_header: authority.to_owned(),
-        base_path,
-        tls,
-    })
-}
-
-fn percent_encode_segment(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for byte in s.bytes() {
-        if byte.is_ascii_alphanumeric() || b"._-~".contains(&byte) {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            let hi = (byte >> 4) & 0xf;
-            let lo = byte & 0xf;
-            out.push(char::from(if hi < 10 { b'0' + hi } else { b'a' + hi - 10 }));
-            out.push(char::from(if lo < 10 { b'0' + lo } else { b'a' + lo - 10 }));
-        }
-    }
-    out
-}
-
-enum Framing {
-    Length(u64),
-    Chunked,
-    Close,
-    None,
-}
-
-fn response_framing(
-    method: &str,
-    status: u16,
-    headers: &BTreeMap<String, String>,
-) -> Result<Framing, String> {
-    if method == "HEAD" || status == 204 || status == 304 {
-        return Ok(Framing::None);
-    }
-    match (headers.get("content-length"), headers.get("transfer-encoding")) {
-        (Some(len), None) => Ok(Framing::Length(
-            len.parse::<u64>()
-                .map_err(|_| format!("bad content-length {len:?}"))?,
-        )),
-        (None, Some(te)) if te.eq_ignore_ascii_case("chunked") => Ok(Framing::Chunked),
-        (None, None) => Ok(Framing::Close),
-        _ => Err("ambiguous HTTP reply framing".to_owned()),
-    }
-}
-
-fn is_reusable(
-    version: &str,
-    until_close: bool,
-    reader: &BufReader<&mut Connection>,
-    headers: &BTreeMap<String, String>,
-) -> bool {
-    version == "HTTP/1.1"
-        && !until_close
-        && reader.buffer().is_empty()
-        && !headers.get("connection").is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("close"))
-        })
-}
-
-fn read_head(
-    reader: &mut impl BufRead,
-) -> Result<(&'static str, u16, BTreeMap<String, String>), String> {
-    let mut remaining = HEADER_LIMIT;
-    let line = read_http_line(reader, &mut remaining)?;
-    let mut words = line.splitn(3, ' ');
-    let version = match words.next() {
-        Some("HTTP/1.1") => "HTTP/1.1",
-        Some("HTTP/1.0") => "HTTP/1.0",
-        _ => return Err(format!("bad HTTP version in {line:?}")),
-    };
-    let status = words
-        .next()
-        .filter(|s| s.len() == 3)
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|s| (200..=599).contains(s))
-        .ok_or_else(|| format!("bad HTTP status in {line:?}"))?;
-    let mut headers = BTreeMap::new();
-    loop {
-        let line = read_http_line(reader, &mut remaining)?;
-        if line.is_empty() {
-            return Ok((version, status, headers));
-        }
-        let (name, val) = line.split_once(':').ok_or("malformed reply header")?;
-        headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
-    }
-}
-
-fn read_http_line(reader: &mut impl BufRead, remaining: &mut usize) -> Result<String, String> {
-    let mut buf = Vec::new();
-    let n = reader
-        .take(*remaining as u64 + 1)
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("reply read: {e}"))?;
-    if n == 0 {
-        return Err("connection closed before reply".to_owned());
-    }
-    if n > *remaining || !buf.ends_with(b"\r\n") {
-        return Err("reply line too long or unterminated".to_owned());
-    }
-    *remaining -= n;
-    buf.truncate(n - 2);
-    String::from_utf8(buf).map_err(|_| "reply line not UTF-8".to_owned())
-}
-
-fn read_body_into(
-    reader: &mut impl BufRead,
-    framing: Framing,
-    out: &mut Vec<u8>,
-    limit: u64,
-) -> Result<(), String> {
-    let mut stream = FramedStream {
-        reader,
-        framing,
-        chunk_left: 0,
-        done: false,
-    };
-    let mut buf = [0u8; 16 * 1024];
-    loop {
-        let n = stream.read(&mut buf).map_err(|e| format!("body: {e}"))?;
-        if n == 0 {
-            return Ok(());
-        }
-        if (out.len() as u64) + (n as u64) > limit {
-            return Err("reply body exceeded limit".to_owned());
-        }
-        out.extend_from_slice(&buf[..n]);
-    }
-}
-
-struct FramedStream<'a, R: BufRead> {
-    reader: &'a mut R,
-    framing: Framing,
-    chunk_left: u64,
-    done: bool,
-}
-
-impl<R: BufRead> Read for FramedStream<'_, R> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.done || out.is_empty() {
-            return Ok(0);
-        }
-        match &mut self.framing {
-            Framing::None => {
-                self.done = true;
-                Ok(0)
-            }
-            Framing::Close => {
-                let n = self.reader.read(out)?;
-                if n == 0 {
-                    self.done = true;
-                }
-                Ok(n)
-            }
-            Framing::Length(left) => {
-                if *left == 0 {
-                    self.done = true;
-                    return Ok(0);
-                }
-                let want = out.len().min(*left as usize);
-                let n = self.reader.read(&mut out[..want])?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated content-length body",
-                    ));
-                }
-                *left -= n as u64;
-                if *left == 0 {
-                    self.done = true;
-                }
-                Ok(n)
-            }
-            Framing::Chunked => {
-                if self.chunk_left == 0 {
-                    let mut rem = 128;
-                    let line = read_http_line(self.reader, &mut rem)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    let size_hex = line.split(';').next().unwrap_or("");
-                    let size = u64::from_str_radix(size_hex.trim(), 16)
-                        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size"))?;
-                    if size == 0 {
-                        let mut rem = HEADER_LIMIT;
-                        while !read_http_line(self.reader, &mut rem)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
-                            .is_empty()
-                        {}
-                        self.done = true;
-                        return Ok(0);
-                    }
-                    self.chunk_left = size;
-                }
-                let want = out.len().min(self.chunk_left as usize);
-                let n = self.reader.read(&mut out[..want])?;
-                if n == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated chunk",
-                    ));
-                }
-                self.chunk_left -= n as u64;
-                if self.chunk_left == 0 {
-                    let mut crlf = [0u8; 2];
-                    self.reader.read_exact(&mut crlf)?;
-                    if crlf != *b"\r\n" {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "missing chunk CRLF",
-                        ));
-                    }
-                }
-                Ok(n)
-            }
-        }
-    }
-}
-
-fn has_ctl_or_crlf(s: &str) -> bool {
-    s.bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == 0 || b.is_ascii_control())
 }
