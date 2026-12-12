@@ -1,6 +1,6 @@
 //! History retirement, path removal, GC intent, and compaction local catalog appliers.
 use super::catalog_apply::{
-    err_integrity, insert_gc_intent, req_b64, req_hex, req_i64, req_str, sql_err,
+    err_integrity, exec_cached, insert_gc_intent, req_b64, req_hex, req_i64, req_str, sql_err,
 };
 use super::codec::{hex_decode, JsonValue};
 use crate::backend::error::BackendError;
@@ -15,59 +15,63 @@ pub(super) fn apply_tail_change(
     match kind {
         "remove_layerstack" => {
             let stack = req_hex(p, "stack", 17)?;
-            tx.execute(
+            exec_cached(
+                tx,
                 "UPDATE store_totals SET logical = logical
                  - (SELECT COALESCE(SUM(logical), 0) FROM layer WHERE layer_stack_id = ?1)
                  - (SELECT COALESCE(SUM(logical), 0) FROM \"commit\" WHERE layer_stack_id = ?1)
                  WHERE id = 1",
                 params![&stack],
-            )
-            .map_err(sql_err)?;
-            tx.execute(
+            )?;
+            exec_cached(
+                tx,
                 "DELETE FROM absorbed WHERE run IN (SELECT l.run FROM commit_lineage l JOIN \"commit\" c ON c.commit_id = l.commit_id WHERE c.layer_stack_id = ?1)",
                 params![&stack],
-            ).map_err(sql_err)?;
-            tx.execute(
+            )?;
+            exec_cached(
+                tx,
                 "DELETE FROM reach WHERE key = ?1 OR key IN (SELECT l.run FROM commit_lineage l JOIN \"commit\" c ON c.commit_id = l.commit_id WHERE c.layer_stack_id = ?1)",
                 params![&stack],
-            ).map_err(sql_err)?;
-            tx.execute(
+            )?;
+            exec_cached(
+                tx,
                 "DELETE FROM commit_lineage WHERE commit_id IN (SELECT commit_id FROM \"commit\" WHERE layer_stack_id = ?1)",
                 params![&stack],
-            ).map_err(sql_err)?;
-            tx.execute("DELETE FROM layer_lineage WHERE layer_stack_id = ?1", params![&stack]).map_err(sql_err)?;
-            tx.execute("DELETE FROM branch WHERE layer_stack_id = ?1", params![&stack]).map_err(sql_err)?;
-            tx.execute("DELETE FROM \"commit\" WHERE layer_stack_id = ?1", params![&stack]).map_err(sql_err)?;
-            tx.execute("DELETE FROM layer WHERE layer_stack_id = ?1", params![&stack]).map_err(sql_err)?;
-            tx.execute("DELETE FROM layer_stack WHERE layer_stack_id = ?1", params![&stack]).map_err(sql_err)?;
+            )?;
+            exec_cached(tx, "DELETE FROM layer_lineage WHERE layer_stack_id = ?1", params![&stack])?;
+            exec_cached(tx, "DELETE FROM branch WHERE layer_stack_id = ?1", params![&stack])?;
+            exec_cached(tx, "DELETE FROM \"commit\" WHERE layer_stack_id = ?1", params![&stack])?;
+            exec_cached(tx, "DELETE FROM layer WHERE layer_stack_id = ?1", params![&stack])?;
+            exec_cached(tx, "DELETE FROM layer_stack WHERE layer_stack_id = ?1", params![&stack])?;
         }
         "mark_branch_removed" => {
-            tx.execute(
+            exec_cached(
+                tx,
                 "INSERT OR IGNORE INTO branch_retired (branch_id, removed_ms) VALUES (?1, ?2)",
                 params![req_hex(p, "branch_id", 17)?, req_i64(p, "removed_ms")?],
-            )
-            .map_err(sql_err)?;
-            tx.execute(
+            )?;
+            exec_cached(
+                tx,
                 "UPDATE project_epoch SET epoch = ?1 WHERE layer_stack_id = ?2",
                 params![req_i64(p, "epoch")?, req_hex(p, "layer_stack_id", 17)?],
-            )
-            .map_err(sql_err)?;
+            )?;
         }
         "mark_stack_deleted" => {
-            tx.execute(
+            exec_cached(
+                tx,
                 "INSERT OR IGNORE INTO layer_stack_retired (layer_stack_id, deleted_ms) VALUES (?1, ?2)",
                 params![req_hex(p, "layer_stack_id", 17)?, req_i64(p, "deleted_ms")?],
-            )
-            .map_err(sql_err)?;
-            tx.execute(
+            )?;
+            exec_cached(
+                tx,
                 "UPDATE project_epoch SET epoch = ?1 WHERE layer_stack_id = ?2",
                 params![req_i64(p, "epoch")?, req_hex(p, "layer_stack_id", 17)?],
-            )
-            .map_err(sql_err)?;
+            )?;
         }
         "mark_path_removed" | "remove_path" => {
             let stack = req_hex(p, "layer_stack_id", 17)?;
-            tx.execute(
+            exec_cached(
+                tx,
                 "INSERT INTO path_removed (layer_stack_id, path_key, path, frontier_serial, removed_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(layer_stack_id, path_key) DO UPDATE SET
@@ -79,14 +83,13 @@ pub(super) fn apply_tail_change(
                     req_i64(p, "frontier_serial")?,
                     req_i64(p, "removed_ms")?,
                 ],
-            )
-            .map_err(sql_err)?;
+            )?;
             if let Some(epoch) = p.get_i64("epoch") {
-                tx.execute(
+                exec_cached(
+                    tx,
                     "UPDATE project_epoch SET epoch = ?1 WHERE layer_stack_id = ?2",
                     params![epoch, &stack],
-                )
-                .map_err(sql_err)?;
+                )?;
             }
         }
         "remove_unreachable" => {
@@ -95,54 +98,55 @@ pub(super) fn apply_tail_change(
         }
         "gc_register" => insert_gc_intent(tx, p)?,
         "gc_release" => {
-            tx.execute(
+            exec_cached(
+                tx,
                 "DELETE FROM gc_intent WHERE op_id = ?1 AND state <> 'done'",
                 params![req_hex(p, "op_id", 16)?],
-            )
-            .map_err(sql_err)?;
+            )?;
         }
         "gc_mark_uncertain" => {
-            tx.execute(
+            exec_cached(
+                tx,
                 "UPDATE gc_intent SET state = 'uncertain', uncertain = 1, updated_ms = ?1 WHERE op_id = ?2 AND state <> 'done'",
                 params![req_i64(p, "updated_ms")?, req_hex(p, "op_id", 16)?],
-            )
-            .map_err(sql_err)?;
+            )?;
         }
         "gc_release_done" => {
             let op_id = req_hex(p, "op_id", 16)?;
             let scope_kind = req_str(p, "scope_kind")?;
             let scope_id = hex_decode(req_str(p, "scope_id")?).ok_or_else(err_integrity)?;
-            tx.execute(
+            exec_cached(
+                tx,
                 "UPDATE gc_intent SET state = 'done', uncertain = 0, owner_runtime = NULL, owner_boot = NULL, evidence = ?1, updated_ms = ?2
                  WHERE op_id = ?3 AND state <> 'done'",
                 params![req_str(p, "evidence")?, req_i64(p, "updated_ms")?, &op_id],
-            )
-            .map_err(sql_err)?;
-            tx.execute(
+            )?;
+            exec_cached(
+                tx,
                 "DELETE FROM gc_intent WHERE state = 'done' AND scope_kind = ?1 AND scope_id = ?2 AND op_id <> ?3
                  AND op_id NOT IN (
                    SELECT op_id FROM gc_intent WHERE state = 'done' AND scope_kind = ?1 AND scope_id = ?2
                    ORDER BY updated_ms DESC, op_id DESC LIMIT 100
                  )",
                 params![scope_kind, &scope_id, &op_id],
-            )
-            .map_err(sql_err)?;
+            )?;
         }
         "gc_reconcile_machine" => {
             if let Some(arr) = p.get("settled").and_then(JsonValue::as_array) {
                 for item in arr {
                     let s = item.as_str().ok_or_else(err_integrity)?;
                     let id = hex_decode(s).ok_or_else(err_integrity)?;
-                    tx.execute(
+                    exec_cached(
+                        tx,
                         "DELETE FROM gc_intent WHERE op_id = ?1 AND state <> 'done'",
                         params![id],
-                    )
-                    .map_err(sql_err)?;
+                    )?;
                 }
             }
         }
         "record_init" => {
-            tx.execute(
+            exec_cached(
+                tx,
                 "UPDATE store_totals SET init_entries = ?1, init_files = ?2, init_bytes = ?3,
                  init_canonical = ?4, init_stored = ?5, init_metadata = ?6, init_millis = ?7
                  WHERE id = 1",
@@ -155,8 +159,7 @@ pub(super) fn apply_tail_change(
                     req_i64(p, "metadata")?,
                     req_i64(p, "millis")?,
                 ],
-            )
-            .map_err(sql_err)?;
+            )?;
         }
         _ => return Err(err_integrity()),
     }
@@ -170,18 +173,14 @@ pub(super) fn absorb_layer_local(
     height: i64,
 ) -> Result<(), BackendError> {
     let (run, depth): (Vec<u8>, i64) = tx
-        .query_row(
-            "SELECT run, depth FROM commit_lineage WHERE commit_id = ?1",
-            params![source_commit],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+        .prepare_cached("SELECT run, depth FROM commit_lineage WHERE commit_id = ?1")
+        .map_err(sql_err)?
+        .query_row(params![source_commit], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sql_err)?;
     let before: Option<i64> = tx
-        .query_row(
-            "SELECT height FROM absorbed WHERE run = ?1 AND depth >= ?2 ORDER BY depth LIMIT 1",
-            params![&run, depth],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT height FROM absorbed WHERE run = ?1 AND depth >= ?2 ORDER BY depth LIMIT 1")
+        .map_err(sql_err)?
+        .query_row(params![&run, depth], |r| r.get(0))
         .optional()
         .map_err(sql_err)?;
 
@@ -198,14 +197,14 @@ pub(super) fn absorb_layer_local(
             continue;
         }
         explored.insert(cur_run.clone(), (lo, hi));
-        tx.execute(
+        exec_cached(
+            tx,
             "INSERT OR REPLACE INTO absorbed (run, depth, height) VALUES (?1, ?2, ?3)",
             params![&cur_run, hi, height],
-        )
-        .map_err(sql_err)?;
+        )?;
         let merges: Vec<Vec<u8>> = {
             let mut stmt = tx
-                .prepare("SELECT merged FROM commit_lineage WHERE run = ?1 AND depth > ?2 AND depth <= ?3 AND merged IS NOT NULL")
+                .prepare_cached("SELECT merged FROM commit_lineage WHERE run = ?1 AND depth > ?2 AND depth <= ?3 AND merged IS NOT NULL")
                 .map_err(sql_err)?;
             let mapped = stmt
                 .query_map(params![&cur_run, from, hi], |r| r.get(0))
@@ -214,51 +213,43 @@ pub(super) fn absorb_layer_local(
         };
         for merged in merges {
             let (m_run, m_depth): (Vec<u8>, i64) = tx
-                .query_row(
-                    "SELECT run, depth FROM commit_lineage WHERE commit_id = ?1",
-                    params![merged],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                .prepare_cached("SELECT run, depth FROM commit_lineage WHERE commit_id = ?1")
+                .map_err(sql_err)?
+                .query_row(params![merged], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(sql_err)?;
             pending.push((m_run, m_depth));
         }
         if first && lo == 0 {
             let parent: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT parent_commit_id FROM \"commit\" WHERE commit_id = ?1",
-                    params![&cur_run],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT parent_commit_id FROM \"commit\" WHERE commit_id = ?1")
+                .map_err(sql_err)?
+                .query_row(params![&cur_run], |r| r.get(0))
                 .optional()
                 .map_err(sql_err)?
                 .flatten();
             if let Some(p_id) = parent {
                 let (p_run, p_depth): (Vec<u8>, i64) = tx
-                    .query_row(
-                        "SELECT run, depth FROM commit_lineage WHERE commit_id = ?1",
-                        params![p_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
+                    .prepare_cached("SELECT run, depth FROM commit_lineage WHERE commit_id = ?1")
+                    .map_err(sql_err)?
+                    .query_row(params![p_id], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(sql_err)?;
                 pending.push((p_run, p_depth));
             }
         }
     }
-    tx.execute("DELETE FROM reach WHERE key = ?1 AND x >= ?2", params![&run, depth])
-        .map_err(sql_err)?;
-    tx.execute(
+    exec_cached(tx, "DELETE FROM reach WHERE key = ?1 AND x >= ?2", params![&run, depth])?;
+    exec_cached(
+        tx,
         "INSERT INTO reach (key, x, height) VALUES (?1, ?2, ?3)",
         params![&run, depth, height],
-    )
-    .map_err(sql_err)?;
+    )?;
     if let Some(b) = before {
-        tx.execute("DELETE FROM reach WHERE key = ?1 AND x >= ?2", params![stack, b])
-            .map_err(sql_err)?;
-        tx.execute(
+        exec_cached(tx, "DELETE FROM reach WHERE key = ?1 AND x >= ?2", params![stack, b])?;
+        exec_cached(
+            tx,
             "INSERT INTO reach (key, x, height) VALUES (?1, ?2, ?3)",
             params![stack, b, height],
-        )
-        .map_err(sql_err)?;
+        )?;
     }
     Ok(())
 }

@@ -332,11 +332,10 @@ impl LocalCatalog {
                 apply_change_entry(&tx, entry)?;
                 seq = entry.seq;
             }
-            tx.execute(
-                "UPDATE cf_sync_state SET applied_seq = ?1 WHERE id = 1",
-                params![seq as i64],
-            )
-            .map_err(|e| rows::error(e))?;
+            tx.prepare_cached("UPDATE cf_sync_state SET applied_seq = ?1 WHERE id = 1")
+                .map_err(|e| rows::error(e))?
+                .execute(params![seq as i64])
+                .map_err(|e| rows::error(e))?;
             tx.commit().map_err(|e| rows::error(e))?;
             Ok((seq, gap))
         })?;
@@ -443,11 +442,10 @@ impl LocalCatalog {
                         apply_change_entry(&tx, entry)?;
                         seq = entry.seq;
                     }
-                    tx.execute(
-                        "UPDATE cf_sync_state SET applied_seq = ?1 WHERE id = 1",
-                        params![seq as i64],
-                    )
-                    .map_err(|e| rows::error(e))?;
+                    tx.prepare_cached("UPDATE cf_sync_state SET applied_seq = ?1 WHERE id = 1")
+                        .map_err(|e| rows::error(e))?
+                        .execute(params![seq as i64])
+                        .map_err(|e| rows::error(e))?;
                     tx.commit().map_err(|e| rows::error(e))?;
                     Ok(seq)
                 })?;
@@ -470,11 +468,9 @@ impl LocalCatalog {
     fn read_applied_seq_locked(&self) -> Result<u64, BackendError> {
         self.with_reader_conn(|conn| {
             let seq: i64 = conn
-                .query_row(
-                    "SELECT applied_seq FROM cf_sync_state WHERE id = 1",
-                    [],
-                    |r| r.get(0),
-                )
+                .prepare_cached("SELECT applied_seq FROM cf_sync_state WHERE id = 1")
+                .map_err(|e| rows::error(e))?
+                .query_row([], |r| r.get(0))
                 .map_err(|e| rows::error(e))?;
             Ok(seq.max(0) as u64)
         })
@@ -541,11 +537,9 @@ impl LocalCatalog {
 
 fn read_seq_in_tx(tx: &Transaction<'_>) -> Result<u64, BackendError> {
     let seq: i64 = tx
-        .query_row(
-            "SELECT applied_seq FROM cf_sync_state WHERE id = 1",
-            [],
-            |r| r.get(0),
-        )
+        .prepare_cached("SELECT applied_seq FROM cf_sync_state WHERE id = 1")
+        .map_err(|e| rows::error(e))?
+        .query_row([], |r| r.get(0))
         .map_err(|e| rows::error(e))?;
     Ok(seq.max(0) as u64)
 }
@@ -555,16 +549,17 @@ fn write_sync_state(
     seq: u64,
     meta: &OpenMetadata,
 ) -> Result<(), BackendError> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT OR REPLACE INTO cf_sync_state (id, applied_seq, catalog_id, catalog_incarnation, r2_prefix)
          VALUES (1, ?1, ?2, ?3, ?4)",
-        params![
-            seq as i64,
-            meta.catalog_id.as_slice(),
-            meta.incarnation,
-            meta.r2_prefix.as_str(),
-        ],
     )
+    .map_err(|e| rows::error(e))?
+    .execute(params![
+        seq as i64,
+        meta.catalog_id.as_slice(),
+        meta.incarnation,
+        meta.r2_prefix.as_str(),
+    ])
     .map_err(|e| rows::error(e))?;
     Ok(())
 }

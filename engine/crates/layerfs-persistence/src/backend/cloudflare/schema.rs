@@ -291,6 +291,7 @@ pub(crate) fn open_connection(path: &Path, create: bool) -> Result<Connection, B
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX
     };
     let conn = Connection::open_with_flags(path, flags).map_err(|_| BackendError::Rejected)?;
+    conn.set_prepared_statement_cache_capacity(256);
     conn.busy_timeout(std::time::Duration::ZERO)
         .map_err(|_| BackendError::Integrity)?;
     let mode: String = conn

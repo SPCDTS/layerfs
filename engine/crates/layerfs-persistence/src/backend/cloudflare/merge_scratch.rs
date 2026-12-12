@@ -91,12 +91,12 @@ impl CloudflareScratch {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             let (op, token): (i64, Vec<u8>) = tx
-                .query_row(
+                .prepare_cached(
                     "INSERT INTO merge_operation(token,touched) VALUES(randomblob(16),?1)
                      RETURNING operation,token",
-                    params![now_ms()],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
+                .map_err(|e| PersistenceError::from(rows::error(e)))?
+                .query_row(params![now_ms()], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             tx.commit()
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
@@ -110,15 +110,16 @@ impl CloudflareScratch {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             owned(&tx, operation, token)?;
-            tx.execute(REMOVE, params![operation, REMOVE_ROWS])
+            tx.prepare_cached(REMOVE)
+                .map_err(|e| PersistenceError::from(rows::error(e)))?
+                .execute(params![operation, REMOVE_ROWS])
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             let changed = tx.changes() as i64;
             if changed == 0 {
-                tx.execute(
-                    "DELETE FROM merge_operation WHERE operation=?1",
-                    params![operation],
-                )
-                .map_err(|e| PersistenceError::from(rows::error(e)))?;
+                tx.prepare_cached("DELETE FROM merge_operation WHERE operation=?1")
+                    .map_err(|e| PersistenceError::from(rows::error(e)))?
+                    .execute(params![operation])
+                    .map_err(|e| PersistenceError::from(rows::error(e)))?;
             }
             tx.commit()
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
@@ -132,11 +133,10 @@ impl CloudflareScratch {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             owned(&tx, operation, token)?;
-            tx.execute(
-                "UPDATE merge_operation SET touched=?2 WHERE operation=?1",
-                params![operation, now_ms()],
-            )
-            .map_err(|e| PersistenceError::from(rows::error(e)))?;
+            tx.prepare_cached("UPDATE merge_operation SET touched=?2 WHERE operation=?1")
+                .map_err(|e| PersistenceError::from(rows::error(e)))?
+                .execute(params![operation, now_ms()])
+                .map_err(|e| PersistenceError::from(rows::error(e)))?;
             tx.commit()
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             Ok(())
@@ -158,7 +158,7 @@ impl CloudflareScratch {
         let kind = i64::from(kind);
         self.with_conn(|conn| {
             let mut stmt = conn
-                .prepare(sql)
+                .prepare_cached(sql)
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             let mapped = stmt
                 .query_map(params![operation, token, kind, bound], |row| {
@@ -202,7 +202,7 @@ impl CloudflareScratch {
                 values.push(&key.key);
             }
             let mut stmt = conn
-                .prepare(&sql)
+                .prepare_cached(&sql)
                 .map_err(|e| PersistenceError::from(rows::error(e)))?;
             let mapped = stmt
                 .query_map(values.as_slice(), |row| row.get::<_, Option<Vec<u8>>>(1))
@@ -231,10 +231,14 @@ impl CloudflareScratch {
                 let bytes = key.key.as_slice();
                 match value {
                     Some(val) => tx
-                        .execute(PUT, params![operation, kind, bytes, val.as_slice()])
+                        .prepare_cached(PUT)
+                        .map_err(|e| PersistenceError::from(rows::error(e)))?
+                        .execute(params![operation, kind, bytes, val.as_slice()])
                         .map_err(|e| PersistenceError::from(rows::error(e)))?,
                     None => tx
-                        .execute(DELETE, params![operation, kind, bytes])
+                        .prepare_cached(DELETE)
+                        .map_err(|e| PersistenceError::from(rows::error(e)))?
+                        .execute(params![operation, kind, bytes])
                         .map_err(|e| PersistenceError::from(rows::error(e)))?,
                 };
             }

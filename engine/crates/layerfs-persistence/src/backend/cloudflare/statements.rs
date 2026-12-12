@@ -31,44 +31,15 @@ impl<'a> CloudflareCatalogTx<'a> {
     }
 
     fn query_sql(&self, sql: &str, params: &[Param]) -> Result<Vec<Record>, BackendError> {
+        let mut stmt = self.tx.prepare_cached(sql).map_err(|e| rows::error(e))?;
+        let borrowed: Vec<BorrowedParam<'_>> = params.iter().map(BorrowedParam).collect();
+        let refs: Vec<&dyn ToSql> = borrowed.iter().map(|v| v as &dyn ToSql).collect();
+        run_mapped(&mut stmt, refs.as_slice())
+    }
+
+    fn query_sql_uncached(&self, sql: &str, refs: &[&dyn ToSql]) -> Result<Vec<Record>, BackendError> {
         let mut stmt = self.tx.prepare(sql).map_err(|e| rows::error(e))?;
-        let col_count = stmt.column_count();
-        let sql_params: Vec<rusqlite::types::Value> = params.iter().map(param_to_sql).collect();
-        let refs: Vec<&dyn ToSql> = sql_params.iter().map(|v| v as &dyn ToSql).collect();
-        let mapped = stmt
-            .query_map(refs.as_slice(), |row| {
-                let mut cells = Vec::with_capacity(col_count);
-                for i in 0..col_count {
-                    let cell = match row.get_ref(i)? {
-                        ValueRef::Null => Value::Null,
-                        ValueRef::Integer(n) => Value::Integer(n),
-                        ValueRef::Real(_) => return Err(rusqlite::Error::InvalidColumnType(
-                            i,
-                            "real".to_owned(),
-                            rusqlite::types::Type::Real,
-                        )),
-                        ValueRef::Text(bytes) => {
-                            let s = std::str::from_utf8(bytes).map_err(|e| {
-                                rusqlite::Error::FromSqlConversionFailure(
-                                    i,
-                                    rusqlite::types::Type::Text,
-                                    Box::new(e),
-                                )
-                            })?;
-                            Value::Text(s.to_owned())
-                        }
-                        ValueRef::Blob(bytes) => Value::Bytes(bytes.to_vec()),
-                    };
-                    cells.push(cell);
-                }
-                Ok(Record { cells })
-            })
-            .map_err(|e| rows::error(e))?;
-        let mut out = Vec::new();
-        for item in mapped {
-            out.push(item.map_err(|e| rows::error(e))?);
-        }
-        Ok(out)
+        run_mapped(&mut stmt, refs)
     }
 
     fn batch_bytes(
@@ -82,12 +53,27 @@ impl<'a> CloudflareCatalogTx<'a> {
         }
         let mut out = Vec::with_capacity(ids.len());
         for page in ids.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", page.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!("{prefix}({placeholders}){suffix}");
-            let params: Vec<Param> = page.iter().cloned().map(Param::Bytes).collect();
-            out.extend(self.query_sql(&sql, &params)?);
+            if page.len() == 1 {
+                let sql = format!("{prefix}(?){suffix}");
+                let mut stmt = self.tx.prepare_cached(&sql).map_err(|e| rows::error(e))?;
+                let slice: &[u8] = page[0].as_slice();
+                out.extend(run_mapped(&mut stmt, &[&slice])?);
+                continue;
+            }
+            let mut sql = String::with_capacity(prefix.len() + suffix.len() + page.len() * 2 + 2);
+            sql.push_str(prefix);
+            sql.push('(');
+            for i in 0..page.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            sql.push_str(suffix);
+            let slices: Vec<&[u8]> = page.iter().map(Vec::as_slice).collect();
+            let refs: Vec<&dyn ToSql> = slices.iter().map(|s| s as &dyn ToSql).collect();
+            out.extend(self.query_sql_uncached(&sql, refs.as_slice())?);
         }
         Ok(out)
     }
@@ -103,15 +89,71 @@ impl<'a> CloudflareCatalogTx<'a> {
         }
         let mut out = Vec::with_capacity(values.len());
         for page in values.chunks(500) {
-            let placeholders = std::iter::repeat_n("?", page.len())
-                .collect::<Vec<_>>()
-                .join(",");
-            let sql = format!("{prefix}({placeholders}){suffix}");
-            let params: Vec<Param> = page.iter().copied().map(Param::I64).collect();
-            out.extend(self.query_sql(&sql, &params)?);
+            if page.len() == 1 {
+                let sql = format!("{prefix}(?){suffix}");
+                let mut stmt = self.tx.prepare_cached(&sql).map_err(|e| rows::error(e))?;
+                out.extend(run_mapped(&mut stmt, &[&page[0]])?);
+                continue;
+            }
+            let mut sql = String::with_capacity(prefix.len() + suffix.len() + page.len() * 2 + 2);
+            sql.push_str(prefix);
+            sql.push('(');
+            for i in 0..page.len() {
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            sql.push_str(suffix);
+            let refs: Vec<&dyn ToSql> = page.iter().map(|v| v as &dyn ToSql).collect();
+            out.extend(self.query_sql_uncached(&sql, refs.as_slice())?);
         }
         Ok(out)
     }
+}
+
+fn run_mapped(
+    stmt: &mut rusqlite::Statement<'_>,
+    refs: &[&dyn ToSql],
+) -> Result<Vec<Record>, BackendError> {
+    let col_count = stmt.column_count();
+    let mapped = stmt
+        .query_map(refs, |row| {
+            let mut cells = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let cell = match row.get_ref(i)? {
+                    ValueRef::Null => Value::Null,
+                    ValueRef::Integer(n) => Value::Integer(n),
+                    ValueRef::Real(_) => {
+                        return Err(rusqlite::Error::InvalidColumnType(
+                            i,
+                            "real".to_owned(),
+                            rusqlite::types::Type::Real,
+                        ))
+                    }
+                    ValueRef::Text(bytes) => {
+                        let s = std::str::from_utf8(bytes).map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                i,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
+                        Value::Text(s.to_owned())
+                    }
+                    ValueRef::Blob(bytes) => Value::Bytes(bytes.to_vec()),
+                };
+                cells.push(cell);
+            }
+            Ok(Record { cells })
+        })
+        .map_err(|e| rows::error(e))?;
+    let mut out = Vec::new();
+    for item in mapped {
+        out.push(item.map_err(|e| rows::error(e))?);
+    }
+    Ok(out)
 }
 
 impl HistoryStatements for CloudflareCatalogTx<'_> {
@@ -156,12 +198,11 @@ impl Mechanics for CloudflareCatalogTx<'_> {
     }
 
     fn allocation_cursor(&self) -> Result<(i64, i64), BackendError> {
-        self.tx
-            .query_row(
-                "SELECT next_pack_id, next_ordinal FROM store_policy WHERE id = 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+        let mut stmt = self
+            .tx
+            .prepare_cached("SELECT next_pack_id, next_ordinal FROM store_policy WHERE id = 1")
+            .map_err(|e| rows::error(e))?;
+        stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
             .map_err(|e| rows::error(e))
     }
 
@@ -184,28 +225,25 @@ impl Mechanics for CloudflareCatalogTx<'_> {
         out: &mut Vec<ObjectLocation>,
     ) -> Result<(), PersistenceError> {
         let limit_i64 = i64::try_from(limit).map_err(|_| PersistenceError::Malformed)?;
-        let (sql, bound): (&str, Vec<rusqlite::types::Value>) = match after {
+        let (sql, bound): (&str, [&dyn ToSql; 2]) = match after {
             Some(id) => (
                 "SELECT object_id, role, canonical_length, group_number, record_number, pack_id
                  FROM object_location WHERE object_id > ?1 ORDER BY object_id LIMIT ?2",
-                vec![
-                    rusqlite::types::Value::Blob(id.as_bytes().to_vec()),
-                    rusqlite::types::Value::Integer(limit_i64),
-                ],
+                [&id.as_bytes().as_slice(), &limit_i64],
             ),
             None => (
                 "SELECT object_id, role, canonical_length, group_number, record_number, pack_id
                  FROM object_location ORDER BY object_id LIMIT ?1",
-                vec![rusqlite::types::Value::Integer(limit_i64)],
+                [&limit_i64, &limit_i64],
             ),
         };
+        let param_count = if after.is_some() { 2 } else { 1 };
         let mut stmt = self
             .tx
-            .prepare(sql)
+            .prepare_cached(sql)
             .map_err(|e| PersistenceError::from(rows::error(e)))?;
-        let refs: Vec<&dyn ToSql> = bound.iter().map(|v| v as &dyn ToSql).collect();
         let mapped = stmt
-            .query_map(refs.as_slice(), |r| {
+            .query_map(&bound[..param_count], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
                     r.get::<_, i64>(1)?,
@@ -323,13 +361,18 @@ impl Mechanics for CloudflareCatalogTx<'_> {
     }
 }
 
-fn param_to_sql(param: &Param) -> rusqlite::types::Value {
-    match param {
-        Param::I64(n) => rusqlite::types::Value::Integer(*n),
-        Param::Text(s) => rusqlite::types::Value::Text(s.clone()),
-        Param::Bytes(b) => rusqlite::types::Value::Blob(b.clone()),
-        Param::OptionalBytes(Some(b)) => rusqlite::types::Value::Blob(b.clone()),
-        Param::OptionalBytes(None) | Param::OptionalText(None) => rusqlite::types::Value::Null,
-        Param::OptionalText(Some(s)) => rusqlite::types::Value::Text(s.clone()),
+struct BorrowedParam<'a>(&'a Param);
+
+impl ToSql for BorrowedParam<'_> {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        let vr = match self.0 {
+            Param::I64(n) => ValueRef::Integer(*n),
+            Param::Text(s) => ValueRef::Text(s.as_bytes()),
+            Param::Bytes(b) => ValueRef::Blob(b.as_slice()),
+            Param::OptionalBytes(Some(b)) => ValueRef::Blob(b.as_slice()),
+            Param::OptionalBytes(None) | Param::OptionalText(None) => ValueRef::Null,
+            Param::OptionalText(Some(s)) => ValueRef::Text(s.as_bytes()),
+        };
+        Ok(rusqlite::types::ToSqlOutput::Borrowed(vr))
     }
 }
