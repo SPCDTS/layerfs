@@ -186,14 +186,16 @@ impl CloudflareHandles {
         history.check().map_err(|_| PersistenceError::Malformed)?;
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
-        let client = DoClient::new(
-            &selection.worker_url,
-            &selection.store_key,
-            &selection.worker_token,
-            selection.connect_timeout,
-            selection.io_timeout,
-        )
-        .map_err(DoError::into_persistence)?;
+        let client = Arc::new(
+            DoClient::new(
+                &selection.worker_url,
+                &selection.store_key,
+                &selection.worker_token,
+                selection.connect_timeout,
+                selection.io_timeout,
+            )
+            .map_err(DoError::into_persistence)?,
+        );
 
         let trace_salt = generate_trace_salt(&history.binding_key);
         let init_body = JsonValue::object([
@@ -234,7 +236,13 @@ impl CloudflareHandles {
         client
             .post_checked("/v1/init", &init_body)
             .map_err(DoError::into_persistence)?;
-        Self::open_writable(selection, &history.binding_key, history.cursor_key)
+        Self::open_internal(
+            selection,
+            Some(&history.binding_key),
+            history.cursor_key,
+            true,
+            Some(client),
+        )
     }
 
     /// Opens validated authority for reads and writes.
@@ -243,7 +251,7 @@ impl CloudflareHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open_internal(selection, Some(binding), cursor_key, true)
+        Self::open_internal(selection, Some(binding), cursor_key, true, None)
     }
 
     /// Opens one read-only session with binding validation.
@@ -252,7 +260,7 @@ impl CloudflareHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open_internal(selection, Some(binding), cursor_key, false)
+        Self::open_internal(selection, Some(binding), cursor_key, false, None)
     }
 
     /// Discovers the Store's `binding_key` via `POST /v1/open { discover: true }`
@@ -261,19 +269,21 @@ impl CloudflareHandles {
         selection: &CloudflareSelection,
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open_internal(selection, None, cursor_key, false)
+        Self::open_internal(selection, None, cursor_key, false, None)
     }
 
     /// Discovers and returns the Store's `binding_key` via `POST /v1/open { discover: true }`.
     pub fn binding(selection: &CloudflareSelection) -> Result<Vec<u8>, PersistenceError> {
-        let client = DoClient::new(
-            &selection.worker_url,
-            &selection.store_key,
-            &selection.worker_token,
-            selection.connect_timeout,
-            selection.io_timeout,
-        )
-        .map_err(DoError::into_persistence)?;
+        let client = Arc::new(
+            DoClient::new(
+                &selection.worker_url,
+                &selection.store_key,
+                &selection.worker_token,
+                selection.connect_timeout,
+                selection.io_timeout,
+            )
+            .map_err(DoError::into_persistence)?,
+        );
         let reply = client
             .post_checked(
                 "/v1/open",
@@ -294,20 +304,38 @@ impl CloudflareHandles {
         binding: Option<&[u8]>,
         cursor_key: [u8; 32],
         writable: bool,
+        existing_client: Option<Arc<DoClient>>,
     ) -> Result<Self, PersistenceError> {
-        let client = Arc::new(
-            DoClient::new(
-                &selection.worker_url,
-                &selection.store_key,
-                &selection.worker_token,
-                selection.connect_timeout,
-                selection.io_timeout,
-            )
-            .map_err(DoError::into_persistence)?,
-        );
+        let is_fresh_create = existing_client.is_some();
+        let client = match existing_client {
+            Some(c) => c,
+            None => Arc::new(
+                DoClient::new(
+                    &selection.worker_url,
+                    &selection.store_key,
+                    &selection.worker_token,
+                    selection.connect_timeout,
+                    selection.io_timeout,
+                )
+                .map_err(DoError::into_persistence)?,
+            ),
+        };
         let r2 = Arc::new(
             S3Client::new(selection.s3_config()).map_err(crate::backend::cloudflare::objects::s3_to_persistence)?,
         );
+        let expected_cid = binding
+            .and_then(|b| CatalogId::derive(b).ok())
+            .map(|cid| cid.to_bytes());
+        let since_seq = if is_fresh_create {
+            None
+        } else {
+            LocalCatalog::probe_since_seq(
+                &selection.cache_dir,
+                &selection.store_key,
+                &selection.r2.prefix,
+                expected_cid,
+            )
+        };
         let mut open_fields = vec![
             ("schema_version", JsonValue::Int(1)),
             ("r2_prefix", JsonValue::Str(selection.r2.prefix.clone())),
@@ -316,6 +344,10 @@ impl CloudflareHandles {
             open_fields.push(("binding_key", JsonValue::Str(hex_encode(b))));
         } else {
             open_fields.push(("discover", JsonValue::Bool(true)));
+        }
+        if let Some(seq) = since_seq {
+            open_fields.push(("since_seq", JsonValue::Int(seq as i64)));
+            open_fields.push(("sync_limit", JsonValue::Int(256)));
         }
         let open_reply = client
             .post_checked("/v1/open", &JsonValue::object(open_fields))
@@ -362,11 +394,13 @@ impl CloudflareHandles {
             .try_into()
             .map_err(|_| PersistenceError::Malformed)?;
 
-        let lease = Some(LeaseHandle::start(
-            Arc::clone(&client),
-            selection.machine.clone(),
-            selection.holder.clone(),
-        ));
+        let lease = writable.then(|| {
+            LeaseHandle::start(
+                Arc::clone(&client),
+                selection.machine.clone(),
+                selection.holder.clone(),
+            )
+        });
         let prefetch = if selection.prefetch_max_packs > 0 {
             Some(PrefetchHandle::start(
                 Arc::clone(&catalog),

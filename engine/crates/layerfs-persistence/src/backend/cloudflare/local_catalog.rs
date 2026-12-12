@@ -15,6 +15,13 @@ use std::sync::Mutex;
 static REHYDRATE_NONCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
+pub(crate) struct InlineSync {
+    pub(crate) reset_required: bool,
+    pub(crate) entries: Vec<ChangeEntry>,
+    pub(crate) has_more: bool,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct OpenMetadata {
     pub(crate) catalog_id: [u8; 32],
     pub(crate) incarnation: i64,
@@ -25,6 +32,7 @@ pub(crate) struct OpenMetadata {
     pub(crate) binding_key: Option<Vec<u8>>,
     pub(crate) store_policy: Option<JsonValue>,
     pub(crate) history_meta: Option<JsonValue>,
+    pub(crate) inline_sync: Option<InlineSync>,
 }
 
 impl OpenMetadata {
@@ -47,6 +55,24 @@ impl OpenMetadata {
             Some(Some(hex)) => Some(hex_decode(hex).ok_or(BackendError::Integrity)?),
             _ => None,
         };
+        let inline_sync = match v.get("sync") {
+            Some(sync_val) if !matches!(sync_val, JsonValue::Null) => {
+                let reset_required = sync_val.get_bool("reset_required").unwrap_or(false);
+                let has_more = sync_val.get_bool("has_more").unwrap_or(false);
+                let entries = sync_val
+                    .get("entries")
+                    .map(parse_change_entries)
+                    .transpose()
+                    .map_err(DoError::into_backend)?
+                    .unwrap_or_default();
+                Some(InlineSync {
+                    reset_required,
+                    entries,
+                    has_more,
+                })
+            }
+            _ => None,
+        };
         Ok(Self {
             catalog_id,
             incarnation,
@@ -57,6 +83,7 @@ impl OpenMetadata {
             binding_key,
             store_policy: v.get("store_policy").cloned(),
             history_meta: v.get("history_meta").cloned(),
+            inline_sync,
         })
     }
 }
@@ -101,6 +128,37 @@ impl LocalCatalog {
         Ok(catalog)
     }
 
+    pub(crate) fn probe_since_seq(
+        cache_dir: &Path,
+        store_key: &str,
+        raw_r2_prefix: &str,
+        expected_catalog_id: Option<[u8; 32]>,
+    ) -> Option<u64> {
+        let db_path = store_cache_dir(cache_dir, store_key).join("catalog.sqlite");
+        if !db_path.exists() {
+            return None;
+        }
+        let conn = open_readonly_probe(&db_path).ok()?;
+        let row: Option<(i64, Vec<u8>, String)> = conn
+            .query_row(
+                "SELECT applied_seq, catalog_id, r2_prefix FROM cf_sync_state WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .ok()?;
+        let (seq_i64, cid, prefix) = row?;
+        if seq_i64 < 0 || (prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix)) {
+            return None;
+        }
+        if let Some(expected_cid) = expected_catalog_id {
+            if cid.as_slice() != expected_cid {
+                return None;
+            }
+        }
+        Some(seq_i64 as u64)
+    }
+
     pub(crate) fn store_dir(&self) -> &Path {
         &self.store_dir
     }
@@ -111,31 +169,57 @@ impl LocalCatalog {
 
     fn ensure_current(&self, client: &DoClient, meta: &OpenMetadata) -> Result<(), BackendError> {
         let _guard = self.sync_lock.lock().map_err(|_| BackendError::Integrity)?;
-        if self.db_path.exists() {
+        let inline_reset = meta.inline_sync.as_ref().is_some_and(|s| s.reset_required);
+        if !inline_reset && self.db_path.exists() {
             if let Ok(seq) = self.check_existing_matches(meta) {
                 self.applied_seq.store(seq, Ordering::Release);
                 if seq < meta.head_seq {
-                    self.sync_locked(client)?;
+                    self.finish_sync_from_open(client, meta)?;
                 }
                 return Ok(());
             }
         }
         let lock = acquire_rehydrate_lock(&self.store_dir)?;
         self.reset_connections_locked();
-        if self.db_path.exists() {
+        if !inline_reset && self.db_path.exists() {
             if let Ok(seq) = self.check_existing_matches(meta) {
                 self.applied_seq.store(seq, Ordering::Release);
                 if seq < meta.head_seq {
-                    self.sync_locked(client)?;
+                    self.finish_sync_from_open(client, meta)?;
                 }
                 drop(lock);
                 return Ok(());
             }
         }
-        self.rehydrate_without_sync_locked(client, meta)?;
-        self.sync_locked(client)?;
+        let base_seq = self.rehydrate_without_sync_locked(client, meta)?;
+        if base_seq < meta.head_seq {
+            self.sync_locked(client)?;
+        }
         drop(lock);
         Ok(())
+    }
+
+    fn finish_sync_from_open(
+        &self,
+        client: &DoClient,
+        meta: &OpenMetadata,
+    ) -> Result<u64, BackendError> {
+        if let Some(inline) = meta.inline_sync.as_ref() {
+            if !inline.reset_required {
+                let (seq, gap) = if inline.entries.is_empty() {
+                    (self.applied_seq(), false)
+                } else {
+                    let res = self.apply_entries_locked(&inline.entries, false)?;
+                    self.applied_seq.store(res.0, Ordering::Release);
+                    res
+                };
+                if !gap && !inline.has_more && seq >= meta.head_seq {
+                    self.checkpoint_passive();
+                    return Ok(seq);
+                }
+            }
+        }
+        self.sync_locked(client)
     }
 
     fn check_existing_matches(&self, meta: &OpenMetadata) -> Result<u64, BackendError> {
@@ -179,7 +263,7 @@ impl LocalCatalog {
         &self,
         client: &DoClient,
         meta: &OpenMetadata,
-    ) -> Result<(), BackendError> {
+    ) -> Result<u64, BackendError> {
         self.reset_connections_locked();
         let nonce = REHYDRATE_NONCE.fetch_add(1, Ordering::Relaxed);
         let staging = self
@@ -284,10 +368,13 @@ impl LocalCatalog {
         cleanup_sidecars(&staging);
         // Switch newly renamed catalog.sqlite into WAL mode while still holding
         // `catalog.rehydrate.lock` so concurrent openers never contend on WAL init.
-        let _ = open_connection(&self.db_path, false)?;
+        let reader_conn = open_connection(&self.db_path, false)?;
+        if let Ok(mut r) = self.reader.lock() {
+            *r = Some(reader_conn);
+        }
 
         self.applied_seq.store(base_seq, Ordering::Release);
-        Ok(())
+        Ok(base_seq)
     }
 
     pub(crate) fn sync(&self, client: &DoClient) -> Result<u64, BackendError> {
@@ -304,18 +391,34 @@ impl LocalCatalog {
             return Ok(self.applied_seq());
         }
         let _guard = self.sync_lock.lock().map_err(|_| BackendError::Integrity)?;
-        let current = self.read_applied_seq_locked()?;
-        let first_unapplied = entries.iter().find(|e| e.seq > current);
-        if let Some(first) = first_unapplied {
-            if first.seq > current + 1 {
-                let _ = self.sync_locked(client)?;
+        let cached = self.applied_seq.load(Ordering::Acquire);
+        if cached == 0 || entries[0].seq > cached + 1 {
+            let current = self.read_applied_seq_locked()?;
+            let first_unapplied = entries.iter().find(|e| e.seq > current);
+            if let Some(first) = first_unapplied {
+                if first.seq > current + 1 {
+                    let _ = self.sync_locked(client)?;
+                }
+            } else {
+                self.applied_seq.store(current, Ordering::Release);
+                return Ok(current);
             }
-        } else {
-            self.applied_seq.store(current, Ordering::Release);
-            return Ok(current);
         }
 
-        let needs_sync = self.with_writer_conn_locked(|conn| {
+        let needs_sync = self.apply_entries_locked(entries, false)?;
+        self.applied_seq.store(needs_sync.0, Ordering::Release);
+        if needs_sync.1 {
+            return self.sync_locked(client);
+        }
+        Ok(needs_sync.0)
+    }
+
+    fn apply_entries_locked(
+        &self,
+        entries: &[ChangeEntry],
+        fail_on_gap: bool,
+    ) -> Result<(u64, bool), BackendError> {
+        self.with_writer_conn_locked(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| rows::error(e))?;
@@ -326,6 +429,9 @@ impl LocalCatalog {
                     continue;
                 }
                 if entry.seq != seq + 1 {
+                    if fail_on_gap {
+                        return Err(BackendError::Stale);
+                    }
                     gap = true;
                     break;
                 }
@@ -338,12 +444,29 @@ impl LocalCatalog {
                 .map_err(|e| rows::error(e))?;
             tx.commit().map_err(|e| rows::error(e))?;
             Ok((seq, gap))
-        })?;
-        self.applied_seq.store(needs_sync.0, Ordering::Release);
-        if needs_sync.1 {
-            return self.sync_locked(client);
+        })
+    }
+
+    fn reset_from_open_locked(&self, client: &DoClient) -> Result<(u64, u64), BackendError> {
+        let open_json = client
+            .post_checked(
+                "/v1/open",
+                &JsonValue::object([("discover", JsonValue::Bool(true))]),
+            )
+            .map_err(DoError::into_backend)?;
+        let meta = OpenMetadata::from_open_json(&open_json)?;
+        let lock = acquire_rehydrate_lock(&self.store_dir)?;
+        self.reset_connections_locked();
+        if self.db_path.exists() {
+            if let Ok(seq) = self.check_existing_matches(&meta) {
+                self.applied_seq.store(seq, Ordering::Release);
+                drop(lock);
+                return Ok((seq, meta.head_seq));
+            }
         }
-        Ok(needs_sync.0)
+        let seq = self.rehydrate_without_sync_locked(client, &meta)?;
+        drop(lock);
+        Ok((seq, meta.head_seq))
     }
 
     fn sync_locked(&self, client: &DoClient) -> Result<u64, BackendError> {
@@ -366,26 +489,11 @@ impl LocalCatalog {
                         return Err(BackendError::Stale);
                     }
                     reset_budget -= 1;
-                    let open_json = client
-                        .post_checked(
-                            "/v1/open",
-                            &JsonValue::object([("discover", JsonValue::Bool(true))]),
-                        )
-                        .map_err(DoError::into_backend)?;
-                    let meta = OpenMetadata::from_open_json(&open_json)?;
-                    let lock = acquire_rehydrate_lock(&self.store_dir)?;
-                    self.reset_connections_locked();
-                    if self.db_path.exists() {
-                        if let Ok(seq) = self.check_existing_matches(&meta) {
-                            self.applied_seq.store(seq, Ordering::Release);
-                            drop(lock);
-                            after_seq = seq;
-                            continue;
-                        }
+                    let (seq, head_seq) = self.reset_from_open_locked(client)?;
+                    after_seq = seq;
+                    if after_seq >= head_seq {
+                        break;
                     }
-                    self.rehydrate_without_sync_locked(client, &meta)?;
-                    drop(lock);
-                    after_seq = self.applied_seq();
                     continue;
                 }
                 Err(err) => return Err(err.into_backend()),
@@ -395,26 +503,11 @@ impl LocalCatalog {
                     return Err(BackendError::Stale);
                 }
                 reset_budget -= 1;
-                let open_json = client
-                    .post_checked(
-                        "/v1/open",
-                        &JsonValue::object([("discover", JsonValue::Bool(true))]),
-                    )
-                    .map_err(DoError::into_backend)?;
-                let meta = OpenMetadata::from_open_json(&open_json)?;
-                let lock = acquire_rehydrate_lock(&self.store_dir)?;
-                self.reset_connections_locked();
-                if self.db_path.exists() {
-                    if let Ok(seq) = self.check_existing_matches(&meta) {
-                        self.applied_seq.store(seq, Ordering::Release);
-                        drop(lock);
-                        after_seq = seq;
-                        continue;
-                    }
+                let (seq, head_seq) = self.reset_from_open_locked(client)?;
+                after_seq = seq;
+                if after_seq >= head_seq {
+                    break;
                 }
-                self.rehydrate_without_sync_locked(client, &meta)?;
-                drop(lock);
-                after_seq = self.applied_seq();
                 continue;
             }
             let head_seq = reply.get_u64("head_seq").unwrap_or(after_seq);
@@ -427,32 +520,9 @@ impl LocalCatalog {
                 .unwrap_or_default();
 
             if !entries.is_empty() {
-                after_seq = self.with_writer_conn_locked(|conn| {
-                    let tx = conn
-                        .transaction_with_behavior(TransactionBehavior::Immediate)
-                        .map_err(|e| rows::error(e))?;
-                    let mut seq = read_seq_in_tx(&tx)?;
-                    for entry in &entries {
-                        if entry.seq <= seq {
-                            continue;
-                        }
-                        if entry.seq != seq + 1 {
-                            return Err(BackendError::Stale);
-                        }
-                        apply_change_entry(&tx, entry)?;
-                        seq = entry.seq;
-                    }
-                    tx.prepare_cached("UPDATE cf_sync_state SET applied_seq = ?1 WHERE id = 1")
-                        .map_err(|e| rows::error(e))?
-                        .execute(params![seq as i64])
-                        .map_err(|e| rows::error(e))?;
-                    tx.commit().map_err(|e| rows::error(e))?;
-                    Ok(seq)
-                })?;
-                self.applied_seq.store(after_seq, Ordering::Release);
-            } else {
-                self.applied_seq.store(after_seq, Ordering::Release);
+                after_seq = self.apply_entries_locked(&entries, true)?.0;
             }
+            self.applied_seq.store(after_seq, Ordering::Release);
 
             if !has_more && after_seq >= head_seq {
                 break;
@@ -562,6 +632,15 @@ fn write_sync_state(
     ])
     .map_err(|e| rows::error(e))?;
     Ok(())
+}
+
+fn normalize_r2_prefix(raw: &str) -> String {
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
 }
 
 fn cleanup_sidecars(db_path: &Path) {
