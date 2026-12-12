@@ -1,6 +1,12 @@
 import { DurableObject } from "cloudflare:workers";
 import { logEvent } from "./auth";
-import { appendChange, readSyncPage } from "./changelog";
+import {
+  appendChange,
+  DEFAULT_INLINE_SYNC_LIMIT,
+  MAX_INLINE_SYNC_BYTES,
+  readSyncPage,
+  readSyncPageWithMeta,
+} from "./changelog";
 import {
   getCommitByAttempt,
   holdLane,
@@ -279,41 +285,69 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
       }
     }
 
+    const sinceSeq = optionalInt(body.since_seq, "since_seq");
+    if (sinceSeq !== null && sinceSeq < 0) {
+      throw new StoreHttpError(400, "invalid_input", "since_seq must be a non-negative integer");
+    }
+    const syncLimit = optionalInt(body.sync_limit, "sync_limit") ?? DEFAULT_INLINE_SYNC_LIMIT;
+    if (syncLimit < 1) {
+      throw new StoreHttpError(400, "invalid_input", "sync_limit must be >= 1");
+    }
+
+    const responseBody: Record<string, unknown> = {
+      ok: true,
+      binding_key: bindingKeyHex,
+      catalog_id: bytesToHex(historyMeta.catalog_id),
+      incarnation: historyMeta.catalog_incarnation,
+      r2_prefix: cfMeta.r2_prefix,
+      schema_version: cfMeta.schema_version,
+      head_seq: cfMeta.head_seq,
+      snapshot_seq: cfMeta.snapshot_seq,
+      snapshot_key: cfMeta.snapshot_key,
+      compacted_seq: cfMeta.compacted_seq,
+      history_meta: {
+        catalog_id: bytesToHex(historyMeta.catalog_id),
+        catalog_incarnation: historyMeta.catalog_incarnation,
+        binding_key: bindingKeyHex,
+        identity_format: historyMeta.identity_format,
+        schema_version: historyMeta.schema_version,
+        next_history_serial: historyMeta.next_history_serial,
+        schema_source: historyMeta.schema_source,
+        schema_definition: historyMeta.schema_definition,
+      },
+      store_policy: {
+        schema_version: policy.schema_version,
+        format_profile: policy.format_profile,
+        small_file_threshold_bytes: policy.small_file_threshold_bytes,
+        whole_file_delta_max_depth: policy.whole_file_delta_max_depth,
+        chunk_delta_max_depth: policy.chunk_delta_max_depth,
+        metadata_delta_max_depth: policy.metadata_delta_max_depth,
+        next_pack_id: policy.next_pack_id,
+        next_ordinal: policy.next_ordinal,
+        trace_salt: bytesToHex(policy.trace_salt),
+      },
+    };
+
+    if (sinceSeq !== null) {
+      const syncPage = readSyncPageWithMeta(
+        sql,
+        cfMeta,
+        historyMeta,
+        sinceSeq,
+        syncLimit,
+        MAX_INLINE_SYNC_BYTES,
+      );
+      responseBody.sync = {
+        reset_required: syncPage.reset_required,
+        min_seq: syncPage.min_seq,
+        entries: syncPage.entries,
+        has_more: syncPage.has_more,
+      };
+    }
+
     return jsonResponse(
       200,
-      {
-        ok: true,
-        binding_key: bindingKeyHex,
-        catalog_id: bytesToHex(historyMeta.catalog_id),
-        incarnation: historyMeta.catalog_incarnation,
-        r2_prefix: cfMeta.r2_prefix,
-        schema_version: cfMeta.schema_version,
-        head_seq: cfMeta.head_seq,
-        snapshot_seq: cfMeta.snapshot_seq,
-        snapshot_key: cfMeta.snapshot_key,
-        compacted_seq: cfMeta.compacted_seq,
-        history_meta: {
-          catalog_id: bytesToHex(historyMeta.catalog_id),
-          catalog_incarnation: historyMeta.catalog_incarnation,
-          binding_key: bindingKeyHex,
-          identity_format: historyMeta.identity_format,
-          schema_version: historyMeta.schema_version,
-          next_history_serial: historyMeta.next_history_serial,
-          schema_source: historyMeta.schema_source,
-          schema_definition: historyMeta.schema_definition,
-        },
-        store_policy: {
-          schema_version: policy.schema_version,
-          format_profile: policy.format_profile,
-          small_file_threshold_bytes: policy.small_file_threshold_bytes,
-          whole_file_delta_max_depth: policy.whole_file_delta_max_depth,
-          chunk_delta_max_depth: policy.chunk_delta_max_depth,
-          metadata_delta_max_depth: policy.metadata_delta_max_depth,
-          next_pack_id: policy.next_pack_id,
-          next_ordinal: policy.next_ordinal,
-          trace_salt: bytesToHex(policy.trace_salt),
-        },
-      },
+      responseBody,
       cfMeta.head_seq,
       historyMeta.catalog_incarnation,
     );

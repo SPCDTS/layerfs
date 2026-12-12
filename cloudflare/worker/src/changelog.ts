@@ -1,10 +1,12 @@
-import { getCfStoreMeta, getStoreMetaPair } from "./schema";
+import { CfStoreMeta, getCfStoreMeta, getStoreMetaPair, HistoryMetaRow } from "./schema";
 import { ChangeEntry, StoreHttpError, toBytes } from "./types";
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder();
 
 export const MAX_SYNC_LIMIT = 512;
+export const DEFAULT_INLINE_SYNC_LIMIT = 256;
+export const MAX_INLINE_SYNC_BYTES = 2 * 1024 * 1024;
 
 export function appendChange(
   sql: SqlStorage,
@@ -43,22 +45,18 @@ export interface SyncPageResult {
   has_more: boolean;
 }
 
-export function readSyncPage(
+export function readSyncPageWithMeta(
   sql: SqlStorage,
+  cfMeta: CfStoreMeta,
+  historyMeta: HistoryMetaRow,
   afterSeq: number,
   rawLimit: number,
+  maxInlineBytes: number | null = null,
 ): SyncPageResult {
   if (!Number.isInteger(afterSeq) || afterSeq < 0) {
     throw new StoreHttpError(400, "invalid_input", "after_seq must be a non-negative integer");
   }
   const limit = Math.max(1, Math.min(MAX_SYNC_LIMIT, rawLimit));
-  const metaPair = getStoreMetaPair(sql);
-  if (!metaPair) {
-    throw new StoreHttpError(404, "not_found", "store is not initialized", {
-      uninitialized: true,
-    });
-  }
-  const { cfMeta, historyMeta } = metaPair;
 
   const minRow = sql
     .exec<{ min_seq: number | null }>("SELECT MIN(seq) AS min_seq FROM change_log")
@@ -95,14 +93,28 @@ export function readSyncPage(
     )
     .toArray();
 
-  const hasMore = rows.length > limit;
-  const pageRows = hasMore ? rows.slice(0, limit) : rows;
-  const entries: ChangeEntry[] = pageRows.map((row) => ({
-    seq: row.seq,
-    kind: row.kind,
-    payload: JSON.parse(TEXT_DECODER.decode(toBytes(row.payload))) as Record<string, unknown>,
-    created_ms: row.created_ms,
-  }));
+  let hasMore = rows.length > limit;
+  const candidateRows = hasMore ? rows.slice(0, limit) : rows;
+  const entries: ChangeEntry[] = [];
+  let totalBytes = 0;
+
+  for (const row of candidateRows) {
+    const payloadBytes = toBytes(row.payload);
+    if (maxInlineBytes !== null) {
+      const approxBytes = payloadBytes.byteLength + 128;
+      if (totalBytes + approxBytes > maxInlineBytes) {
+        hasMore = true;
+        break;
+      }
+      totalBytes += approxBytes;
+    }
+    entries.push({
+      seq: row.seq,
+      kind: row.kind,
+      payload: JSON.parse(TEXT_DECODER.decode(payloadBytes)) as Record<string, unknown>,
+      created_ms: row.created_ms,
+    });
+  }
 
   return {
     head_seq: cfMeta.head_seq,
@@ -115,6 +127,20 @@ export function readSyncPage(
     entries,
     has_more: hasMore,
   };
+}
+
+export function readSyncPage(
+  sql: SqlStorage,
+  afterSeq: number,
+  rawLimit: number,
+): SyncPageResult {
+  const metaPair = getStoreMetaPair(sql);
+  if (!metaPair) {
+    throw new StoreHttpError(404, "not_found", "store is not initialized", {
+      uninitialized: true,
+    });
+  }
+  return readSyncPageWithMeta(sql, metaPair.cfMeta, metaPair.historyMeta, afterSeq, rawLimit);
 }
 
 export function compactChangeLog(sql: SqlStorage, upToSeq: number): number {

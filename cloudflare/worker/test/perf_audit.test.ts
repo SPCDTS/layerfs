@@ -336,4 +336,239 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
     const ivbRows = lines.filter((l) => l.type === "row" && l.table === "inode_value_block");
     expect(ivbRows.length).toBe(200);
   });
+
+  it("supports backwards-compatible 1-RTT /v1/open inline delta sync", async () => {
+    const storeKey = "perf-open-inline-sync";
+    const bindingKey = makeHex(0x88, 32);
+    await initStore(storeKey, bindingKey, "open-sync/");
+
+    // 1. Legacy client omitting since_seq gets no sync field (head_seq == 0)
+    const legacyOpen0 = await apiRequest(storeKey, "/v1/open", {
+      body: { binding_key: bindingKey },
+    });
+    expect(legacyOpen0.status).toBe(200);
+    expect("sync" in legacyOpen0.json).toBe(false);
+
+    // 2. Client passing since_seq == 0 at head_seq == 0 gets inline empty sync in 1 RTT
+    const inlineOpen0 = await apiRequest(storeKey, "/v1/open", {
+      body: { binding_key: bindingKey, since_seq: 0 },
+    });
+    expect(inlineOpen0.status).toBe(200);
+    expect(inlineOpen0.json.sync).toEqual({
+      reset_required: false,
+      min_seq: 1,
+      entries: [],
+      has_more: false,
+    });
+
+    // 3. Invalid since_seq or sync_limit returns 400
+    const badSeq = await apiRequest(storeKey, "/v1/open", {
+      body: { binding_key: bindingKey, since_seq: -1 },
+    });
+    expect(badSeq.status).toBe(400);
+
+    // 4. Advance head_seq via 4 reserves
+    for (let i = 0; i < 4; i++) {
+      const r = await apiRequest(storeKey, "/v1/reserve", { body: { packs: 1 } });
+      expect(r.status).toBe(200);
+    }
+    expect((await apiRequest(storeKey, "/v1/open", { body: { binding_key: bindingKey } })).json.head_seq).toBe(4);
+
+    // 5. Warm open at since_seq == 4 returns 0 entries, has_more: false
+    const upToDate = await apiRequest(storeKey, "/v1/open", {
+      body: { binding_key: bindingKey, since_seq: 4 },
+    });
+    expect(upToDate.status).toBe(200);
+    expect(upToDate.json.head_seq).toBe(4);
+    expect(upToDate.json.sync).toEqual({
+      reset_required: false,
+      min_seq: 1,
+      entries: [],
+      has_more: false,
+    });
+
+    // 6. Stale open at since_seq == 1 with sync_limit == 2 returns seq [2, 3] and has_more: true
+    const partial = await apiRequest(storeKey, "/v1/open", {
+      body: { binding_key: bindingKey, since_seq: 1, sync_limit: 2 },
+    });
+    expect(partial.status).toBe(200);
+    const partialSync = partial.json.sync as {
+      reset_required: boolean;
+      min_seq: number;
+      entries: Array<{ seq: number }>;
+      has_more: boolean;
+    };
+    expect(partialSync.reset_required).toBe(false);
+    expect(partialSync.has_more).toBe(true);
+    expect(partialSync.entries.map((e) => e.seq)).toEqual([2, 3]);
+
+    // 7. Catch-up open at since_seq == 1 without small limit returns all [2, 3, 4] in 1 RTT
+    const fullDelta = await apiRequest(storeKey, "/v1/open", {
+      body: { binding_key: bindingKey, since_seq: 1 },
+    });
+    expect(fullDelta.status).toBe(200);
+    const fullSync = fullDelta.json.sync as {
+      reset_required: boolean;
+      entries: Array<{ seq: number }>;
+      has_more: boolean;
+    };
+    expect(fullSync.reset_required).toBe(false);
+    expect(fullSync.has_more).toBe(false);
+    expect(fullSync.entries.map((e) => e.seq)).toEqual([2, 3, 4]);
+
+    // 8. Snapshot + compact advances compacted_seq; since_seq < compacted_seq returns reset_required: true
+    const snap = await apiRequest(storeKey, "/v1/snapshot", { body: { compact: true } });
+    expect(snap.status).toBe(200);
+    const r5 = await apiRequest(storeKey, "/v1/reserve", { body: { packs: 1 } });
+    expect(r5.status).toBe(200);
+
+    const compactedOpen = await apiRequest(storeKey, "/v1/open", {
+      body: { discover: true, since_seq: 1 },
+    });
+    expect(compactedOpen.status).toBe(200);
+    expect(compactedOpen.json.sync).toEqual({
+      reset_required: true,
+      min_seq: 5,
+      entries: [],
+      has_more: false,
+    });
+  });
+
+  it("scales DO sql.exec counts sub-linearly across 24 vs 240 objects in fused commit", async () => {
+    const storeKey = "perf-sql-counter-ladder";
+    await initStore(storeKey, makeHex(0x99, 32), "ladder/");
+    const stub = env.STORE_DO.get(env.STORE_DO.idFromName(storeKey));
+
+    const stackId = makeTaggedHex(0x31, 41, 17);
+    const branchId = makeTaggedHex(0x11, 42, 17);
+    const genesisRoot = makeIdHex(501);
+    const scope = makeIdHex(502);
+    const profile = makeIdHex(503);
+
+    const initStack = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "initialize_layerstack",
+        stack: stackId,
+        name: "ladder-proj",
+        scope,
+        profile,
+        genesis_root: genesisRoot,
+        logical: 0,
+      },
+    });
+    expect(initStack.status).toBe(200);
+    const baseLayerId = (initStack.json.result as { stack: { head_layer: string } }).stack.head_layer;
+
+    const forkOk = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "fork",
+        stack: stackId,
+        branch: branchId,
+        name: "main-ladder",
+        source: { kind: "layer", layer: baseLayerId },
+      },
+    });
+    expect(forkOk.status).toBe(200);
+
+    const res = await apiRequest(storeKey, "/v1/reserve", { body: { packs: 2, ordinals: 300 } });
+    expect(res.status).toBe(200);
+
+    const uniqueId = (ns: number, idx: number): string => {
+      const b = new Uint8Array(32);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(0, ns, false);
+      dv.setUint32(4, idx, false);
+      return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    };
+
+    const runCountedFusedCommit = async (
+      count: number,
+      packId: number,
+      ordBase: number,
+      expectedHead: string | null,
+      expectedRoot: string,
+      candidateRoot: string,
+    ) => {
+      return runInDurableObject(stub, async (instance, state) => {
+        const sql = state.storage.sql;
+        const origExec = sql.exec.bind(sql);
+        let sqlCalls = 0;
+        (sql as unknown as { exec: typeof sql.exec }).exec = ((...args: Parameters<typeof sql.exec>) => {
+          sqlCalls += 1;
+          return origExec(...args);
+        }) as typeof sql.exec;
+
+        try {
+          const req = new Request("https://do.internal/v1/commit/fused", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              catalog_incarnation: 1,
+              branch: branchId,
+              expected_head: expectedHead,
+              expected_base: baseLayerId,
+              expected_root: expectedRoot,
+              candidate_root: candidateRoot,
+              profile,
+              scope,
+              tail: {
+                packs: [
+                  {
+                    pack_id: packId,
+                    domain: 0,
+                    digest: uniqueId(900, packId),
+                    length: 256,
+                    directory_b64: makePackDirectoryB64(0, 256, 1),
+                  },
+                ],
+                objects: Array.from({ length: count }, (_, i) => ({
+                  object_id: uniqueId(packId, i),
+                  role: 1,
+                  canonical_length: 100 + i,
+                  pack_id: packId,
+                  group_number: 0,
+                  record_number: i,
+                })),
+                inode_values: Array.from({ length: count }, (_, i) => ({
+                  first_ordinal: ordBase + i,
+                  last_ordinal: ordBase + i,
+                  body_b64: bytesToB64(new Uint8Array(12).fill(i & 0xff)),
+                })),
+                signatures: [],
+              },
+              meta: { via: 1, attempt: uniqueId(950, packId).slice(0, 32) },
+            }),
+          });
+          const resp = await instance.fetch(req);
+          const json = (await resp.json()) as Record<string, unknown>;
+          return { status: resp.status, json, sqlCalls };
+        } finally {
+          (sql as unknown as { exec: typeof sql.exec }).exec = origExec;
+        }
+      });
+    };
+
+    const root1 = uniqueId(800, 1);
+    const arm24 = await runCountedFusedCommit(24, 1, 1, null, genesisRoot, root1);
+    expect(arm24.status).toBe(200);
+    expect(arm24.json.outcome).toBe("committed");
+
+    const root2 = uniqueId(800, 2);
+    const arm240 = await runCountedFusedCommit(
+      240,
+      2,
+      25,
+      arm24.json.commit_id as string,
+      root1,
+      root2,
+    );
+    expect(arm240.status).toBe(200);
+    expect(arm240.json.outcome).toBe("committed");
+
+    // For 240 objects + 240 inode_values (480 rows), chunking keeps sql.exec well below 100 calls
+    // (old per-row path executed >480 extra queries for 240 objects + 240 inode_values alone).
+    expect(arm240.sqlCalls).toBeLessThan(80);
+    // 10x payload growth must add <= ~10x/12 sql.exec overhead (chunked ~12 rows/stmt vs 240x1)
+    expect(arm240.sqlCalls - arm24.sqlCalls).toBeLessThan(50);
+  });
 });
