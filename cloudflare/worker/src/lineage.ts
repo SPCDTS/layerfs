@@ -1,4 +1,5 @@
-import { bytesEqual, bytesToHex, StoreHttpError, toBytes, toOptBytes } from "./types";
+import { insertRowsChunked, selectByKeysChunked } from "./schema";
+import { bytesEqual, bytesToHex, StoreHttpError, toBytes, toOptBytes, toSqlBlob } from "./types";
 
 export interface CommitLine {
   stack: Uint8Array;
@@ -116,13 +117,21 @@ export function getLayerLine(sql: SqlStorage, layerId: Uint8Array): LayerLine {
   };
 }
 
+export interface RecordedCommitLineage {
+  commit_id: string;
+  run: string;
+  depth: number;
+  newest: number;
+  merged: string | null;
+}
+
 export function recordCommitLineage(
   sql: SqlStorage,
   id: Uint8Array,
   parent: Uint8Array | null,
   baseLayer: Uint8Array,
   secondParent: Uint8Array | null,
-): void {
+): RecordedCommitLineage {
   let run: Uint8Array;
   let depth: number;
   let newest: number;
@@ -177,6 +186,13 @@ export function recordCommitLineage(
     newest,
     merged,
   );
+  return {
+    commit_id: bytesToHex(id),
+    run: bytesToHex(run),
+    depth,
+    newest,
+    merged: merged ? bytesToHex(merged) : null,
+  };
 }
 
 export function recordLayerLineage(
@@ -449,123 +465,131 @@ export function closeHistoryClosure(sql: SqlStorage): number {
     .map((r) => ({ kind: r.kind, id: toBytes(r.node_id) }));
 
   while (frontier.length > 0) {
-    const nextFrontier: Array<{ kind: string; id: Uint8Array }> = [];
-    const enqueue = (
+    const branchIds: Uint8Array[] = [];
+    const layerIds: Uint8Array[] = [];
+    const commitIds: Uint8Array[] = [];
+    for (const item of frontier) {
+      if (item.kind === "branch") {
+        branchIds.push(item.id);
+      } else if (item.kind === "layer") {
+        layerIds.push(item.id);
+      } else if (item.kind === "commit") {
+        commitIds.push(item.id);
+      }
+    }
+
+    const candidates = new Map<
+      string,
+      { stack: Uint8Array; kind: "commit" | "layer" | "branch"; nodeId: Uint8Array }
+    >();
+    const enqueueCandidate = (
       stack: Uint8Array,
       kind: "commit" | "layer" | "branch",
       nodeId: Uint8Array | null,
-      serial: number,
     ): void => {
       if (!nodeId) {
         return;
       }
-      const inserted = sql
-        .exec<{ node_id: ArrayBuffer }>(
-          "INSERT OR IGNORE INTO kept_node (layer_stack_id, kind, node_id, serial) VALUES (?, ?, ?, ?) RETURNING node_id",
-          stack,
-          kind,
-          nodeId,
-          serial,
-        )
-        .toArray();
-      if (inserted.length > 0) {
-        nextFrontier.push({ kind, id: nodeId });
+      const key = `${kind}:${bytesToHex(nodeId)}`;
+      if (!candidates.has(key)) {
+        candidates.set(key, { stack, kind, nodeId });
       }
     };
 
-    for (const item of frontier) {
-      if (item.kind === "branch") {
-        const rows = sql
-          .exec<{
-            layer_stack_id: ArrayBuffer;
-            base_layer_id: ArrayBuffer;
-            head_commit_id: ArrayBuffer | null;
-            forked_from_id: ArrayBuffer | null;
-          }>(
-            "SELECT layer_stack_id, base_layer_id, head_commit_id, forked_from_id FROM branch WHERE branch_id = ?",
-            item.id,
-          )
-          .toArray();
-        if (rows.length === 0) {
-          continue;
+    if (branchIds.length > 0) {
+      const rows = selectByKeysChunked<
+        ArrayBuffer,
+        {
+          layer_stack_id: ArrayBuffer;
+          base_layer_id: ArrayBuffer;
+          head_commit_id: ArrayBuffer | null;
+          forked_from_id: ArrayBuffer | null;
         }
-        const b = rows[0];
+      >(
+        sql,
+        (placeholders) =>
+          `SELECT layer_stack_id, base_layer_id, head_commit_id, forked_from_id FROM branch WHERE branch_id IN (${placeholders})`,
+        branchIds.map(toSqlBlob),
+      );
+      for (const b of rows) {
         const stack = toBytes(b.layer_stack_id);
-        const baseLayer = toBytes(b.base_layer_id);
+        enqueueCandidate(stack, "layer", toBytes(b.base_layer_id));
         const headCommit = toOptBytes(b.head_commit_id);
-        const forkedFrom = toOptBytes(b.forked_from_id);
-
-        const baseSerial = nodeHistorySerial(sql, baseLayer) ?? 0;
-        enqueue(stack, "layer", baseLayer, baseSerial);
         if (headCommit) {
-          enqueue(stack, "commit", headCommit, nodeHistorySerial(sql, headCommit) ?? 0);
+          enqueueCandidate(stack, "commit", headCommit);
         }
+        const forkedFrom = toOptBytes(b.forked_from_id);
         if (forkedFrom) {
           if (forkedFrom[0] === 0x12) {
-            enqueue(stack, "commit", forkedFrom, nodeHistorySerial(sql, forkedFrom) ?? 0);
+            enqueueCandidate(stack, "commit", forkedFrom);
           } else if (forkedFrom[0] === 0x32) {
-            enqueue(stack, "layer", forkedFrom, nodeHistorySerial(sql, forkedFrom) ?? 0);
+            enqueueCandidate(stack, "layer", forkedFrom);
           }
         }
-      } else if (item.kind === "layer") {
-        const rows = sql
-          .exec<{
-            layer_stack_id: ArrayBuffer;
-            parent_layer_id: ArrayBuffer | null;
-            source_branch_id: ArrayBuffer | null;
-            source_commit_id: ArrayBuffer | null;
-          }>(
-            "SELECT layer_stack_id, parent_layer_id, source_branch_id, source_commit_id FROM layer WHERE layer_id = ?",
-            item.id,
-          )
-          .toArray();
-        if (rows.length === 0) {
-          continue;
+      }
+    }
+
+    if (layerIds.length > 0) {
+      const rows = selectByKeysChunked<
+        ArrayBuffer,
+        {
+          layer_stack_id: ArrayBuffer;
+          parent_layer_id: ArrayBuffer | null;
+          source_branch_id: ArrayBuffer | null;
+          source_commit_id: ArrayBuffer | null;
         }
-        const l = rows[0];
+      >(
+        sql,
+        (placeholders) =>
+          `SELECT layer_stack_id, parent_layer_id, source_branch_id, source_commit_id FROM layer WHERE layer_id IN (${placeholders})`,
+        layerIds.map(toSqlBlob),
+      );
+      for (const l of rows) {
         const stack = toBytes(l.layer_stack_id);
         const parentLayer = toOptBytes(l.parent_layer_id);
         const sourceBranch = toOptBytes(l.source_branch_id);
         const sourceCommit = toOptBytes(l.source_commit_id);
         if (parentLayer) {
-          enqueue(stack, "layer", parentLayer, nodeHistorySerial(sql, parentLayer) ?? 0);
+          enqueueCandidate(stack, "layer", parentLayer);
         }
         if (sourceCommit) {
-          enqueue(stack, "commit", sourceCommit, nodeHistorySerial(sql, sourceCommit) ?? 0);
+          enqueueCandidate(stack, "commit", sourceCommit);
         }
         if (sourceBranch) {
-          enqueue(stack, "branch", sourceBranch, 0);
+          enqueueCandidate(stack, "branch", sourceBranch);
         }
-      } else if (item.kind === "commit") {
-        const rows = sql
-          .exec<{
-            layer_stack_id: ArrayBuffer;
-            parent_commit_id: ArrayBuffer | null;
-            base_layer_id: ArrayBuffer;
-            second_parent_id: ArrayBuffer | null;
-            branch_id: ArrayBuffer | null;
-            merged_from_id: ArrayBuffer | null;
-            displaced_id: ArrayBuffer | null;
-          }>(
-            `SELECT layer_stack_id, parent_commit_id, base_layer_id, second_parent_id, branch_id, merged_from_id, displaced_id
-             FROM "commit" WHERE commit_id = ?`,
-            item.id,
-          )
-          .toArray();
-        if (rows.length === 0) {
-          continue;
+      }
+    }
+
+    if (commitIds.length > 0) {
+      const rows = selectByKeysChunked<
+        ArrayBuffer,
+        {
+          layer_stack_id: ArrayBuffer;
+          parent_commit_id: ArrayBuffer | null;
+          base_layer_id: ArrayBuffer;
+          second_parent_id: ArrayBuffer | null;
+          branch_id: ArrayBuffer | null;
+          merged_from_id: ArrayBuffer | null;
+          displaced_id: ArrayBuffer | null;
         }
-        const c = rows[0];
+      >(
+        sql,
+        (placeholders) =>
+          `SELECT layer_stack_id, parent_commit_id, base_layer_id, second_parent_id, branch_id, merged_from_id, displaced_id
+           FROM "commit" WHERE commit_id IN (${placeholders})`,
+        commitIds.map(toSqlBlob),
+      );
+      for (const c of rows) {
         const stack = toBytes(c.layer_stack_id);
-        const baseLayer = toBytes(c.base_layer_id);
-        enqueue(stack, "layer", baseLayer, nodeHistorySerial(sql, baseLayer) ?? 0);
+        enqueueCandidate(stack, "layer", toBytes(c.base_layer_id));
         const parent = toOptBytes(c.parent_commit_id);
         if (parent) {
-          enqueue(stack, "commit", parent, nodeHistorySerial(sql, parent) ?? 0);
+          enqueueCandidate(stack, "commit", parent);
         }
         const branch = toOptBytes(c.branch_id);
         if (branch) {
-          enqueue(stack, "branch", branch, 0);
+          enqueueCandidate(stack, "branch", branch);
         }
         for (const extra of [
           toOptBytes(c.second_parent_id),
@@ -574,16 +598,121 @@ export function closeHistoryClosure(sql: SqlStorage): number {
         ]) {
           if (extra) {
             if (extra[0] === 0x12) {
-              enqueue(stack, "commit", extra, nodeHistorySerial(sql, extra) ?? 0);
+              enqueueCandidate(stack, "commit", extra);
             } else if (extra[0] === 0x32) {
-              enqueue(stack, "layer", extra, nodeHistorySerial(sql, extra) ?? 0);
+              enqueueCandidate(stack, "layer", extra);
             }
           }
         }
       }
     }
 
-    frontier = nextFrontier;
+    if (candidates.size === 0) {
+      break;
+    }
+
+    const candCommitIds: Uint8Array[] = [];
+    const candLayerIds: Uint8Array[] = [];
+    const candBranchIds: Uint8Array[] = [];
+    for (const c of candidates.values()) {
+      if (c.kind === "commit") {
+        candCommitIds.push(c.nodeId);
+      } else if (c.kind === "layer") {
+        candLayerIds.push(c.nodeId);
+      } else {
+        candBranchIds.push(c.nodeId);
+      }
+    }
+
+    const alreadyKept = new Set<string>();
+    const checkKeptKind = (kind: "commit" | "layer" | "branch", ids: readonly Uint8Array[]): void => {
+      if (ids.length === 0) {
+        return;
+      }
+      const existing = selectByKeysChunked<ArrayBuffer, { node_id: ArrayBuffer }>(
+        sql,
+        (placeholders) =>
+          `SELECT node_id FROM kept_node WHERE node_id IN (${placeholders}) AND kind = ?`,
+        ids.map(toSqlBlob),
+        [kind],
+      );
+      for (const row of existing) {
+        alreadyKept.add(`${kind}:${bytesToHex(toBytes(row.node_id))}`);
+      }
+    };
+    checkKeptKind("commit", candCommitIds);
+    checkKeptKind("layer", candLayerIds);
+    checkKeptKind("branch", candBranchIds);
+
+    const toInsert: Array<{
+      stack: Uint8Array;
+      kind: "commit" | "layer" | "branch";
+      nodeId: Uint8Array;
+      serial: number;
+    }> = [];
+    const newCommitIds: Uint8Array[] = [];
+    const newLayerIds: Uint8Array[] = [];
+    for (const [key, c] of candidates.entries()) {
+      if (alreadyKept.has(key)) {
+        continue;
+      }
+      if (c.kind === "commit") {
+        newCommitIds.push(c.nodeId);
+      } else if (c.kind === "layer") {
+        newLayerIds.push(c.nodeId);
+      }
+      toInsert.push({ stack: c.stack, kind: c.kind, nodeId: c.nodeId, serial: 0 });
+    }
+
+    if (toInsert.length === 0) {
+      break;
+    }
+
+    const serialMap = new Map<string, number>();
+    if (newCommitIds.length > 0) {
+      const sRows = selectByKeysChunked<
+        ArrayBuffer,
+        { commit_id: ArrayBuffer; history_serial: number }
+      >(
+        sql,
+        (placeholders) =>
+          `SELECT commit_id, history_serial FROM "commit" WHERE commit_id IN (${placeholders})`,
+        newCommitIds.map(toSqlBlob),
+      );
+      for (const r of sRows) {
+        serialMap.set(`commit:${bytesToHex(toBytes(r.commit_id))}`, r.history_serial);
+      }
+    }
+    if (newLayerIds.length > 0) {
+      const sRows = selectByKeysChunked<
+        ArrayBuffer,
+        { layer_id: ArrayBuffer; history_serial: number }
+      >(
+        sql,
+        (placeholders) =>
+          `SELECT layer_id, history_serial FROM layer WHERE layer_id IN (${placeholders})`,
+        newLayerIds.map(toSqlBlob),
+      );
+      for (const r of sRows) {
+        serialMap.set(`layer:${bytesToHex(toBytes(r.layer_id))}`, r.history_serial);
+      }
+    }
+
+    insertRowsChunked(
+      sql,
+      "INSERT INTO kept_node (layer_stack_id, kind, node_id, serial)",
+      4,
+      toInsert,
+      (row) => [
+        toSqlBlob(row.stack),
+        row.kind,
+        toSqlBlob(row.nodeId),
+        serialMap.get(`${row.kind}:${bytesToHex(row.nodeId)}`) ?? 0,
+      ],
+      "ON CONFLICT(layer_stack_id, kind, node_id) DO NOTHING",
+    );
+
+    frontier = toInsert.map((row) => ({ kind: row.kind, id: row.nodeId }));
   }
 
   return sql.exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM kept_node").one().cnt;

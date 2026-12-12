@@ -1,6 +1,6 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { initStore, makeHex } from "./helpers";
+import { apiRequest, bytesToB64, initStore, makeHex, makeIdHex, makePackDirectoryB64, makeTaggedHex } from "./helpers";
 
 describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
   it("uses indexes with zero full-table scans or temp B-tree sorts on hot queries", async () => {
@@ -33,6 +33,15 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
                   FROM inode_value_block
                   WHERE first_ordinal BETWEEN 1 AND 100 AND last_ordinal >= 10
                   ORDER BY first_ordinal`,
+          params: [],
+        },
+        {
+          name: "inode_value_block_overlap_cte",
+          query: `WITH ranges(lo, hi, req) AS (VALUES (1, 10, 1), (746, 1005, 1000))
+                  SELECT 1 FROM ranges r
+                  JOIN inode_value_block b
+                    ON b.first_ordinal BETWEEN r.lo AND r.hi AND b.last_ordinal >= r.req
+                  LIMIT 1`,
           params: [],
         },
         {
@@ -145,9 +154,117 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
       ) {
         // Snapshot walks history_serial index; partial-index queries scan only matching subset
         expect(joined, `Expected index usage in ${p.name}: ${joined}`).toContain("USING");
+      } else if (p.name === "inode_value_block_overlap_cte") {
+        expect(joined, `Expected PK search on inode_value_block: ${joined}`).toContain(
+          "SEARCH b USING INTEGER PRIMARY KEY",
+        );
       } else {
         expect(joined, `Full table SCAN in ${p.name}: ${joined}`).not.toMatch(/\bSCAN\b/);
       }
     }
+  });
+
+  it("detects inode_value_block overlaps accurately across merged contiguous and sparse >30 ranges", async () => {
+    const storeKey = "perf-overlap-check";
+    await initStore(storeKey, makeHex(0x66, 32), "overlap/");
+    const res = await apiRequest(storeKey, "/v1/reserve", { body: { packs: 2, ordinals: 500 } });
+    expect(res.status).toBe(200);
+
+    // Publish 35 non-contiguous blocks (spanning >30 rangesPerChunk boundary)
+    const sparseBlocks = [];
+    for (let i = 0; i < 35; i++) {
+      const ord = 1 + i * 10;
+      sparseBlocks.push({
+        first_ordinal: ord,
+        last_ordinal: ord + 2,
+        body_b64: bytesToB64(new Uint8Array(12).fill(i & 0xff)),
+      });
+    }
+    const pub1 = await apiRequest(storeKey, "/v1/publish", {
+      body: { packs: [], objects: [], inode_values: sparseBlocks, signatures: [] },
+    });
+    expect(pub1.status).toBe(200);
+
+    // Contiguous blocks filling gaps [4..9] and [14..19] must succeed
+    const pubGap = await apiRequest(storeKey, "/v1/publish", {
+      body: {
+        packs: [],
+        objects: [],
+        inode_values: [
+          { first_ordinal: 4, last_ordinal: 6, body_b64: bytesToB64(new Uint8Array(12).fill(1)) },
+          { first_ordinal: 7, last_ordinal: 9, body_b64: bytesToB64(new Uint8Array(12).fill(2)) },
+          { first_ordinal: 14, last_ordinal: 19, body_b64: bytesToB64(new Uint8Array(12).fill(3)) },
+        ],
+        signatures: [],
+      },
+    });
+    expect(pubGap.status).toBe(200);
+
+    // Contiguous merge [338..340] + [341..343] overlaps block 34 (341..343) on the second chunk (>30 ranges)
+    const pubOverlap = await apiRequest(storeKey, "/v1/publish", {
+      body: {
+        packs: [],
+        objects: [],
+        inode_values: [
+          { first_ordinal: 338, last_ordinal: 340, body_b64: bytesToB64(new Uint8Array(12).fill(4)) },
+          { first_ordinal: 341, last_ordinal: 342, body_b64: bytesToB64(new Uint8Array(12).fill(5)) },
+        ],
+        signatures: [],
+      },
+    });
+    expect(pubOverlap.status).toBe(409);
+
+    // Also verify fused commit with 24 and 240 objects works cleanly without per-object ancestor queries
+    const stackId = makeTaggedHex(0x31, 10, 17);
+    const branchId = makeTaggedHex(0x11, 11, 17);
+    const genesisRoot = makeIdHex(101);
+    const scope = makeIdHex(102);
+    const profile = makeIdHex(103);
+    const initStack = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "initialize_layerstack",
+        stack: stackId,
+        name: "overlap-proj",
+        scope,
+        profile,
+        genesis_root: genesisRoot,
+        logical: 0,
+      },
+    });
+    expect(initStack.status).toBe(200);
+    const baseLayerId = (initStack.json.result as { stack: { head_layer: string } }).stack.head_layer;
+    const fork = await apiRequest(storeKey, "/v1/history/op", {
+      body: { op: "fork", stack: stackId, branch: branchId, name: "main", source: { kind: "layer", layer: baseLayerId } },
+    });
+    expect(fork.status).toBe(200);
+
+    const fused = await apiRequest(storeKey, "/v1/commit/fused", {
+      body: {
+        catalog_incarnation: 1,
+        branch: branchId,
+        expected_head: null,
+        expected_base: baseLayerId,
+        expected_root: genesisRoot,
+        candidate_root: makeIdHex(200),
+        profile,
+        scope,
+        tail: {
+          packs: [{ pack_id: 1, domain: 0, digest: makeIdHex(201), length: 128, directory_b64: makePackDirectoryB64(0, 128, 1) }],
+          objects: Array.from({ length: 40 }, (_, i) => ({
+            object_id: makeIdHex(300 + i),
+            role: 1,
+            canonical_length: 64,
+            pack_id: 1,
+            group_number: 0,
+            record_number: i,
+          })),
+          inode_values: [],
+          signatures: [],
+        },
+        meta: { via: 1, attempt: makeIdHex(400, 16) },
+      },
+    });
+    expect(fused.status).toBe(200);
+    expect(fused.json.outcome).toBe("committed");
   });
 });

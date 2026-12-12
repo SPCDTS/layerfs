@@ -2,6 +2,7 @@ import { deriveAncestorsForBatch, ObjectPublishCandidate } from "./ancestors";
 import { appendChange } from "./changelog";
 import {
   insertRowsChunked,
+  MAX_BOUND_PARAMS,
   MAX_PUBLICATION_BYTES,
   MAX_PUBLICATION_ROWS,
   selectByKeysChunked,
@@ -321,6 +322,40 @@ export interface AppliedPublication {
   lost: string[];
   insertedCount: number;
   changeEntry: ChangeEntry | null;
+  payload: Record<string, unknown>;
+}
+
+function checkInodeValueOverlapChunked(
+  sql: SqlStorage,
+  blocks: readonly ParsedInodeValueRow[],
+): void {
+  const ranges: Array<{ firstOrdinal: number; lastOrdinal: number }> = [];
+  for (const block of blocks) {
+    const prev = ranges[ranges.length - 1];
+    if (prev && block.firstOrdinal === prev.lastOrdinal + 1) {
+      prev.lastOrdinal = block.lastOrdinal;
+    } else {
+      ranges.push({ firstOrdinal: block.firstOrdinal, lastOrdinal: block.lastOrdinal });
+    }
+  }
+  const rangesPerChunk = Math.max(1, Math.floor(MAX_BOUND_PARAMS / 3));
+  for (let start = 0; start < ranges.length; start += rangesPerChunk) {
+    const slice = ranges.slice(start, start + rangesPerChunk);
+    const params: SqlStorageValue[] = [];
+    const tuples: string[] = [];
+    for (const r of slice) {
+      tuples.push("(?, ?, ?)");
+      params.push(Math.max(1, r.firstOrdinal - 254), r.lastOrdinal, r.firstOrdinal);
+    }
+    const query = `WITH ranges(lo, hi, req) AS (VALUES ${tuples.join(",")})
+      SELECT 1 FROM ranges r
+      JOIN inode_value_block b
+        ON b.first_ordinal BETWEEN r.lo AND r.hi AND b.last_ordinal >= r.req
+      LIMIT 1`;
+    if (sql.exec<{ 1: number }>(query, ...params).toArray().length > 0) {
+      throw new StoreHttpError(409, "integrity", "inode_value_block ordinal overlap");
+    }
+  }
 }
 
 export function applyValidatedPublication(
@@ -404,18 +439,7 @@ export function applyValidatedPublication(
   }
 
   if (batch.inodeValues.length > 0) {
-    for (const block of batch.inodeValues) {
-      const overlap = sql
-        .exec<{ cnt: number }>(
-          "SELECT COUNT(*) AS cnt FROM inode_value_block WHERE first_ordinal <= ? AND last_ordinal >= ?",
-          block.lastOrdinal,
-          block.firstOrdinal,
-        )
-        .one();
-      if (overlap.cnt > 0) {
-        throw new StoreHttpError(409, "integrity", "inode_value_block ordinal overlap");
-      }
-    }
+    checkInodeValueOverlapChunked(sql, batch.inodeValues);
     insertRowsChunked(
       sql,
       "INSERT INTO inode_value_block (first_ordinal, last_ordinal, body)",
@@ -497,7 +521,7 @@ export function applyValidatedPublication(
     );
   }
 
-  const changePayload = {
+  const changePayload: Record<string, unknown> = {
     packs: newPacks.map((p) => ({
       pack_id: p.packId,
       domain: p.domain,
@@ -526,12 +550,14 @@ export function applyValidatedPublication(
       signature: s.signatureHex,
     })),
     release_ordinals: releasedOrdinalsPayload,
-    totals_delta: {
+  };
+  if (emitChange) {
+    changePayload.totals_delta = {
       canonical: canonicalAdded,
       stored: storedAdded,
       metadata: metadataAdded,
-    },
-  };
+    };
+  }
 
   const hasMutation =
     newPacks.length > 0 ||
@@ -547,5 +573,6 @@ export function applyValidatedPublication(
     lost: lostHex,
     insertedCount: winners.length,
     changeEntry,
+    payload: changePayload,
   };
 }

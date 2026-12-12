@@ -1,7 +1,7 @@
 import { commitRecordToJson, parseAndCheckCommitMeta } from "./commit_meta";
 import { deriveCommitId } from "./hash";
 import { nextHistorySerial, recordCommitLineage } from "./lineage";
-import { bytesToHex, requireString, StoreHttpError, toBytes, toOptBytes } from "./types";
+import { bytesToB64, bytesToHex, requireString, StoreHttpError, toBytes, toOptBytes } from "./types";
 
 const HISTORY_NAME_RE = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
 
@@ -168,23 +168,17 @@ export function insertCommitChecked(
     caller: params.meta.caller,
   });
 
-  const existing = sql
-    .exec<{ commit_id: ArrayBuffer }>(
-      'SELECT commit_id FROM "commit" WHERE commit_id = ?',
+  const existingRows = sql
+    .exec<Parameters<typeof commitRecordToJson>[0]>(
+      `SELECT commit_id, layer_stack_id, root_id, parent_commit_id, base_layer_id,
+              second_parent_id, branch_id, via, message, merged_from_id, created_ms,
+              logical, new_canonical, new_stored, new_metadata, lww, displaced_id,
+              attempt, history_serial, caller
+       FROM "commit" WHERE commit_id = ?`,
       commitId,
     )
     .toArray();
-  if (existing.length > 0) {
-    const row = sql
-      .exec<Parameters<typeof commitRecordToJson>[0]>(
-        `SELECT commit_id, layer_stack_id, root_id, parent_commit_id, base_layer_id,
-                second_parent_id, branch_id, via, message, merged_from_id, created_ms,
-                logical, new_canonical, new_stored, new_metadata, lww, displaced_id,
-                attempt, history_serial, caller
-         FROM "commit" WHERE commit_id = ?`,
-        commitId,
-      )
-      .one();
+  if (existingRows.length > 0) {
     const lineage = sql
       .exec<{ run: ArrayBuffer; depth: number; newest: number; merged: ArrayBuffer | null }>(
         "SELECT run, depth, newest, merged FROM commit_lineage WHERE commit_id = ?",
@@ -193,7 +187,7 @@ export function insertCommitChecked(
       .one();
     return {
       commitId,
-      commitRow: commitRecordToJson(row),
+      commitRow: commitRecordToJson(existingRows[0]),
       lineageRow: {
         commit_id: bytesToHex(commitId),
         run: bytesToHex(toBytes(lineage.run)),
@@ -233,34 +227,38 @@ export function insertCommitChecked(
     params.meta.attempt,
     params.meta.caller,
   );
-  recordCommitLineage(sql, commitId, params.parent, params.baseLayer, params.secondParent);
-
-  const inserted = sql
-    .exec<Parameters<typeof commitRecordToJson>[0]>(
-      `SELECT commit_id, layer_stack_id, root_id, parent_commit_id, base_layer_id,
-              second_parent_id, branch_id, via, message, merged_from_id, created_ms,
-              logical, new_canonical, new_stored, new_metadata, lww, displaced_id,
-              attempt, history_serial, caller
-       FROM "commit" WHERE commit_id = ?`,
-      commitId,
-    )
-    .one();
-  const lineage = sql
-    .exec<{ run: ArrayBuffer; depth: number; newest: number; merged: ArrayBuffer | null }>(
-      "SELECT run, depth, newest, merged FROM commit_lineage WHERE commit_id = ?",
-      commitId,
-    )
-    .one();
+  const lineageRow = recordCommitLineage(
+    sql,
+    commitId,
+    params.parent,
+    params.baseLayer,
+    params.secondParent,
+  );
 
   return {
     commitId,
-    commitRow: commitRecordToJson(inserted),
-    lineageRow: {
+    commitRow: {
       commit_id: bytesToHex(commitId),
-      run: bytesToHex(toBytes(lineage.run)),
-      depth: lineage.depth,
-      newest: lineage.newest,
-      merged: lineage.merged ? bytesToHex(toBytes(lineage.merged)) : null,
+      layer_stack_id: bytesToHex(params.stack),
+      root_id: bytesToHex(params.root),
+      parent_commit_id: params.parent ? bytesToHex(params.parent) : null,
+      base_layer_id: bytesToHex(params.baseLayer),
+      second_parent_id: params.secondParent ? bytesToHex(params.secondParent) : null,
+      branch_id: bytesToHex(params.branch),
+      via: params.meta.via,
+      message: params.meta.message,
+      merged_from_id: params.meta.mergedFrom ? bytesToHex(params.meta.mergedFrom) : null,
+      created_ms: createdMs,
+      logical: params.meta.logical,
+      new_canonical: params.meta.newCanonical,
+      new_stored: params.meta.newStored,
+      new_metadata: params.meta.newMetadata,
+      lww_b64: bytesToB64(params.meta.lww),
+      displaced_id: params.meta.displaced ? bytesToHex(params.meta.displaced) : null,
+      attempt: params.meta.attempt ? bytesToHex(params.meta.attempt) : null,
+      history_serial: serial,
+      caller: params.meta.caller,
     },
+    lineageRow: { ...lineageRow },
   };
 }

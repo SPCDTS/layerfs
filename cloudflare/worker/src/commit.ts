@@ -10,7 +10,7 @@ import { nextHistorySerial, recordCommitLineage } from "./lineage";
 import { applyValidatedPublication, validatePublicationInput } from "./publish";
 import {
   getCfStoreMeta,
-  getHistoryMeta,
+  getStoreMetaPair,
   requireInitialized,
 } from "./schema";
 import {
@@ -174,8 +174,9 @@ export function runFusedCommit(
 
   try {
     const result = ctx.storage.transactionSync(() => {
-      const innerCf = getCfStoreMeta(sql)!;
-      const innerHist = getHistoryMeta(sql)!;
+      const innerPair = getStoreMetaPair(sql)!;
+      const innerCf = innerPair.cfMeta;
+      const innerHist = innerPair.historyMeta;
       if (reqInc !== innerHist.catalog_incarnation) {
         return {
           status: 409,
@@ -377,45 +378,7 @@ export function runFusedCommit(
         if (applied.lost.length > 0) {
           throw new FusedRaceAbort("publication_lost", applied.lost);
         }
-        pubPayload = {
-          packs: validatedTail.packs.map((p) => ({
-            pack_id: p.packId,
-            domain: p.domain,
-            digest: p.digestHex,
-            length: p.length,
-            directory_b64: p.directoryB64,
-          })),
-          objects: validatedTail.objects.map((o) => {
-            const loc = sql
-              .exec<{ ancestors: ArrayBuffer | null }>(
-                "SELECT ancestors FROM object_location WHERE object_id = ?",
-                o.objectId,
-              )
-              .one();
-            const anc = toOptBytes(loc.ancestors);
-            return {
-              object_id: o.objectHex,
-              role: o.role,
-              canonical_length: o.canonicalLength,
-              pack_id: o.packId,
-              group_number: o.groupNumber,
-              record_number: o.recordNumber,
-              ancestors_b64: anc ? bytesToB64(anc) : null,
-            };
-          }),
-          inode_values: validatedTail.inodeValues.map((v) => ({
-            first_ordinal: v.firstOrdinal,
-            last_ordinal: v.lastOrdinal,
-            body_b64: v.bodyB64,
-          })),
-          signatures: validatedTail.signatures.map((s) => ({
-            slot: s.slot,
-            stamp: s.stamp,
-            object_id: s.objectHex,
-            signature: s.signatureHex,
-          })),
-          release_ordinals: validatedTail.releaseOrdinals,
-        };
+        pubPayload = applied.payload;
       }
 
       const insertedHints = insertBindingHintBlocks(sql, hintBlocks);
@@ -480,7 +443,7 @@ export function runFusedCommit(
         meta.caller,
       );
 
-      recordCommitLineage(sql, commitId, expectedHead, expectedBase, null);
+      const lineageRow = recordCommitLineage(sql, commitId, expectedHead, expectedBase, null);
 
       const advanced =
         actualHead === null
@@ -539,13 +502,6 @@ export function runFusedCommit(
         caller: meta.caller,
       };
 
-      const lineageRow = sql
-        .exec<{ run: ArrayBuffer; depth: number; newest: number; merged: ArrayBuffer | null }>(
-          "SELECT run, depth, newest, merged FROM commit_lineage WHERE commit_id = ?",
-          commitId,
-        )
-        .one();
-
       const change = appendChange(
         sql,
         "commit_fused",
@@ -553,13 +509,7 @@ export function runFusedCommit(
           publication: pubPayload,
           binding_hint_blocks: insertedHints,
           commit: commitRowJson,
-          commit_lineage: {
-            commit_id: bytesToHex(commitId),
-            run: bytesToHex(toBytes(lineageRow.run)),
-            depth: lineageRow.depth,
-            newest: lineageRow.newest,
-            merged: lineageRow.merged ? bytesToHex(toBytes(lineageRow.merged)) : null,
-          },
+          commit_lineage: lineageRow,
           branch_advance: {
             branch_id: bytesToHex(branchId),
             head_commit_id: bytesToHex(commitId),

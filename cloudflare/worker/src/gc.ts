@@ -11,7 +11,9 @@ import {
   getCfStoreMeta,
   getHistoryMeta,
   insertRowsChunked,
+  MAX_BOUND_PARAMS,
   requireInitialized,
+  selectByKeysChunked,
 } from "./schema";
 import {
   asRecord,
@@ -306,20 +308,22 @@ export async function runGcAlarmStep(
     if (cursor.phase === "mark_packs") {
       const more = ctx.storage.transactionSync(() => {
         if (cursor.dead_pack_ids !== null) {
-          for (const packId of cursor.dead_pack_ids) {
-            const pRows = sql
-              .exec<{ digest: ArrayBuffer }>("SELECT digest FROM pack WHERE pack_id = ?", packId)
-              .toArray();
-            if (pRows.length > 0) {
-              sql.exec(
-                `INSERT INTO pack_gc (pack_id, digest, deleted_at_ms, grace_until_ms)
-                 VALUES (?, ?, NULL, ?)
-                 ON CONFLICT(pack_id) DO NOTHING`,
-                packId,
-                toBytes(pRows[0].digest),
-                nowMs + cursor.grace_ms,
-              );
-            }
+          const uniqueDeadIds = Array.from(new Set(cursor.dead_pack_ids));
+          if (uniqueDeadIds.length > 0) {
+            const pRows = selectByKeysChunked<number, { pack_id: number; digest: ArrayBuffer }>(
+              sql,
+              (placeholders) => `SELECT pack_id, digest FROM pack WHERE pack_id IN (${placeholders})`,
+              uniqueDeadIds,
+            );
+            const graceUntil = nowMs + cursor.grace_ms;
+            insertRowsChunked(
+              sql,
+              "INSERT INTO pack_gc (pack_id, digest, deleted_at_ms, grace_until_ms)",
+              4,
+              pRows,
+              (r) => [r.pack_id, toSqlBlob(toBytes(r.digest)), null, graceUntil],
+              "ON CONFLICT(pack_id) DO NOTHING",
+            );
           }
           const nextCursor: GcMarkCursor = { ...cursor, phase: "sweep_packs" };
           sql.exec(
@@ -339,28 +343,39 @@ export async function runGcAlarmStep(
           .toArray();
 
         let lastId = cursor.last_pack_id;
-        for (const p of packs) {
-          lastId = p.pack_id;
-          const isLive =
-            sql
-              .exec<{ cnt: number }>(
-                "SELECT COUNT(*) AS cnt FROM gc_dead WHERE kind = 'live_pack' AND id = ?",
-                packIdKey(p.pack_id),
-              )
-              .one().cnt > 0;
-          if (!isLive) {
+        if (packs.length > 0) {
+          lastId = packs[packs.length - 1].pack_id;
+          const liveRows = selectByKeysChunked<ArrayBuffer, { id: ArrayBuffer }>(
+            sql,
+            (placeholders) =>
+              `SELECT id FROM gc_dead WHERE kind = 'live_pack' AND id IN (${placeholders})`,
+            packs.map((p) => toSqlBlob(packIdKey(p.pack_id))),
+          );
+          const liveKeySet = new Set(liveRows.map((r) => bytesToHex(toBytes(r.id))));
+          const deadPacks: Array<{ pack_id: number; digest: ArrayBuffer }> = [];
+          const livePackIds: number[] = [];
+          for (const p of packs) {
+            if (liveKeySet.has(bytesToHex(packIdKey(p.pack_id)))) {
+              livePackIds.push(p.pack_id);
+            } else {
+              deadPacks.push(p);
+            }
+          }
+          const graceUntil = nowMs + cursor.grace_ms;
+          insertRowsChunked(
+            sql,
+            "INSERT INTO pack_gc (pack_id, digest, deleted_at_ms, grace_until_ms)",
+            4,
+            deadPacks,
+            (p) => [p.pack_id, toSqlBlob(toBytes(p.digest)), null, graceUntil],
+            "ON CONFLICT(pack_id) DO NOTHING",
+          );
+          for (let start = 0; start < livePackIds.length; start += MAX_BOUND_PARAMS) {
+            const slice = livePackIds.slice(start, start + MAX_BOUND_PARAMS);
+            const placeholders = slice.map(() => "?").join(",");
             sql.exec(
-              `INSERT INTO pack_gc (pack_id, digest, deleted_at_ms, grace_until_ms)
-               VALUES (?, ?, NULL, ?)
-               ON CONFLICT(pack_id) DO NOTHING`,
-              p.pack_id,
-              toBytes(p.digest),
-              nowMs + cursor.grace_ms,
-            );
-          } else {
-            sql.exec(
-              "DELETE FROM pack_gc WHERE pack_id = ? AND deleted_at_ms IS NULL",
-              p.pack_id,
+              `DELETE FROM pack_gc WHERE deleted_at_ms IS NULL AND pack_id IN (${placeholders})`,
+              ...slice,
             );
           }
         }
