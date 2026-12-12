@@ -1,9 +1,10 @@
 //! Local NVMe/disk pack cache at `<cache_dir>/cloudflare/<store_hash>/packs/<digest[0..2]>/<digest>.pack`.
 use layerfs_storage::port::{PackRange, PersistenceError};
 use nix::sys::statvfs::statvfs;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +13,7 @@ use std::time::UNIX_EPOCH;
 
 const WAL_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OPEN_FDS: usize = 32;
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -581,8 +583,85 @@ impl PackCache {
         }
     }
 
+    /// Streams an immutable pack into a temp `.part` file while hashing SHA-256,
+    /// then syncs and atomically promotes it into `PackCache`.
+    pub(crate) fn put_pack_streaming<F>(
+        &self,
+        digest: &[u8; 32],
+        expected_len: usize,
+        fetch: F,
+    ) -> Result<bool, PersistenceError>
+    where
+        F: FnOnce(&mut dyn Write) -> Result<u64, PersistenceError>,
+    {
+        let Some((temp, dest)) = self.prepare_write_slot(digest, expected_len as u64) else {
+            return Ok(false);
+        };
+        let Ok(file) = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+        else {
+            return Ok(false);
+        };
+        let mut writer = HashingWriter {
+            inner: BufWriter::with_capacity(STREAM_BUF_BYTES, file),
+            hasher: Sha256::new(),
+            written: 0,
+        };
+        let res = fetch(&mut writer);
+        if res.is_err() || writer.inner.flush().is_err() {
+            drop(writer);
+            let _ = fs::remove_file(&temp);
+            return match res {
+                Err(e) => Err(e),
+                Ok(_) => Ok(false),
+            };
+        }
+        let actual_hash: [u8; 32] = writer.hasher.finalize().into();
+        let written = writer.written;
+        let Ok(file) = writer.inner.into_inner() else {
+            let _ = fs::remove_file(&temp);
+            return Ok(false);
+        };
+        if written != expected_len as u64 || actual_hash != *digest || file.sync_data().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Ok(false);
+        }
+        drop(file);
+        if fs::rename(&temp, &dest).is_err() {
+            let _ = fs::remove_file(&temp);
+            return Ok(false);
+        }
+        if let Ok(mut idx) = self.index.lock() {
+            idx.remove_open_fd(digest);
+            idx.record_insert(*digest, expected_len as u64);
+        }
+        Ok(true)
+    }
+
     pub(crate) fn cached_bytes(&self) -> u64 {
         self.index.lock().map_or(0, |i| i.total_bytes)
+    }
+}
+
+struct HashingWriter {
+    inner: BufWriter<File>,
+    hasher: Sha256,
+    written: u64,
+}
+
+impl Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
     }
 }
 

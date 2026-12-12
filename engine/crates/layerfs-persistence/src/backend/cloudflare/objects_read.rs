@@ -1,0 +1,406 @@
+//! Parallel R2 pack/range read execution and `read_scoped_pack` helpers for [`CloudflareStorage`].
+use super::{CloudflareStorage, MAX_PARALLEL_R2, SPAN_FILL};
+use layerfs_storage::location::PackInfo;
+use layerfs_storage::policy::PACK_LIMIT;
+use layerfs_storage::port::{
+    AcquiredPackRead, GroupRead, GroupReadAnswer, PackRange, PackReadChoice, PackReadPlan,
+    PersistedPack, PersistenceError,
+};
+use std::cell::RefCell;
+
+pub(super) fn read_scoped_pack_impl(
+    storage: &CloudflareStorage,
+    id: i64,
+    plan: &mut dyn PackReadPlan,
+) -> Result<AcquiredPackRead, PersistenceError> {
+    if id <= 0 {
+        return Err(PersistenceError::Malformed);
+    }
+    let infos = storage.read_pack_infos(&[id])?;
+    let (info, directory) = infos.into_iter().next().ok_or(PersistenceError::Missing)?;
+    if let Some(handle) = storage.cache.get_handle(info.key.as_bytes(), info.length)? {
+        return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
+            if let Some(end) = offset.checked_add(dst.len()) {
+                if end <= directory.len() {
+                    dst.copy_from_slice(&directory[offset..end]);
+                    return Ok(());
+                }
+            }
+            if handle.read_exact_at(dst, offset as u64).is_ok() {
+                return Ok(());
+            }
+            storage.cache.invalidate_open_fd(info.key.as_bytes());
+            let slice = storage.fetch_pack_range_raw(info, offset, dst.len())?;
+            dst.copy_from_slice(&slice);
+            Ok(())
+        });
+    }
+    if info.length <= PACK_LIMIT {
+        let pack = storage.fetch_whole_pack(info)?;
+        let whole = pack.body();
+        return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
+            let end = offset.checked_add(dst.len()).ok_or(PersistenceError::Malformed)?;
+            let slice = whole.get(offset..end).ok_or(PersistenceError::Malformed)?;
+            dst.copy_from_slice(slice);
+            Ok(())
+        });
+    }
+
+    let preloaded: RefCell<Vec<(usize, Vec<u8>)>> = RefCell::new(Vec::new());
+    let mut preloader = PreloadPlan {
+        storage,
+        inner: plan,
+        preloaded: &preloaded,
+    };
+    let acquired = AcquiredPackRead::acquire(
+        info,
+        &mut preloader,
+        &mut |offset: usize, dst: &mut [u8]| {
+            if let Some(end) = offset.checked_add(dst.len()) {
+                if end <= directory.len() {
+                    dst.copy_from_slice(&directory[offset..end]);
+                    return Ok(());
+                }
+            }
+            if let Some(end) = offset.checked_add(dst.len()) {
+                let spans = preloaded.borrow();
+                if let Some((base, buf)) = spans
+                    .iter()
+                    .find(|(s, b)| offset >= *s && end <= *s + b.len())
+                {
+                    let rel = offset - *base;
+                    dst.copy_from_slice(&buf[rel..rel + dst.len()]);
+                    return Ok(());
+                }
+            }
+            let slice = storage.fetch_pack_range_raw(info, offset, dst.len())?;
+            dst.copy_from_slice(&slice);
+            Ok(())
+        },
+    )?;
+    if let AcquiredPackRead::Whole(ref pack) = acquired {
+        storage
+            .cache
+            .put_pack(info.key.as_bytes(), pack.body());
+    }
+    Ok(acquired)
+}
+
+struct PreloadPlan<'a> {
+    storage: &'a CloudflareStorage,
+    inner: &'a mut dyn PackReadPlan,
+    preloaded: &'a RefCell<Vec<(usize, Vec<u8>)>>,
+}
+
+impl PackReadPlan for PreloadPlan<'_> {
+    fn select(
+        &mut self,
+        info: PackInfo,
+        prefix: &[u8],
+    ) -> Result<PackReadChoice, PersistenceError> {
+        let choice = self.inner.select(info, prefix)?;
+        if let PackReadChoice::Ranges(ref ranges) = choice {
+            if ranges.len() > 1 {
+                if let Ok(spans) = coalesce_ranges(ranges, info.length, SPAN_FILL) {
+                    if let Ok(fetched) = fetch_pack_spans_parallel(self.storage, info, &spans) {
+                        *self.preloaded.borrow_mut() = fetched;
+                    }
+                }
+            }
+        }
+        Ok(choice)
+    }
+}
+
+fn fetch_pack_spans_parallel(
+    storage: &CloudflareStorage,
+    info: PackInfo,
+    spans: &[(usize, usize)],
+) -> Result<Vec<(usize, Vec<u8>)>, PersistenceError> {
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    if spans.len() == 1 {
+        let (start, end) = spans[0];
+        let bytes = storage.fetch_pack_range_raw(info, start, end - start)?;
+        return Ok(vec![(start, bytes)]);
+    }
+    let mut out = Vec::with_capacity(spans.len());
+    for chunk in spans.chunks(MAX_PARALLEL_R2) {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for &(start, end) in chunk {
+                let spawned = std::thread::Builder::new()
+                    .name("layerfs-cf-r2".to_owned())
+                    .spawn_scoped(scope, move || {
+                        storage
+                            .fetch_pack_range_raw(info, start, end - start)
+                            .map(|bytes| (start, bytes))
+                    })
+                    .map_err(|_| PersistenceError::BackendUnavailable)?;
+                handles.push(spawned);
+            }
+            for h in handles {
+                let item = h.join().map_err(|_| PersistenceError::Uncertain)??;
+                out.push(item);
+            }
+            Ok::<(), PersistenceError>(())
+        })?;
+    }
+    Ok(out)
+}
+
+pub(super) fn fetch_whole_packs_parallel(
+    storage: &CloudflareStorage,
+    misses: &[(usize, PackInfo)],
+) -> Result<Vec<(usize, PersistedPack)>, PersistenceError> {
+    if misses.len() == 1 {
+        let (idx, info) = misses[0];
+        return Ok(vec![(idx, storage.fetch_whole_pack(info)?)]);
+    }
+    let mut out = Vec::with_capacity(misses.len());
+    for chunk in misses.chunks(MAX_PARALLEL_R2) {
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (idx, info) in chunk {
+                let idx = *idx;
+                let info = *info;
+                let spawned = std::thread::Builder::new()
+                    .name("layerfs-cf-r2".to_owned())
+                    .spawn_scoped(scope, move || {
+                        storage.fetch_whole_pack(info).map(|p| (idx, p))
+                    })
+                    .map_err(|_| PersistenceError::BackendUnavailable)?;
+                handles.push(spawned);
+            }
+            for h in handles {
+                let item = h.join().map_err(|_| PersistenceError::Uncertain)??;
+                out.push(item);
+            }
+            Ok::<(), PersistenceError>(())
+        })?;
+    }
+    Ok(out)
+}
+
+enum FetchJob {
+    Whole {
+        task_pos: usize,
+        pack: PackInfo,
+    },
+    WholeForRanges {
+        task_pos: usize,
+        pack: PackInfo,
+    },
+    Span {
+        task_pos: usize,
+        start: usize,
+        len: usize,
+        pack: PackInfo,
+    },
+}
+
+enum JobOutput {
+    Whole(usize, Result<PersistedPack, PersistenceError>),
+    WholeForRanges(usize, Result<PersistedPack, PersistenceError>),
+    Span(usize, usize, Result<Vec<u8>, PersistenceError>),
+}
+
+pub(super) fn fetch_group_reads_parallel(
+    storage: &CloudflareStorage,
+    tasks: &[(usize, GroupRead)],
+) -> Result<Vec<(usize, Result<GroupReadAnswer, PersistenceError>)>, PersistenceError> {
+    let mut task_answers: Vec<Option<Result<GroupReadAnswer, PersistenceError>>> =
+        (0..tasks.len()).map(|_| None).collect();
+    let mut task_spans: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); tasks.len()];
+    let mut expected_spans: Vec<usize> = vec![0; tasks.len()];
+    let mut jobs: Vec<FetchJob> = Vec::with_capacity(tasks.len());
+
+    for (task_pos, (_, read)) in tasks.iter().enumerate() {
+        if read.ranges.is_empty() {
+            jobs.push(FetchJob::Whole {
+                task_pos,
+                pack: read.pack,
+            });
+            continue;
+        }
+        let spans = match coalesce_ranges(&read.ranges, read.pack.length, SPAN_FILL) {
+            Ok(s) => s,
+            Err(e) => {
+                task_answers[task_pos] = Some(Err(e));
+                continue;
+            }
+        };
+        let span_bytes: usize = spans.iter().map(|(s, e)| e - s).sum();
+        let whole_efficient = (spans.len() == 1 && spans[0] == (0, read.pack.length))
+            || (read.pack.length <= PACK_LIMIT
+                && spans.len() > 2
+                && span_bytes >= read.pack.length / 2);
+        if whole_efficient {
+            jobs.push(FetchJob::WholeForRanges {
+                task_pos,
+                pack: read.pack,
+            });
+        } else {
+            expected_spans[task_pos] = spans.len();
+            for (start, end) in spans {
+                jobs.push(FetchJob::Span {
+                    task_pos,
+                    start,
+                    len: end - start,
+                    pack: read.pack,
+                });
+            }
+        }
+    }
+
+    let mut job_outputs = Vec::with_capacity(jobs.len());
+    if jobs.len() == 1 {
+        job_outputs.push(run_fetch_job(storage, &jobs[0]));
+    } else if !jobs.is_empty() {
+        for chunk in jobs.chunks(MAX_PARALLEL_R2) {
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunk.len());
+                for job in chunk {
+                    let spawned = std::thread::Builder::new()
+                        .name("layerfs-cf-r2".to_owned())
+                        .spawn_scoped(scope, move || run_fetch_job(storage, job))
+                        .map_err(|_| PersistenceError::BackendUnavailable)?;
+                    handles.push(spawned);
+                }
+                for h in handles {
+                    let out = h.join().map_err(|_| PersistenceError::Uncertain)?;
+                    job_outputs.push(out);
+                }
+                Ok::<(), PersistenceError>(())
+            })?;
+        }
+    }
+
+    for out in job_outputs {
+        match out {
+            JobOutput::Whole(task_pos, res) => {
+                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
+                    &res
+                {
+                    return Err(err.clone());
+                }
+                task_answers[task_pos] = Some(res.map(GroupReadAnswer::Whole));
+            }
+            JobOutput::WholeForRanges(task_pos, res) => {
+                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
+                    &res
+                {
+                    return Err(err.clone());
+                }
+                let ranges = &tasks[task_pos].1.ranges;
+                task_answers[task_pos] = Some(res.and_then(|pack| {
+                    let mut slices = Vec::with_capacity(ranges.len());
+                    for r in ranges {
+                        let slice = pack
+                            .body()
+                            .get(r.offset..r.offset + r.length)
+                            .ok_or(PersistenceError::Malformed)?;
+                        slices.push(slice.to_vec());
+                    }
+                    Ok(GroupReadAnswer::Ranges(slices))
+                }));
+            }
+            JobOutput::Span(task_pos, start, res) => {
+                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
+                    &res
+                {
+                    return Err(err.clone());
+                }
+                match res {
+                    Ok(bytes) => task_spans[task_pos].push((start, bytes)),
+                    Err(e) => {
+                        if task_answers[task_pos].is_none() {
+                            task_answers[task_pos] = Some(Err(e));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut final_out = Vec::with_capacity(tasks.len());
+    for (task_pos, (orig_idx, read)) in tasks.iter().enumerate() {
+        if let Some(ans) = task_answers[task_pos].take() {
+            final_out.push((*orig_idx, ans));
+            continue;
+        }
+        let fetched = &task_spans[task_pos];
+        if fetched.len() != expected_spans[task_pos] {
+            final_out.push((*orig_idx, Err(PersistenceError::Missing)));
+            continue;
+        }
+        let mut slices = Vec::with_capacity(read.ranges.len());
+        let mut err = None;
+        for r in &read.ranges {
+            let Some((base, buf)) = fetched
+                .iter()
+                .find(|(s, b)| r.offset >= *s && r.offset + r.length <= *s + b.len())
+            else {
+                err = Some(PersistenceError::Malformed);
+                break;
+            };
+            let rel = r.offset - *base;
+            slices.push(buf[rel..rel + r.length].to_vec());
+        }
+        let ans = match err {
+            Some(e) => Err(e),
+            None => Ok(GroupReadAnswer::Ranges(slices)),
+        };
+        final_out.push((*orig_idx, ans));
+    }
+    Ok(final_out)
+}
+
+fn run_fetch_job(storage: &CloudflareStorage, job: &FetchJob) -> JobOutput {
+    match job {
+        FetchJob::Whole { task_pos, pack } => {
+            JobOutput::Whole(*task_pos, storage.fetch_whole_pack(*pack))
+        }
+        FetchJob::WholeForRanges { task_pos, pack } => {
+            JobOutput::WholeForRanges(*task_pos, storage.fetch_whole_pack(*pack))
+        }
+        FetchJob::Span {
+            task_pos,
+            start,
+            len,
+            pack,
+        } => JobOutput::Span(
+            *task_pos,
+            *start,
+            storage.fetch_pack_range_raw(*pack, *start, *len),
+        ),
+    }
+}
+
+fn coalesce_ranges(
+    ranges: &[PackRange],
+    pack_len: usize,
+    fill: usize,
+) -> Result<Vec<(usize, usize)>, PersistenceError> {
+    let mut sorted: Vec<(usize, usize)> = ranges
+        .iter()
+        .map(|r| {
+            let end = r.offset.checked_add(r.length).filter(|e| *e <= pack_len)?;
+            Some((r.offset, end))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(PersistenceError::Malformed)?;
+    sorted.sort_unstable();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in sorted {
+        if let Some(last) = spans.last_mut() {
+            if start <= last.1.saturating_add(fill) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        spans.push((start, end));
+    }
+    Ok(spans)
+}

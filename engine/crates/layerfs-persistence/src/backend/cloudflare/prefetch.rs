@@ -1,12 +1,23 @@
 //! Background closure prefetcher (`layerfs-cf-prefetch`) warming local pack
 //! cache from R2 without blocking mount or read calls.
 use super::local_catalog::LocalCatalog;
+use super::objects::s3_to_persistence;
 use super::pack_cache::PackCache;
 use crate::backend::sqlite::session::rows;
-use crate::s3::S3Client;
+use crate::s3::{S3Client, TransferObserver};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+
+const MAX_PREFETCH_PARALLEL: usize = 16;
+
+struct CancelObserver<'a>(&'a AtomicBool);
+
+impl TransferObserver for CancelObserver<'_> {
+    fn stopped(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct PrefetchHandle {
@@ -70,14 +81,24 @@ fn run_prefetch(
         return;
     }
 
-    // Fetch missing packs in small parallel waves while respecting cache budget.
-    for chunk in missing.chunks(4) {
+    // Fetch missing packs in parallel waves while streaming straight into PackCache temp files.
+    for chunk in missing.chunks(MAX_PREFETCH_PARALLEL) {
         if cancel.load(Ordering::Acquire) {
             return;
         }
         let (budget, avail) = cache.effective_budget_bytes();
         if avail < 128 * 1024 * 1024 || cache.cached_bytes() >= budget {
             return;
+        }
+        let observer = CancelObserver(cancel);
+        if chunk.len() == 1 {
+            let (digest, expected) = chunk[0];
+            let key = format!("packs/{}", super::codec::hex_encode(&digest));
+            let _ = cache.put_pack_streaming(&digest, expected, |out| {
+                r2.download_file_observed(&key, None, out, Some(&observer))
+                    .map_err(s3_to_persistence)
+            });
+            continue;
         }
         std::thread::scope(|scope| {
             for (digest, len) in chunk {
@@ -87,17 +108,17 @@ fn run_prefetch(
                 let key = format!("packs/{}", super::codec::hex_encode(digest));
                 let expected = *len;
                 let d = *digest;
+                let obs = &observer;
                 let _ = std::thread::Builder::new()
                     .name("layerfs-cf-prefetch-w".to_owned())
                     .spawn_scoped(scope, move || {
                         if cancel.load(Ordering::Acquire) {
                             return;
                         }
-                        if let Ok(bytes) = r2.get_bytes(&key, None) {
-                            if bytes.len() == expected {
-                                cache.put_pack(&d, &bytes);
-                            }
-                        }
+                        let _ = cache.put_pack_streaming(&d, expected, |out| {
+                            r2.download_file_observed(&key, None, out, Some(obs))
+                                .map_err(s3_to_persistence)
+                        });
                     });
             }
         });

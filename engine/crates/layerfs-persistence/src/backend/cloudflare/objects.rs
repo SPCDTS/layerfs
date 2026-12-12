@@ -1,5 +1,7 @@
 //! `CloudflareStorage` implementing [`PackPersistence`] over local
 //! `catalog.sqlite`, local NVMe `PackCache`, R2 `S3Client`, and DO `/v1/{reserve,publish}`.
+#[path = "objects_read.rs"]
+mod objects_read;
 use super::client::{parse_change_entries, DoClient, DoError};
 use super::codec::{hex_encode, JsonValue};
 use super::lease::LeaseHandle;
@@ -25,17 +27,16 @@ use layerfs_storage::policy::{
     TRANSACTION_CANONICAL_BYTES_LIMIT,
 };
 use layerfs_storage::port::{
-    AcquiredPackRead, GroupRead, GroupReadAnswer, PackRange, PackReadPlan, PackPersistence,
-    PersistedPack, PersistedPackRead, Publication, Published, PublishedPack, PersistenceError,
-    Reserve, Reserved,
+    AcquiredPackRead, GroupRead, GroupReadAnswer, PackReadPlan, PackPersistence, PersistedPack,
+    PersistedPackRead, Publication, Published, PublishedPack, PersistenceError, Reserve, Reserved,
 };
 use layerfs_storage::StoragePolicy;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-const SPAN_FILL: usize = 8 * 1024;
-const MAX_PARALLEL_R2: usize = 32;
+pub(super) const SPAN_FILL: usize = 8 * 1024;
+pub(super) const MAX_PARALLEL_R2: usize = 32;
 
 /// Application-owned bounded physical persistence over a Cloudflare Store
 /// (Durable Object catalog + R2 pack storage + local NVMe cache).
@@ -148,13 +149,19 @@ impl CloudflareStorage {
         }
         let key = pack_r2_key(&info);
         self.r2_ops.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.r2.get_bytes(&key, None).map_err(s3_to_persistence)?;
+        let mut bytes = Vec::with_capacity(info.length);
+        self.r2
+            .download_file(&key, None, &mut bytes)
+            .map_err(s3_to_persistence)?;
+        if bytes.len() != info.length {
+            return Err(PersistenceError::Malformed);
+        }
         let pack = PersistedPack::authenticate(info, bytes)?;
         self.cache.put_pack(info.key.as_bytes(), pack.body());
         Ok(pack)
     }
 
-    fn fetch_pack_range_raw(
+    pub(super) fn fetch_pack_range_raw(
         &self,
         info: PackInfo,
         offset: usize,
@@ -285,7 +292,7 @@ impl PackPersistence for CloudflareStorage {
             }
         }
         if !misses.is_empty() {
-            let fetched = fetch_whole_packs_parallel(self, &misses)?;
+            let fetched = objects_read::fetch_whole_packs_parallel(self, &misses)?;
             for (idx, pack) in fetched {
                 results[idx] = Some(pack);
             }
@@ -358,7 +365,7 @@ impl PackPersistence for CloudflareStorage {
         }
 
         if !tasks.is_empty() {
-            let fetched = fetch_group_reads_parallel(self, &tasks)?;
+            let fetched = objects_read::fetch_group_reads_parallel(self, &tasks)?;
             for (idx, res) in fetched {
                 answers[idx] = Some(res);
             }
@@ -394,47 +401,7 @@ impl PackPersistence for CloudflareStorage {
         id: i64,
         plan: &mut dyn PackReadPlan,
     ) -> Result<AcquiredPackRead, PersistenceError> {
-        if id <= 0 {
-            return Err(PersistenceError::Malformed);
-        }
-        let infos = self.read_pack_infos(&[id])?;
-        let (info, directory) = infos.into_iter().next().ok_or(PersistenceError::Missing)?;
-        if let Some(handle) = self.cache.get_handle(info.key.as_bytes(), info.length)? {
-            return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
-                if let Some(end) = offset.checked_add(dst.len()) {
-                    if end <= directory.len() {
-                        dst.copy_from_slice(&directory[offset..end]);
-                        return Ok(());
-                    }
-                }
-                if handle.read_exact_at(dst, offset as u64).is_ok() {
-                    return Ok(());
-                }
-                self.cache.invalidate_open_fd(info.key.as_bytes());
-                let slice = self.fetch_pack_range_raw(info, offset, dst.len())?;
-                dst.copy_from_slice(&slice);
-                Ok(())
-            });
-        }
-        if info.length <= PACK_LIMIT {
-            let pack = self.fetch_whole_pack(info)?;
-            let whole = pack.body();
-            return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
-                let end = offset.checked_add(dst.len()).ok_or(PersistenceError::Malformed)?;
-                let slice = whole.get(offset..end).ok_or(PersistenceError::Malformed)?;
-                dst.copy_from_slice(slice);
-                Ok(())
-            });
-        }
-        AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
-            if offset == 0 && dst.len() <= directory.len() {
-                dst.copy_from_slice(&directory[..dst.len()]);
-                return Ok(());
-            }
-            let slice = self.fetch_pack_range_raw(info, offset, dst.len())?;
-            dst.copy_from_slice(&slice);
-            Ok(())
-        })
+        objects_read::read_scoped_pack_impl(self, id, plan)
     }
 
     fn inode_values(
@@ -609,24 +576,44 @@ pub(crate) fn upload_packs_parallel(
     if packs.is_empty() {
         return Ok(());
     }
-    for pack in packs {
-        storage
-            .cache
-            .put_pack(pack.info().key.as_bytes(), pack.body());
+    if packs.len() == 1 {
+        let pack = &packs[0];
+        let key = pack_r2_key(&pack.info());
+        let body = pack.body().as_slice();
+        let r2 = &storage.r2;
+        let r2_ops = &storage.r2_ops;
+        return std::thread::scope(|scope| {
+            let spawned = std::thread::Builder::new()
+                .name("layerfs-cf-r2".to_owned())
+                .spawn_scoped(scope, move || {
+                    r2_ops.fetch_add(1, Ordering::Relaxed);
+                    r2.put_bytes(&key, body).map_err(s3_to_persistence)
+                })
+                .map_err(|_| PersistenceError::BackendUnavailable)?;
+            storage
+                .cache
+                .put_pack(pack.info().key.as_bytes(), pack.body());
+            let res = spawned.join().map_err(|_| PersistenceError::Uncertain)?;
+            res
+        });
     }
     for chunk in packs.chunks(MAX_PARALLEL_R2) {
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk.len());
             for pack in chunk {
                 let key = pack_r2_key(&pack.info());
+                let digest = *pack.info().key.as_bytes();
                 let body = pack.body().as_slice();
                 let r2 = &storage.r2;
+                let cache = &storage.cache;
                 let r2_ops = &storage.r2_ops;
                 let spawned = std::thread::Builder::new()
                     .name("layerfs-cf-r2".to_owned())
                     .spawn_scoped(scope, move || {
                         r2_ops.fetch_add(1, Ordering::Relaxed);
-                        r2.put_bytes(&key, body).map_err(s3_to_persistence)
+                        r2.put_bytes(&key, body).map_err(s3_to_persistence)?;
+                        cache.put_pack(&digest, body);
+                        Ok::<(), PersistenceError>(())
                     })
                     .map_err(|_| PersistenceError::BackendUnavailable)?;
                 handles.push(spawned);
@@ -643,137 +630,6 @@ pub(crate) fn upload_packs_parallel(
 
 fn pack_r2_key(info: &PackInfo) -> String {
     format!("packs/{}", hex_encode(info.key.as_bytes()))
-}
-
-fn fetch_whole_packs_parallel(
-    storage: &CloudflareStorage,
-    misses: &[(usize, PackInfo)],
-) -> Result<Vec<(usize, PersistedPack)>, PersistenceError> {
-    let mut out = Vec::with_capacity(misses.len());
-    for chunk in misses.chunks(MAX_PARALLEL_R2) {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunk.len());
-            for (idx, info) in chunk {
-                let idx = *idx;
-                let info = *info;
-                let spawned = std::thread::Builder::new()
-                    .name("layerfs-cf-r2".to_owned())
-                    .spawn_scoped(scope, move || {
-                        storage.fetch_whole_pack(info).map(|p| (idx, p))
-                    })
-                    .map_err(|_| PersistenceError::BackendUnavailable)?;
-                handles.push(spawned);
-            }
-            for h in handles {
-                let item = h.join().map_err(|_| PersistenceError::Uncertain)??;
-                out.push(item);
-            }
-            Ok::<(), PersistenceError>(())
-        })?;
-    }
-    Ok(out)
-}
-
-fn fetch_group_reads_parallel(
-    storage: &CloudflareStorage,
-    tasks: &[(usize, GroupRead)],
-) -> Result<Vec<(usize, Result<GroupReadAnswer, PersistenceError>)>, PersistenceError> {
-    let mut out = Vec::with_capacity(tasks.len());
-    for chunk in tasks.chunks(MAX_PARALLEL_R2) {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunk.len());
-            for (idx, read) in chunk {
-                let idx = *idx;
-                let spawned = std::thread::Builder::new()
-                    .name("layerfs-cf-r2".to_owned())
-                    .spawn_scoped(scope, move || (idx, fetch_one_group_read(storage, read)))
-                    .map_err(|_| PersistenceError::BackendUnavailable)?;
-                handles.push(spawned);
-            }
-            for h in handles {
-                let (idx, res) = h.join().map_err(|_| PersistenceError::Uncertain)?;
-                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
-                    &res
-                {
-                    return Err(err.clone());
-                }
-                out.push((idx, res));
-            }
-            Ok::<(), PersistenceError>(())
-        })?;
-    }
-    Ok(out)
-}
-
-fn fetch_one_group_read(
-    storage: &CloudflareStorage,
-    read: &GroupRead,
-) -> Result<GroupReadAnswer, PersistenceError> {
-    if read.ranges.is_empty() {
-        return storage
-            .fetch_whole_pack(read.pack)
-            .map(GroupReadAnswer::Whole);
-    }
-    let spans = coalesce_ranges(&read.ranges, read.pack.length, SPAN_FILL)?;
-    if spans.len() == 1 && spans[0] == (0, read.pack.length) {
-        let pack = storage.fetch_whole_pack(read.pack)?;
-        let mut slices = Vec::with_capacity(read.ranges.len());
-        for r in &read.ranges {
-            let slice = pack
-                .body()
-                .get(r.offset..r.offset + r.length)
-                .ok_or(PersistenceError::Malformed)?;
-            slices.push(slice.to_vec());
-        }
-        return Ok(GroupReadAnswer::Ranges(slices));
-    }
-
-    let mut fetched: Vec<(usize, Vec<u8>)> = Vec::with_capacity(spans.len());
-    for (start, end) in &spans {
-        let len = end - start;
-        let bytes = storage.fetch_pack_range_raw(read.pack, *start, len)?;
-        fetched.push((*start, bytes));
-    }
-
-    let mut slices = Vec::with_capacity(read.ranges.len());
-    for r in &read.ranges {
-        let Some((base, buf)) = fetched
-            .iter()
-            .find(|(s, b)| r.offset >= *s && r.offset + r.length <= *s + b.len())
-        else {
-            return Err(PersistenceError::Malformed);
-        };
-        let rel = r.offset - *base;
-        slices.push(buf[rel..rel + r.length].to_vec());
-    }
-    Ok(GroupReadAnswer::Ranges(slices))
-}
-
-fn coalesce_ranges(
-    ranges: &[PackRange],
-    pack_len: usize,
-    fill: usize,
-) -> Result<Vec<(usize, usize)>, PersistenceError> {
-    let mut sorted: Vec<(usize, usize)> = ranges
-        .iter()
-        .map(|r| {
-            let end = r.offset.checked_add(r.length).filter(|e| *e <= pack_len)?;
-            Some((r.offset, end))
-        })
-        .collect::<Option<Vec<_>>>()
-        .ok_or(PersistenceError::Malformed)?;
-    sorted.sort_unstable();
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in sorted {
-        if let Some(last) = spans.last_mut() {
-            if start <= last.1.saturating_add(fill) {
-                last.1 = last.1.max(end);
-                continue;
-            }
-        }
-        spans.push((start, end));
-    }
-    Ok(spans)
 }
 
 pub(crate) fn s3_to_persistence(err: RemoteError) -> PersistenceError {
