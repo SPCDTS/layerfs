@@ -796,6 +796,9 @@ fn perf_cold_r2_singleton_and_multi_range_reads() {
         assert_eq!(slices[1].as_slice(), &body[ranges[3].offset..ranges[3].offset + ranges[3].length]);
     }
 
+    assert_eq!(g1 - g0, 1, "singleton > PACK_LIMIT must take 1 R2 GET using cached directory");
+    assert_eq!(rg1 - rg0, 1, "singleton > PACK_LIMIT must take 1 range GET");
+    assert_eq!(g2 - g1, 0, "rewarm read of singleton > PACK_LIMIT must hit PackCache");
     eprintln!(
         "[perf cold 15ms RTT] singleton_gets={} (range_gets={}) singleton_ms={singleton_ms:?} singleton_rewarm_gets={} multi_range_gets={} multi_range_ms={multi_ms:?} 16pack_group_gets={} 16pack_group_ms={grp_ms:?}",
         g1 - g0,
@@ -929,6 +932,12 @@ fn perf_s3_client_32_way_keepalive_wave() {
     let a1 = srv.state.lock().unwrap().r2_accepts;
     run_wave();
     let a2 = srv.state.lock().unwrap().r2_accepts;
+    assert!(DEFAULT_MAX_KEPT >= 32, "DEFAULT_MAX_KEPT must cover MAX_PARALLEL_R2 (32)");
+    assert_eq!(
+        a2 - a1,
+        0,
+        "second 32-way wave must reuse all kept sockets with 0 new TCP accepts"
+    );
     eprintln!(
         "[perf s3 32-way wave DEFAULT_MAX_KEPT={DEFAULT_MAX_KEPT}] wave1_accepts={} wave2_accepts={}",
         a1 - a0,
