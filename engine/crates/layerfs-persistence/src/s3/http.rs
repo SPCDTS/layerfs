@@ -30,6 +30,8 @@ const HEADER_LIMIT: usize = 16 * 1024;
 /// Largest reply body read into memory (error and XML replies).
 pub(crate) const SMALL_BODY: u64 = 4 * 1024 * 1024;
 const BUFFER: usize = 256 * 1024;
+const STREAM_READ_BUFFER: usize = 64 * 1024;
+const SMALL_READ_BUFFER: usize = 16 * 1024;
 
 /// A request body.
 pub(crate) enum Body<'a> {
@@ -81,6 +83,7 @@ enum Framing {
 /// Opens a new connection to the endpoint; nothing is sent yet.
 fn connect(
     config: &S3Config,
+    kept: &Kept,
     resolver: Option<DiagnosticResolver>,
     host: &str,
     port: u16,
@@ -139,7 +142,12 @@ fn connect(
         socket.set_write_timeout(Some(config.io_timeout))
     };
     configure(&socket).map_err(unavailable)?;
-    Connection::open(socket, host, tls).map_err(RemoteError::Unavailable)
+    let connector = if tls {
+        Some(kept.tls_connector().map_err(RemoteError::Unavailable)?)
+    } else {
+        None
+    };
+    Connection::open(socket, host, tls, connector).map_err(RemoteError::Unavailable)
 }
 
 /// Sends one request, on a connection `kept` holds or a new one, and reads
@@ -173,16 +181,27 @@ pub(crate) fn exchange(
             ),
         ),
         None => (
-            connect(config, resolver, &endpoint.host, endpoint.port, endpoint.tls)?,
+            connect(
+                config,
+                kept,
+                resolver,
+                &endpoint.host,
+                endpoint.port,
+                endpoint.tls,
+            )?,
             format!("{method} {path}"),
         ),
     };
     let uncertain = |why: String| RemoteError::Uncertain(format!("{what}: {why}"));
-    let mut head = format!("{method} {target} HTTP/1.1\r\n");
-    for (name, value) in headers {
-        head.push_str(&format!("{name}: {value}\r\n"));
+    let mut head = String::with_capacity(256 + headers.len() * 48);
+    {
+        use std::fmt::Write as _;
+        let _ = write!(head, "{method} {target} HTTP/1.1\r\n");
+        for (name, value) in headers {
+            let _ = write!(head, "{name}: {value}\r\n");
+        }
+        let _ = write!(head, "content-length: {}\r\n\r\n", body.length());
     }
-    head.push_str(&format!("content-length: {}\r\n\r\n", body.length()));
     let writer = &mut connection;
     check_stop(observer)?;
     writer
@@ -254,7 +273,12 @@ pub(crate) fn exchange(
     writer
         .flush()
         .map_err(|e| uncertain(format!("send: {e}")))?;
-    let mut reader = BufReader::with_capacity(BUFFER, &mut connection);
+    let read_cap = if sink.is_some() {
+        STREAM_READ_BUFFER
+    } else {
+        SMALL_READ_BUFFER
+    };
+    let mut reader = BufReader::with_capacity(read_cap, &mut connection);
     let (version, status, headers) = read_head(&mut reader).map_err(uncertain)?;
     let framing = if method == "HEAD" || status == 204 || status == 304 {
         Framing::None

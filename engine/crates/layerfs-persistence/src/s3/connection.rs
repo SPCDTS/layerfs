@@ -17,7 +17,7 @@
 //! outcome, as on a new connection: it is never sent again on another.
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long an idle connection may wait for its client's next request.
@@ -34,7 +34,13 @@ pub(crate) enum Connection {
 impl Connection {
     /// Wraps `socket` in TLS for `host` when `tls`; the handshake checks the
     /// certificate against the system's roots and `host`.
-    pub(crate) fn open(socket: TcpStream, host: &str, tls: bool) -> Result<Self, String> {
+    pub(crate) fn open(
+        socket: TcpStream,
+        host: &str,
+        tls: bool,
+        connector: Option<&native_tls::TlsConnector>,
+    ) -> Result<Self, String> {
+        let _ = socket.set_nodelay(true);
         let socket = TimedSocket {
             read_timeout: socket
                 .read_timeout()
@@ -52,7 +58,14 @@ impl Connection {
         if !tls {
             return Ok(Self::Plain(socket));
         }
-        let connector = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
+        let owned;
+        let connector = match connector {
+            Some(c) => c,
+            None => {
+                owned = native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}"))?;
+                &owned
+            }
+        };
         let stream = connector
             .connect(host, socket)
             .map_err(|e| format!("TLS handshake with {host}: {e}"))?;
@@ -115,10 +128,11 @@ impl Write for Connection {
     }
 }
 
-/// A client's idle connections, newest last.
+/// A client's idle connections, newest last, plus a cached TLS connector.
 pub(crate) struct Kept {
     idle: Mutex<Vec<(Connection, Instant)>>,
     max_kept: usize,
+    tls_connector: OnceLock<Result<native_tls::TlsConnector, String>>,
 }
 
 impl std::fmt::Debug for Kept {
@@ -132,7 +146,15 @@ impl Kept {
         Self {
             idle: Mutex::new(Vec::new()),
             max_kept,
+            tls_connector: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn tls_connector(&self) -> Result<&native_tls::TlsConnector, String> {
+        self.tls_connector
+            .get_or_init(|| native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}")))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// The newest idle connection that is recent and quiet, with how long

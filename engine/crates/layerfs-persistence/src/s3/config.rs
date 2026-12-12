@@ -3,8 +3,9 @@ use super::multipart;
 use super::types::{check_name, Credentials, Limits, RemoteError};
 use std::time::Duration;
 
-/// Default maximum idle keep-alive connections retained per client.
-pub const DEFAULT_MAX_KEPT: usize = 4;
+/// Default maximum idle keep-alive connections retained per client,
+/// aligned with `MAX_PARALLEL_R2` (32).
+pub const DEFAULT_MAX_KEPT: usize = 32;
 
 /// Parsed endpoint details: host, port, `Host` header, optional base path, TLS flag.
 pub(crate) struct Endpoint {

@@ -74,12 +74,15 @@ fn timestamp() -> Result<String, RemoteError> {
 
 /// RFC 3986 encoding of everything but unreserved characters.
 pub(crate) fn encode(text: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     out
@@ -114,12 +117,13 @@ pub(crate) fn authorize(
     headers.insert("host".to_owned(), endpoint.host_header);
     headers.insert("x-amz-content-sha256".to_owned(), hex(payload));
     headers.insert("x-amz-date".to_owned(), stamp.clone());
-    let canonical = headers
-        .iter()
-        .fold(String::new(), |mut text, (name, value)| {
-            text.push_str(&format!("{name}:{}\n", value.trim()));
-            text
-        });
+    let mut canonical = String::with_capacity(headers.len() * 48);
+    for (name, value) in headers.iter() {
+        canonical.push_str(name);
+        canonical.push(':');
+        canonical.push_str(value.trim());
+        canonical.push('\n');
+    }
     let names = headers.keys().cloned().collect::<Vec<_>>().join(";");
     let scope = format!("{date}/{}/s3/aws4_request", config.region);
     let request = format!(
