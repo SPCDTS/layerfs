@@ -16,6 +16,7 @@ import {
 import {
   asRecord,
   BindingHintBlockInput,
+  bytesEqual,
   bytesToB64,
   bytesToHex,
   ChangeEntry,
@@ -145,8 +146,8 @@ export function runFusedCommit(
   const expectedNode = expectedHead ?? expectedBase;
   if (
     secondParent !== null ||
-    bytesToHex(candidateRoot) === bytesToHex(expectedRoot) ||
-    (requiredHead !== null && bytesToHex(requiredHead) !== bytesToHex(expectedNode))
+    bytesEqual(candidateRoot, expectedRoot) ||
+    (requiredHead !== null && !bytesEqual(requiredHead, expectedNode))
   ) {
     return {
       status: 409,
@@ -271,8 +272,8 @@ export function runFusedCommit(
       const baseRoot = toBytes(b.base_root_id);
 
       if (
-        bytesToHex(toBytes(b.profile_id)) !== bytesToHex(profile) ||
-        bytesToHex(toBytes(b.scope_id)) !== bytesToHex(scope)
+        !bytesEqual(toBytes(b.profile_id), profile) ||
+        !bytesEqual(toBytes(b.scope_id), scope)
       ) {
         return {
           status: 409,
@@ -286,17 +287,17 @@ export function runFusedCommit(
         };
       }
 
-      const baseMatches = bytesToHex(actualBase) === bytesToHex(expectedBase);
+      const baseMatches = bytesEqual(actualBase, expectedBase);
       const headMatches =
         (actualHead === null && expectedHead === null) ||
         (actualHead !== null &&
           expectedHead !== null &&
-          bytesToHex(actualHead) === bytesToHex(expectedHead));
+          bytesEqual(actualHead, expectedHead));
       const moved = !baseMatches || !headMatches;
       const answered = actualHead ?? actualBase;
       const refused =
         (moved && (!force || !baseMatches)) ||
-        (requiredHead !== null && bytesToHex(requiredHead) !== bytesToHex(answered));
+        (requiredHead !== null && !bytesEqual(requiredHead, answered));
 
       if (refused) {
         return {
@@ -318,7 +319,7 @@ export function runFusedCommit(
         if (head === null) {
           return baseRoot;
         }
-        if (actualHead !== null && bytesToHex(head) === bytesToHex(actualHead)) {
+        if (actualHead !== null && bytesEqual(head, actualHead)) {
           if (!b.head_root_id) {
             throw new StoreHttpError(500, "integrity", "Branch head Commit missing");
           }
@@ -334,15 +335,15 @@ export function runFusedCommit(
           throw new StoreHttpError(409, "integrity", "expected_head commit missing");
         }
         if (
-          bytesToHex(toBytes(rows[0].layer_stack_id)) !== bytesToHex(stackId) ||
-          bytesToHex(toBytes(rows[0].base_layer_id)) !== bytesToHex(actualBase)
+          !bytesEqual(toBytes(rows[0].layer_stack_id), stackId) ||
+          !bytesEqual(toBytes(rows[0].base_layer_id), actualBase)
         ) {
           throw new StoreHttpError(409, "integrity", "expected_head ownership mismatch");
         }
         return toBytes(rows[0].root_id);
       };
 
-      if (bytesToHex(rootOfHead(expectedHead)) !== bytesToHex(expectedRoot)) {
+      if (!bytesEqual(rootOfHead(expectedHead), expectedRoot)) {
         return {
           status: 409,
           body: {
@@ -356,7 +357,7 @@ export function runFusedCommit(
       }
 
       const currentRoot = rootOfHead(actualHead);
-      if (bytesToHex(candidateRoot) === bytesToHex(currentRoot)) {
+      if (bytesEqual(candidateRoot, currentRoot)) {
         return {
           status: 200,
           body: {
@@ -435,7 +436,7 @@ export function runFusedCommit(
         caller: meta.caller,
       });
 
-      if (clientCommitId && bytesToHex(clientCommitId) !== bytesToHex(commitId)) {
+      if (clientCommitId && !bytesEqual(clientCommitId, commitId)) {
         throw new StoreHttpError(400, "integrity", "commit_id does not match derived CommitId");
       }
 

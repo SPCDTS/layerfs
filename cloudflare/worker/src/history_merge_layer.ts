@@ -21,6 +21,7 @@ import {
 } from "./lineage";
 import {
   asRecord,
+  bytesEqual,
   bytesToHex,
   optionalHexBytes,
   requireHexBytes,
@@ -70,7 +71,7 @@ export function handleAddLayerOp(
   if (bRows.length === 0) {
     throw new StoreHttpError(404, "missing_branch", "Branch not found");
   }
-  if (bytesToHex(toBytes(bRows[0].layer_stack_id)) !== bytesToHex(stack)) {
+  if (!bytesEqual(toBytes(bRows[0].layer_stack_id), stack)) {
     throw new StoreHttpError(409, "integrity", "Branch ownership mismatch");
   }
 
@@ -83,7 +84,7 @@ export function handleAddLayerOp(
   if (cRows.length === 0) {
     throw new StoreHttpError(404, "missing_commit", "Commit not found");
   }
-  if (bytesToHex(toBytes(cRows[0].layer_stack_id)) !== bytesToHex(stack)) {
+  if (!bytesEqual(toBytes(cRows[0].layer_stack_id), stack)) {
     throw new StoreHttpError(409, "integrity", "Commit ownership mismatch");
   }
 
@@ -107,7 +108,7 @@ export function handleAddLayerOp(
   const actualBranchBase = toBytes(bRows[0].base_layer_id);
   const actualBranchHead = toOptBytes(bRows[0].head_commit_id);
   const held = actualBranchHead !== null && isAncestor(sql, commitId, actualBranchHead);
-  if (!held || bytesToHex(actualBranchBase) !== bytesToHex(expectedBranchBase)) {
+  if (!held || !bytesEqual(actualBranchBase, expectedBranchBase)) {
     throw new StoreHttpError(409, "head_moved", "Branch head moved", {
       expected_head: bytesToHex(commitId),
       actual_head: actualBranchHead ? bytesToHex(actualBranchHead) : null,
@@ -115,13 +116,13 @@ export function handleAddLayerOp(
       actual_base: bytesToHex(actualBranchBase),
     });
   }
-  if (bytesToHex(toBytes(cRows[0].base_layer_id)) !== bytesToHex(actualBranchBase)) {
+  if (!bytesEqual(toBytes(cRows[0].base_layer_id), actualBranchBase)) {
     throw new StoreHttpError(409, "base_mismatch", "Commit base mismatches Branch base", {
       commit_base: bytesToHex(toBytes(cRows[0].base_layer_id)),
       branch_base: bytesToHex(actualBranchBase),
     });
   }
-  if (bytesToHex(stackHead) !== bytesToHex(expectedStackHead)) {
+  if (!bytesEqual(stackHead, expectedStackHead)) {
     throw new StoreHttpError(409, "stack_moved", "LayerStack head moved", {
       expected: bytesToHex(expectedStackHead),
       actual: bytesToHex(stackHead),
@@ -132,7 +133,7 @@ export function handleAddLayerOp(
   const headLayerRow = sql
     .exec<{ root_id: ArrayBuffer }>("SELECT root_id FROM layer WHERE layer_id = ?", stackHead)
     .one();
-  if (bytesToHex(root) === bytesToHex(toBytes(headLayerRow.root_id))) {
+  if (bytesEqual(root, toBytes(headLayerRow.root_id))) {
     return {
       result: { outcome: "no_changes", head: bytesToHex(stackHead) },
       changeEntry: null,
@@ -244,7 +245,7 @@ export function handleMergeOp(
 
   if (
     intoExisting &&
-    (sides[0].kind !== "branch" || bytesToHex(sides[0].branch!) !== bytesToHex(branchId))
+    (sides[0].kind !== "branch" || !bytesEqual(sides[0].branch!, branchId))
   ) {
     throw new StoreHttpError(400, "invalid_input", "merge_into_branch left side must match target branch");
   }
@@ -265,7 +266,7 @@ export function handleMergeOp(
   for (const side of sides) {
     if (side.kind === "main") {
       const actual = toBytes(stackRows[0].head_layer_id);
-      if (bytesToHex(actual) !== bytesToHex(side.expectedNode)) {
+      if (!bytesEqual(actual, side.expectedNode)) {
         throw new StoreHttpError(409, "stack_moved", "main moved before merge", {
           expected: bytesToHex(side.expectedNode),
           actual: bytesToHex(actual),
@@ -284,13 +285,13 @@ export function handleMergeOp(
       if (bRows.length === 0) {
         throw new StoreHttpError(404, "missing_branch", "merge side branch not found");
       }
-      if (bytesToHex(toBytes(bRows[0].layer_stack_id)) !== bytesToHex(stack)) {
+      if (!bytesEqual(toBytes(bRows[0].layer_stack_id), stack)) {
         throw new StoreHttpError(409, "integrity", "Branch ownership mismatch");
       }
       const actualBase = toBytes(bRows[0].base_layer_id);
       const actualHead = toOptBytes(bRows[0].head_commit_id);
       const actualNode = actualHead ?? actualBase;
-      if (bytesToHex(actualNode) !== bytesToHex(side.expectedNode)) {
+      if (!bytesEqual(actualNode, side.expectedNode)) {
         throw new StoreHttpError(409, "head_moved", "merge side branch moved", {
           expected_head: side.expectedNode[0] === 0x12 ? bytesToHex(side.expectedNode) : null,
           actual_head: actualHead ? bytesToHex(actualHead) : null,
@@ -338,7 +339,7 @@ export function handleMergeOp(
       if (cRows.length === 0) {
         throw new StoreHttpError(404, "missing_commit", "merge head commit not found");
       }
-      if (bytesToHex(toBytes(cRows[0].layer_stack_id)) !== bytesToHex(stack)) {
+      if (!bytesEqual(toBytes(cRows[0].layer_stack_id), stack)) {
         throw new StoreHttpError(409, "integrity", "merge node ownership");
       }
       baseLayer = toBytes(cRows[0].base_layer_id);

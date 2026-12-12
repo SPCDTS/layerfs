@@ -24,21 +24,71 @@ export class StoreHttpError extends Error {
   }
 }
 
+const HEX_TABLE: readonly string[] = Array.from({ length: 256 }, (_, i) =>
+  i.toString(16).padStart(2, "0"),
+);
+
+const HEX_NIBBLE = new Int8Array(128).fill(-1);
+for (let i = 0; i < 10; i++) {
+  HEX_NIBBLE[48 + i] = i;
+}
+for (let i = 0; i < 6; i++) {
+  HEX_NIBBLE[65 + i] = 10 + i;
+  HEX_NIBBLE[97 + i] = 10 + i;
+}
+
+const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const B64_ENC = new Uint8Array(64);
+for (let i = 0; i < 64; i++) {
+  B64_ENC[i] = B64_ALPHA.charCodeAt(i);
+}
+const B64_TEXT_DECODER = new TextDecoder();
+
+export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function bytesToHex(bytes: Uint8Array): string {
+  const len = bytes.length;
   let out = "";
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, "0");
+  let i = 0;
+  for (; i + 4 <= len; i += 4) {
+    out +=
+      HEX_TABLE[bytes[i]] +
+      HEX_TABLE[bytes[i + 1]] +
+      HEX_TABLE[bytes[i + 2]] +
+      HEX_TABLE[bytes[i + 3]];
+  }
+  for (; i < len; i++) {
+    out += HEX_TABLE[bytes[i]];
   }
   return out;
 }
 
 export function hexToBytes(hex: string): Uint8Array {
-  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
+  if (typeof hex !== "string" || (hex.length & 1) !== 0) {
     throw new StoreHttpError(400, "invalid_input", "invalid hex string");
   }
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  const n = hex.length >>> 1;
+  const out = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    const j = i << 1;
+    const c0 = hex.charCodeAt(j);
+    const c1 = hex.charCodeAt(j + 1);
+    const hi = c0 < 128 ? HEX_NIBBLE[c0] : -1;
+    const lo = c1 < 128 ? HEX_NIBBLE[c1] : -1;
+    if ((hi | lo) < 0) {
+      throw new StoreHttpError(400, "invalid_input", "invalid hex string");
+    }
+    out[i] = (hi << 4) | lo;
   }
   return out;
 }
@@ -74,13 +124,39 @@ export function optionalHexBytes(
 }
 
 export function bytesToB64(bytes: Uint8Array): string {
-  let bin = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    const slice = bytes.subarray(i, i + chunk);
-    bin += String.fromCharCode(...slice);
+  const len = bytes.length;
+  if (len === 0) {
+    return "";
   }
-  return btoa(bin);
+  const outLen = (((len + 2) / 3) | 0) * 4;
+  const out = new Uint8Array(outLen);
+  let i = 0;
+  let o = 0;
+  const limit = len - (len % 3);
+  while (i < limit) {
+    const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out[o] = B64_ENC[(n >>> 18) & 63];
+    out[o + 1] = B64_ENC[(n >>> 12) & 63];
+    out[o + 2] = B64_ENC[(n >>> 6) & 63];
+    out[o + 3] = B64_ENC[n & 63];
+    i += 3;
+    o += 4;
+  }
+  const rem = len - i;
+  if (rem === 1) {
+    const n = bytes[i];
+    out[o] = B64_ENC[n >>> 2];
+    out[o + 1] = B64_ENC[(n & 3) << 4];
+    out[o + 2] = 61;
+    out[o + 3] = 61;
+  } else if (rem === 2) {
+    const n = (bytes[i] << 8) | bytes[i + 1];
+    out[o] = B64_ENC[n >>> 10];
+    out[o + 1] = B64_ENC[(n >>> 4) & 63];
+    out[o + 2] = B64_ENC[(n & 15) << 2];
+    out[o + 3] = 61;
+  }
+  return B64_TEXT_DECODER.decode(out);
 }
 
 export function b64ToBytes(b64: string): Uint8Array {

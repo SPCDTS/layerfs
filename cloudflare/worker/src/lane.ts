@@ -1,7 +1,7 @@
 import { DEFAULT_LANE_TTL_MS, requireInitialized } from "./schema";
 import {
   asRecord,
-  bytesToHex,
+  bytesEqual,
   ChangeEntry,
   hexToBytes,
   optionalHexBytes,
@@ -112,14 +112,14 @@ export function holdLane(
       .toArray();
     if (branchRows.length === 1) {
       const b = branchRows[0];
-      const baseMatch = bytesToHex(toBytes(b.base_layer_id)) === bytesToHex(expectedBase);
+      const baseMatch = bytesEqual(toBytes(b.base_layer_id), expectedBase);
       const actualHead = toOptBytes(b.head_commit_id);
       const headMatch =
         actualHead === null && expectedHead === null
           ? true
           : actualHead !== null &&
             expectedHead !== null &&
-            bytesToHex(actualHead) === bytesToHex(expectedHead);
+            bytesEqual(actualHead, expectedHead);
       unmoved = baseMatch && headMatch;
     }
   }

@@ -1,4 +1,4 @@
-import { bytesToHex, StoreHttpError, toBytes, toOptBytes } from "./types";
+import { bytesEqual, bytesToHex, StoreHttpError, toBytes, toOptBytes } from "./types";
 
 export interface CommitLine {
   stack: Uint8Array;
@@ -316,13 +316,12 @@ export function firstParentAncestryContains(
     return false;
   }
   const targetLine = getCommitLine(sql, target);
-  const targetRunHex = bytesToHex(targetLine.run);
   let current = getCommitLine(sql, head);
   while (true) {
     if (current.depth < targetLine.depth) {
       return false;
     }
-    if (bytesToHex(current.run) === targetRunHex) {
+    if (bytesEqual(current.run, targetLine.run)) {
       return true;
     }
     const runStart = getCommitLine(sql, current.run);
@@ -338,9 +337,7 @@ export function isAncestor(
   ancestor: Uint8Array,
   descendant: Uint8Array,
 ): boolean {
-  const aHex = bytesToHex(ancestor);
-  const dHex = bytesToHex(descendant);
-  if (aHex === dHex) {
+  if (bytesEqual(ancestor, descendant)) {
     return true;
   }
 
@@ -362,7 +359,7 @@ export function isAncestor(
 
   const a = readNode(ancestor);
   const d = readNode(descendant);
-  if (bytesToHex(a.stack) !== bytesToHex(d.stack)) {
+  if (!bytesEqual(a.stack, d.stack)) {
     return false;
   }
   if (a.kind === "layer") {
@@ -378,9 +375,8 @@ export function isAncestor(
   if (a.line.newest > d.line.newest) {
     return false;
   }
-  const aRunHex = bytesToHex(a.line.run);
   return explore(sql, d.line.run, d.line.depth, absorbed, (seg) => {
-    return bytesToHex(seg.run) === aRunHex && seg.lo < a.line.depth && a.line.depth <= seg.hi;
+    return bytesEqual(seg.run, a.line.run) && seg.lo < a.line.depth && a.line.depth <= seg.hi;
   });
 }
 

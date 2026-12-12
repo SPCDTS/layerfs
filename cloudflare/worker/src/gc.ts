@@ -16,6 +16,7 @@ import {
 import {
   asRecord,
   bytesToHex,
+  hexToBytes,
   optionalInt,
   requireString,
   StoreHttpError,
@@ -503,10 +504,7 @@ export async function runGcAlarmStep(
         if (obj.uploaded.getTime() >= orphanCutoff) {
           continue;
         }
-        const digestBytes = new Uint8Array(32);
-        for (let i = 0; i < 32; i++) {
-          digestBytes[i] = Number.parseInt(suffix.slice(i * 2, i * 2 + 2), 16);
-        }
+        const digestBytes = hexToBytes(suffix);
         const activeRef = sql
           .exec<{ cnt: number }>(
             `SELECT COUNT(*) AS cnt FROM pack p

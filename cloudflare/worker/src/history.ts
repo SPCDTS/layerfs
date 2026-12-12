@@ -26,6 +26,7 @@ import {
 import {
   asRecord,
   BindingHintBlockInput,
+  bytesEqual,
   bytesToHex,
   ChangeEntry,
   optionalHexBytes,
@@ -173,7 +174,7 @@ function runHistoryOpInner(
         if (lRows.length === 0) {
           throw new StoreHttpError(404, "missing_layer", "source layer not found");
         }
-        if (bytesToHex(toBytes(lRows[0].layer_stack_id)) !== bytesToHex(stack)) {
+        if (!bytesEqual(toBytes(lRows[0].layer_stack_id), stack)) {
           throw new StoreHttpError(409, "integrity", "Layer ownership mismatch");
         }
         baseLayer = layerId;
@@ -193,7 +194,7 @@ function runHistoryOpInner(
         if (bRows.length === 0) {
           throw new StoreHttpError(404, "missing_branch", "source branch not found");
         }
-        if (bytesToHex(toBytes(bRows[0].layer_stack_id)) !== bytesToHex(stack)) {
+        if (!bytesEqual(toBytes(bRows[0].layer_stack_id), stack)) {
           throw new StoreHttpError(409, "integrity", "Branch ownership mismatch");
         }
         const cRows = sql
@@ -205,7 +206,7 @@ function runHistoryOpInner(
         if (cRows.length === 0) {
           throw new StoreHttpError(404, "missing_commit", "source commit not found");
         }
-        if (bytesToHex(toBytes(cRows[0].layer_stack_id)) !== bytesToHex(stack)) {
+        if (!bytesEqual(toBytes(cRows[0].layer_stack_id), stack)) {
           throw new StoreHttpError(409, "integrity", "Commit ownership mismatch");
         }
         if (!firstParentAncestryContains(sql, toOptBytes(bRows[0].head_commit_id), srcCommit)) {
@@ -286,8 +287,8 @@ function runHistoryOpInner(
       const epoch = readProjectEpoch(sql, stack);
 
       if (
-        bytesToHex(toBytes(b.profile_id)) !== bytesToHex(profile) ||
-        bytesToHex(toBytes(b.scope_id)) !== bytesToHex(scope)
+        !bytesEqual(toBytes(b.profile_id), profile) ||
+        !bytesEqual(toBytes(b.scope_id), scope)
       ) {
         throw new StoreHttpError(409, "integrity", "Commit context mismatch");
       }
@@ -296,17 +297,17 @@ function runHistoryOpInner(
       const actualHead = toOptBytes(b.head_commit_id);
       const baseRoot = toBytes(b.base_root_id);
 
-      const baseMatches = bytesToHex(actualBase) === bytesToHex(expectedBase);
+      const baseMatches = bytesEqual(actualBase, expectedBase);
       const headMatches =
         (actualHead === null && expectedHead === null) ||
         (actualHead !== null &&
           expectedHead !== null &&
-          bytesToHex(actualHead) === bytesToHex(expectedHead));
+          bytesEqual(actualHead, expectedHead));
       const moved = !baseMatches || !headMatches;
       const answered = actualHead ?? actualBase;
       const refused =
         (moved && (!force || !baseMatches)) ||
-        (requiredHead !== null && bytesToHex(requiredHead) !== bytesToHex(answered));
+        (requiredHead !== null && !bytesEqual(requiredHead, answered));
       if (refused) {
         throw new StoreHttpError(409, "head_moved", "Branch head moved", {
           expected_head: expectedHead ? bytesToHex(expectedHead) : null,
@@ -330,19 +331,19 @@ function runHistoryOpInner(
           throw new StoreHttpError(409, "integrity", "Branch Commit missing");
         }
         if (
-          bytesToHex(toBytes(rows[0].layer_stack_id)) !== bytesToHex(stack) ||
-          bytesToHex(toBytes(rows[0].base_layer_id)) !== bytesToHex(actualBase)
+          !bytesEqual(toBytes(rows[0].layer_stack_id), stack) ||
+          !bytesEqual(toBytes(rows[0].base_layer_id), actualBase)
         ) {
           throw new StoreHttpError(409, "integrity", "Branch Commit ownership");
         }
         return toBytes(rows[0].root_id);
       };
 
-      if (bytesToHex(rootOf(expectedHead)) !== bytesToHex(expectedRoot)) {
+      if (!bytesEqual(rootOf(expectedHead), expectedRoot)) {
         throw new StoreHttpError(409, "integrity", "Commit expected_root mismatch");
       }
       const currentRoot = rootOf(actualHead);
-      if (bytesToHex(candidateRoot) === bytesToHex(currentRoot)) {
+      if (bytesEqual(candidateRoot, currentRoot)) {
         return {
           result: {
             outcome: "up_to_date",
@@ -443,7 +444,7 @@ function runHistoryOpInner(
         );
         highwater = 0;
       } else {
-        if (bytesToHex(toBytes(existing[0].authority_id)) !== bytesToHex(historyMeta.catalog_id)) {
+        if (!bytesEqual(toBytes(existing[0].authority_id), historyMeta.catalog_id)) {
           throw new StoreHttpError(409, "integrity", "scope authority mismatch");
         }
         highwater = existing[0].highwater;

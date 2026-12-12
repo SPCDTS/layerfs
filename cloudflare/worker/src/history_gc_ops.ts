@@ -20,6 +20,7 @@ import {
 } from "./lineage";
 import {
   asRecord,
+  bytesEqual,
   bytesToB64,
   bytesToHex,
   ChangeEntry,
@@ -297,7 +298,7 @@ export function handleGcAndRemovalOp(
       const stackHigh = stackHighWater(sql, stack);
       if (existing.length > 0) {
         const storedPath = toBytes(existing[0].path);
-        if (bytesToHex(storedPath) !== bytesToHex(pathBytes)) {
+        if (!bytesEqual(storedPath, pathBytes)) {
           throw new StoreHttpError(409, "integrity", "path marker key collision");
         }
         if (stackHigh <= existing[0].frontier_serial) {
@@ -594,7 +595,7 @@ export function handleGcAndRemovalOp(
       const stackHigh = stackHighWater(sql, stack);
       if (existing.length > 0) {
         const storedPath = toBytes(existing[0].path);
-        if (bytesToHex(storedPath) !== bytesToHex(pathBytes)) {
+        if (!bytesEqual(storedPath, pathBytes)) {
           throw new StoreHttpError(409, "integrity", "path marker key collision");
         }
         if (stackHigh <= existing[0].frontier_serial) {

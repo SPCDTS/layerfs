@@ -1,5 +1,6 @@
 import {
   asRecord,
+  bytesToB64,
   bytesToHex,
   optionalHexBytes,
   requireHexBytes,
@@ -751,12 +752,8 @@ export function readNodeMarkers(
   for (const r of rows) {
     const pathBytes = toOptBytes(r.path);
     if (pathBytes !== null && r.frontier_serial !== null && r.removed_ms !== null) {
-      let bin = "";
-      for (let i = 0; i < pathBytes.length; i++) {
-        bin += String.fromCharCode(pathBytes[i]);
-      }
       markers.push({
-        path_b64: btoa(bin),
+        path_b64: bytesToB64(pathBytes),
         frontier_serial: r.frontier_serial,
         removed_ms: r.removed_ms,
       });

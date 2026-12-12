@@ -2,7 +2,7 @@ import { decompress as zstdDecompress } from "fzstd";
 import { decodeAncestors } from "./ancestors";
 import { logEvent } from "./auth";
 import { insertRowsChunked, selectByKeysChunked } from "./schema";
-import { bytesToHex, toBytes, toSqlBlob } from "./types";
+import { bytesToHex, hexToBytes, toBytes, toSqlBlob } from "./types";
 
 const TEXT_DECODER = new TextDecoder();
 const PACK_MAGIC = [0x4c, 0x46, 0x50, 0x41, 0x43, 0x4b, 0x00, 0x00];
@@ -40,11 +40,7 @@ export function readRootObjectIdsFromKeptAndLeases(
     const lower = hex.toLowerCase();
     if (!rootHexSet.has(lower)) {
       rootHexSet.add(lower);
-      const out = new Uint8Array(32);
-      for (let i = 0; i < 32; i++) {
-        out[i] = Number.parseInt(lower.slice(i * 2, i * 2 + 2), 16);
-      }
-      roots.push(out);
+      roots.push(hexToBytes(lower));
     }
   };
 
@@ -74,10 +70,7 @@ export function readRootObjectIdsFromKeptAndLeases(
         if (item.length === 64) {
           pushHex(item);
         } else if (item.length === 66) {
-          const nodeBytes = new Uint8Array(33);
-          for (let i = 0; i < 33; i++) {
-            nodeBytes[i] = Number.parseInt(item.slice(i * 2, i * 2 + 2), 16);
-          }
+          const nodeBytes = hexToBytes(item);
           const rows = sql
             .exec<{ root_id: ArrayBuffer }>(
               `SELECT root_id FROM "commit" WHERE commit_id = ?

@@ -230,6 +230,16 @@ export function blake3Keyed(key: Uint8Array, input: Uint8Array): Uint8Array {
 }
 
 const TEXT_ENCODER = new TextEncoder();
+const ZERO_BYTE = new Uint8Array([0]);
+const TAG_CATALOG_V1 = TEXT_ENCODER.encode("layerfs/history/catalog/v1\0");
+const TAG_LAYER_V2 = TEXT_ENCODER.encode("layerfs/layer/v2\0");
+const TAG_COMMIT_V3 = TEXT_ENCODER.encode("layerfs/commit/v3\0");
+const TAG_SECOND_PARENT = TEXT_ENCODER.encode("\0second-parent\0");
+const TAG_META = TEXT_ENCODER.encode("\0meta\0");
+const TAG_ATTEMPT = TEXT_ENCODER.encode("\0attempt\0");
+// The tag stays `author` byte for byte: it is hashed into every
+// Commit id that has one, and a rename would change those ids.
+const TAG_AUTHOR = TEXT_ENCODER.encode("\0author\0");
 
 function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
   let total = 0;
@@ -254,7 +264,7 @@ function u64BeBytes(val: number): Uint8Array {
 
 function optBytes(value: Uint8Array | null | undefined): Uint8Array {
   if (!value) {
-    return new Uint8Array([0]);
+    return ZERO_BYTE;
   }
   const out = new Uint8Array(1 + value.length);
   out[0] = 1;
@@ -263,7 +273,7 @@ function optBytes(value: Uint8Array | null | undefined): Uint8Array {
 }
 
 export function deriveCatalogId(bindingKey: Uint8Array): Uint8Array {
-  return blake3(concatBytes([TEXT_ENCODER.encode("layerfs/history/catalog/v1\0"), bindingKey]));
+  return blake3(concatBytes([TAG_CATALOG_V1, bindingKey]));
 }
 
 export function deriveLayerId(
@@ -273,7 +283,7 @@ export function deriveLayerId(
 ): Uint8Array {
   const digest = blake3(
     concatBytes([
-      TEXT_ENCODER.encode("layerfs/layer/v2\0"),
+      TAG_LAYER_V2,
       stack,
       optBytes(parent),
       root,
@@ -301,16 +311,16 @@ export interface CommitIdentityInput {
 
 export function deriveCommitId(input: CommitIdentityInput): Uint8Array {
   const parts: Uint8Array[] = [
-    TEXT_ENCODER.encode("layerfs/commit/v3\0"),
+    TAG_COMMIT_V3,
     input.root,
     optBytes(input.parent),
     input.baseLayer,
   ];
   if (input.secondParent) {
-    parts.push(TEXT_ENCODER.encode("\0second-parent\0"), input.secondParent);
+    parts.push(TAG_SECOND_PARENT, input.secondParent);
   }
   parts.push(
-    TEXT_ENCODER.encode("\0meta\0"),
+    TAG_META,
     optBytes(input.branch),
     new Uint8Array([input.viaCode]),
   );
@@ -318,14 +328,12 @@ export function deriveCommitId(input: CommitIdentityInput): Uint8Array {
   parts.push(u64BeBytes(msgBytes ? msgBytes.length : 0), optBytes(msgBytes));
   parts.push(optBytes(input.mergedFrom), optBytes(input.displaced));
   if (input.attempt) {
-    parts.push(TEXT_ENCODER.encode("\0attempt\0"), input.attempt);
+    parts.push(TAG_ATTEMPT, input.attempt);
   }
   if (input.caller !== null) {
-    // The tag stays `author` byte for byte: it is hashed into every
-    // Commit id that has one, and a rename would change those ids.
     const callerBytes = TEXT_ENCODER.encode(input.caller);
     parts.push(
-      TEXT_ENCODER.encode("\0author\0"),
+      TAG_AUTHOR,
       u64BeBytes(callerBytes.length),
       callerBytes,
     );

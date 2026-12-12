@@ -30,6 +30,7 @@ import {
 import { createSnapshot, fetchSnapshotStream } from "./snapshot";
 import {
   asRecord,
+  bytesEqual,
   bytesToHex,
   ChangeEntry,
   hexToBytes,
@@ -102,7 +103,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
     const suppliedCatalogId = optionalHexBytes(body.catalog_id, 32, "catalog_id");
     if (
       suppliedCatalogId &&
-      bytesToHex(suppliedCatalogId) !== bytesToHex(derivedCatalogId)
+      !bytesEqual(suppliedCatalogId, derivedCatalogId)
     ) {
       throw new StoreHttpError(400, "integrity", "catalog_id does not match binding_key");
     }
@@ -237,7 +238,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         throw new StoreHttpError(400, "invalid_input", "binding_key must be hex string");
       }
       const bindingKey = hexToBytes(body.binding_key);
-      if (bytesToHex(bindingKey) !== bindingKeyHex) {
+      if (!bytesEqual(bindingKey, historyMeta.binding_key)) {
         throw new StoreHttpError(403, "integrity", "binding_key mismatch");
       }
     } else if (!discover) {
