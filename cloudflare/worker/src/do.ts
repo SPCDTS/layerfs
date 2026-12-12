@@ -77,11 +77,16 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
   }
 
   private currentHeaders(): { headSeq: number; incarnation: number } {
-    const cf = getCfStoreMeta(this.ctx.storage.sql);
-    const hist = getHistoryMeta(this.ctx.storage.sql);
+    const row = this.ctx.storage.sql
+      .exec<{ head_seq: number | null; incarnation: number | null }>(
+        `SELECT
+           (SELECT head_seq FROM cf_store_meta WHERE id = 1) AS head_seq,
+           (SELECT catalog_incarnation FROM history_meta WHERE id = 1) AS incarnation`,
+      )
+      .one();
     return {
-      headSeq: cf?.head_seq ?? 0,
-      incarnation: hist?.catalog_incarnation ?? 0,
+      headSeq: row.head_seq ?? 0,
+      incarnation: row.incarnation ?? 0,
     };
   }
 

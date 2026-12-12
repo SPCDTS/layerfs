@@ -1,4 +1,4 @@
-import { getCfStoreMeta, getHistoryMeta } from "./schema";
+import { getCfStoreMeta, getStoreMetaPair } from "./schema";
 import { ChangeEntry, StoreHttpError, toBytes } from "./types";
 
 const TEXT_ENCODER = new TextEncoder();
@@ -52,13 +52,13 @@ export function readSyncPage(
     throw new StoreHttpError(400, "invalid_input", "after_seq must be a non-negative integer");
   }
   const limit = Math.max(1, Math.min(MAX_SYNC_LIMIT, rawLimit));
-  const cfMeta = getCfStoreMeta(sql);
-  const historyMeta = getHistoryMeta(sql);
-  if (!cfMeta || !historyMeta) {
+  const metaPair = getStoreMetaPair(sql);
+  if (!metaPair) {
     throw new StoreHttpError(404, "not_found", "store is not initialized", {
       uninitialized: true,
     });
   }
+  const { cfMeta, historyMeta } = metaPair;
 
   const minRow = sql
     .exec<{ min_seq: number | null }>("SELECT MIN(seq) AS min_seq FROM change_log")

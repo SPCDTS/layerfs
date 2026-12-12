@@ -420,10 +420,11 @@ function extractCanonicalReferences(
         .exec<{ first_ordinal: number; last_ordinal: number; body: ArrayBuffer }>(
           `SELECT first_ordinal, last_ordinal, body
            FROM inode_value_block
-           WHERE last_ordinal >= ? AND first_ordinal <= ?
+           WHERE first_ordinal BETWEEN ? AND ? AND last_ordinal >= ?
            ORDER BY first_ordinal`,
-          minOrd,
+          Math.max(1, minOrd - 254),
           maxOrd,
+          minOrd,
         )
         .toArray();
       for (const blk of blocks) {

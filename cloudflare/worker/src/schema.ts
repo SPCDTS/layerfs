@@ -24,6 +24,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE TRIGGER IF NOT EXISTS pack_immutable_delete BEFORE DELETE ON pack BEGIN
     SELECT RAISE(ABORT,'published pack immutable');
   END`,
+  `CREATE INDEX IF NOT EXISTS pack_digest ON pack(digest)`,
   `CREATE TABLE IF NOT EXISTS store_policy (
     id INTEGER PRIMARY KEY CHECK(id=1),
     schema_version INTEGER NOT NULL CHECK(schema_version=1),
@@ -169,10 +170,12 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   ) STRICT`,
   `CREATE UNIQUE INDEX IF NOT EXISTS layer_stack_names ON layer_stack(name)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS layer_identity ON layer(layer_stack_id, layer_id)`,
+  `CREATE INDEX IF NOT EXISTS layer_history_serial ON layer(history_serial, layer_id)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS layers_genesis ON layer(layer_stack_id) WHERE parent_layer_id IS NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS layers_child ON layer(layer_stack_id, parent_layer_id) WHERE parent_layer_id IS NOT NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS layers_source ON layer(source_branch_id, source_commit_id) WHERE source_branch_id IS NOT NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS commit_identity ON "commit"(layer_stack_id, commit_id)`,
+  `CREATE INDEX IF NOT EXISTS commit_history_serial ON "commit"(history_serial, commit_id)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS commit_attempt ON "commit"(attempt) WHERE attempt IS NOT NULL`,
   `CREATE UNIQUE INDEX IF NOT EXISTS branch_identity ON branch(layer_stack_id, branch_id)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS branch_names ON branch(layer_stack_id, name)`,
@@ -355,6 +358,13 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     object_id BLOB PRIMARY KEY CHECK (length(object_id) = 32),
     state INTEGER NOT NULL CHECK (state IN (0, 1))
   ) STRICT, WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS kept_node_kind_node ON kept_node(kind, node_id)`,
+  `CREATE INDEX IF NOT EXISTS gc_intent_active ON gc_intent(scope_kind, scope_id) WHERE state <> 'done'`,
+  `CREATE INDEX IF NOT EXISTS gc_intent_machine_active ON gc_intent(machine) WHERE state <> 'done'`,
+  `CREATE INDEX IF NOT EXISTS gc_intent_done_scope ON gc_intent(scope_kind, scope_id, updated_ms DESC, op_id DESC) WHERE state = 'done'`,
+  `CREATE INDEX IF NOT EXISTS mount_lease_expires ON mount_lease(expires_ms)`,
+  `CREATE INDEX IF NOT EXISTS pack_gc_pending ON pack_gc(pack_id, grace_until_ms) WHERE deleted_at_ms IS NULL`,
+  `CREATE INDEX IF NOT EXISTS gc_mark_queue_pending ON gc_mark_queue(object_id) WHERE state = 0`,
 ];
 
 export function ensureSchema(sql: SqlStorage): void {
@@ -528,20 +538,141 @@ export function getStorePolicy(sql: SqlStorage): StorePolicyRow | null {
   };
 }
 
+export function getStoreMetaPair(sql: SqlStorage): {
+  cfMeta: CfStoreMeta;
+  historyMeta: HistoryMetaRow;
+} | null {
+  const rows = sql
+    .exec<{
+      schema_version: number;
+      r2_prefix: string;
+      head_seq: number;
+      snapshot_seq: number;
+      snapshot_key: string | null;
+      compacted_seq: number;
+      catalog_id: ArrayBuffer;
+      catalog_incarnation: number;
+      binding_key: ArrayBuffer;
+      identity_format: number;
+      hist_schema_version: number;
+      next_history_serial: number;
+      schema_source: string;
+      schema_definition: string;
+    }>(
+      `SELECT c.schema_version, c.r2_prefix, c.head_seq, c.snapshot_seq, c.snapshot_key, c.compacted_seq,
+              h.catalog_id, h.catalog_incarnation, h.binding_key, h.identity_format,
+              h.schema_version AS hist_schema_version, h.next_history_serial, h.schema_source, h.schema_definition
+       FROM cf_store_meta c
+       JOIN history_meta h ON h.id = 1
+       WHERE c.id = 1`,
+    )
+    .toArray();
+  if (rows.length === 0) {
+    return null;
+  }
+  const r = rows[0];
+  return {
+    cfMeta: {
+      schema_version: r.schema_version,
+      r2_prefix: r.r2_prefix,
+      head_seq: r.head_seq,
+      snapshot_seq: r.snapshot_seq,
+      snapshot_key: r.snapshot_key,
+      compacted_seq: r.compacted_seq,
+    },
+    historyMeta: {
+      catalog_id: toBytes(r.catalog_id),
+      catalog_incarnation: r.catalog_incarnation,
+      binding_key: toBytes(r.binding_key),
+      identity_format: r.identity_format,
+      schema_version: r.hist_schema_version,
+      next_history_serial: r.next_history_serial,
+      schema_source: r.schema_source,
+      schema_definition: r.schema_definition,
+    },
+  };
+}
+
 export function requireInitialized(sql: SqlStorage): {
   cfMeta: CfStoreMeta;
   historyMeta: HistoryMetaRow;
   policy: StorePolicyRow;
 } {
-  const cfMeta = getCfStoreMeta(sql);
-  const historyMeta = getHistoryMeta(sql);
-  const policy = getStorePolicy(sql);
-  if (!cfMeta || !historyMeta || !policy) {
+  const rows = sql
+    .exec<{
+      schema_version: number;
+      r2_prefix: string;
+      head_seq: number;
+      snapshot_seq: number;
+      snapshot_key: string | null;
+      compacted_seq: number;
+      catalog_id: ArrayBuffer;
+      catalog_incarnation: number;
+      binding_key: ArrayBuffer;
+      identity_format: number;
+      hist_schema_version: number;
+      next_history_serial: number;
+      schema_source: string;
+      schema_definition: string;
+      pol_schema_version: number;
+      format_profile: number;
+      small_file_threshold_bytes: number;
+      whole_file_delta_max_depth: number;
+      chunk_delta_max_depth: number;
+      metadata_delta_max_depth: number;
+      next_pack_id: number;
+      next_ordinal: number;
+      trace_salt: ArrayBuffer;
+    }>(
+      `SELECT c.schema_version, c.r2_prefix, c.head_seq, c.snapshot_seq, c.snapshot_key, c.compacted_seq,
+              h.catalog_id, h.catalog_incarnation, h.binding_key, h.identity_format,
+              h.schema_version AS hist_schema_version, h.next_history_serial, h.schema_source, h.schema_definition,
+              p.schema_version AS pol_schema_version, p.format_profile, p.small_file_threshold_bytes,
+              p.whole_file_delta_max_depth, p.chunk_delta_max_depth, p.metadata_delta_max_depth,
+              p.next_pack_id, p.next_ordinal, p.trace_salt
+       FROM cf_store_meta c
+       JOIN history_meta h ON h.id = 1
+       JOIN store_policy p ON p.id = 1
+       WHERE c.id = 1`,
+    )
+    .toArray();
+  if (rows.length === 0) {
     throw new StoreHttpError(404, "not_found", "store is not initialized", {
       uninitialized: true,
     });
   }
-  return { cfMeta, historyMeta, policy };
+  const r = rows[0];
+  return {
+    cfMeta: {
+      schema_version: r.schema_version,
+      r2_prefix: r.r2_prefix,
+      head_seq: r.head_seq,
+      snapshot_seq: r.snapshot_seq,
+      snapshot_key: r.snapshot_key,
+      compacted_seq: r.compacted_seq,
+    },
+    historyMeta: {
+      catalog_id: toBytes(r.catalog_id),
+      catalog_incarnation: r.catalog_incarnation,
+      binding_key: toBytes(r.binding_key),
+      identity_format: r.identity_format,
+      schema_version: r.hist_schema_version,
+      next_history_serial: r.next_history_serial,
+      schema_source: r.schema_source,
+      schema_definition: r.schema_definition,
+    },
+    policy: {
+      schema_version: r.pol_schema_version,
+      format_profile: r.format_profile,
+      small_file_threshold_bytes: r.small_file_threshold_bytes,
+      whole_file_delta_max_depth: r.whole_file_delta_max_depth,
+      chunk_delta_max_depth: r.chunk_delta_max_depth,
+      metadata_delta_max_depth: r.metadata_delta_max_depth,
+      next_pack_id: r.next_pack_id,
+      next_ordinal: r.next_ordinal,
+      trace_salt: toBytes(r.trace_salt),
+    },
+  };
 }
 
 export function normalizeR2Prefix(raw: string | undefined | null): string {
