@@ -70,6 +70,8 @@ COPY --from=builder /out/layerfs /usr/local/bin/layerfs
 COPY --from=builder /out/layerfs-daemon /usr/local/bin/layerfs-daemon
 COPY cloudflare/container-e2e/entrypoint.sh /usr/local/bin/layerfs-entrypoint.sh
 
-RUN chmod 0755 /usr/local/bin/layerfs /usr/local/bin/layerfs-daemon /usr/local/bin/layerfs-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/layerfs /usr/local/bin/layerfs-daemon /usr/local/bin/layerfs-entrypoint.sh \
+  && mkdir -p /usr/local/bundle/linux-x86_64 \
+  && ln -s /usr/local/bin/layerfs-daemon /usr/local/bundle/linux-x86_64/layerfs-daemon
 
 ENTRYPOINT ["/usr/local/bin/layerfs-entrypoint.sh"]

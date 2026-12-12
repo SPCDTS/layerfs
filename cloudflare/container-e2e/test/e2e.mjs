@@ -346,10 +346,6 @@ async function runSuite({ runner, storeWorkerUrl, driverStoreUrl, storeToken, r2
   // 3. Init home, set daemon path, connect cloudflare Store, attach linux-host
   mustExec(await runner.exec("layerfs home init --json"), "home init");
   mustExec(
-    await runner.exec("layerfs machine update linux-host --daemon /usr/local/bin/layerfs-daemon --json"),
-    "machine update linux-host",
-  );
-  mustExec(
     await runner.exec(
       `layerfs store connect ${shQuote(storeName)} ${shQuote(connectUrl)} --user ${shQuote(r2AccessKey)} --password-stdin --json`,
       { stdin: passwordPayload },
@@ -507,10 +503,6 @@ async function runSuite({ runner, storeWorkerUrl, driverStoreUrl, storeToken, r2
   // 8. Reconnect from wiped container, cold-rehydrate catalog + R2 cache, remount & verify byte-for-byte
   const tRehydrate0 = Date.now();
   mustExec(await runner.exec("layerfs home init --json"), "post-sleep home init");
-  mustExec(
-    await runner.exec("layerfs machine update linux-host --daemon /usr/local/bin/layerfs-daemon --json"),
-    "post-sleep machine update",
-  );
   const reconnectRes = mustExec(
     await runner.exec(
       `layerfs store connect ${shQuote(storeName)} ${shQuote(connectUrl)} --user ${shQuote(r2AccessKey)} --password-stdin --json`,
