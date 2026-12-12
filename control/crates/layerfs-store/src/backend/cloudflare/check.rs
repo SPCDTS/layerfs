@@ -10,10 +10,12 @@ use layerfs_persistence::s3::{Credentials, Limits, RemoteError, S3Client, S3Conf
 use layerfs_persistence::{CloudflareHandles, CloudflareSelection};
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_storage::port::PersistenceError;
-use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::Path;
 use std::time::Instant;
+
+#[path = "probe_http.rs"]
+mod probe_http;
+use probe_http::WorkerProbe;
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -79,17 +81,20 @@ pub fn tested(checked: &Result<SdkValue>) -> SdkValue {
 }
 
 /// Probes the Cloudflare Store on initial `store.connect` (before `/v1/init`):
-/// checks DO `/v1/health`, R2 `ListObjectsV2(max-keys=1)`, and DO `/v1/open { discover: true }`.
+/// checks DO `/v1/health`, R2 `ListObjectsV2(max-keys=1)`, and DO `/v1/open { discover: true }`
+/// concurrently across Worker and R2 while reusing the Worker keep-alive socket.
 /// Returns `(reached_row, Some(binding))` if initialized, or `(reached_row, None)` if uninitialized.
 pub fn first(selection: &CloudflareSelection) -> Result<(SdkValue, Option<Vec<u8>>)> {
     let deadline = Instant::now() + selection.io_timeout;
     let started = Instant::now();
-    let version = probe_health(selection, deadline)?;
-    probe_r2(selection, deadline)?;
-    let binding = match CloudflareHandles::binding(selection) {
-        Ok(b) => Some(b),
-        Err(PersistenceError::Missing) => None,
-        Err(err) => return Err(map_do_open_error(err)),
+    let probe = probe_store(selection, deadline);
+    let version = probe.health?;
+    probe.r2?;
+    let binding = match probe.binding {
+        Some(Ok(b)) => Some(b),
+        Some(Err(PersistenceError::Missing)) => None,
+        Some(Err(err)) => return Err(map_do_open_error(err)),
+        None => unreachable!("health succeeded so binding probe ran"),
     };
     let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
     Ok((reached_row(&version, elapsed_ms), binding))
@@ -106,23 +111,18 @@ pub fn check_before(
     selection: &CloudflareSelection,
     deadline: Instant,
 ) -> Result<SdkValue> {
-    let mut bounded = selection.clone();
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        return Err(at_step(
-            refused("Timeout", "Cloudflare Store reach check timed out"),
-            ConnectionStep::Transport,
-        ));
-    }
-    bounded.connect_timeout = bounded.connect_timeout.min(rem);
-    bounded.io_timeout = bounded.io_timeout.min(rem);
     let started = Instant::now();
-    let version = probe_health(&bounded, deadline)?;
-    probe_r2(&bounded, deadline)?;
-    let binding = CloudflareHandles::binding(&bounded).map_err(|err| match err {
-        PersistenceError::Missing => another(record, ConnectionStep::Schema),
-        other => map_do_open_error(other),
-    })?;
+    let probe = probe_store(selection, deadline);
+    let version = probe.health?;
+    probe.r2?;
+    let binding = match probe.binding {
+        Some(Ok(b)) => b,
+        Some(Err(PersistenceError::Missing)) => {
+            return Err(another(record, ConnectionStep::Schema))
+        }
+        Some(Err(other)) => return Err(map_do_open_error(other)),
+        None => unreachable!("health succeeded so binding probe ran"),
+    };
     if record.binding() != Some(binding.as_slice()) {
         return Err(another(record, ConnectionStep::Identity));
     }
@@ -229,160 +229,52 @@ fn probe_r2(selection: &CloudflareSelection, deadline: Instant) -> Result<()> {
     })
 }
 
-fn probe_health(selection: &CloudflareSelection, deadline: Instant) -> Result<String> {
-    let (tls, host, port, host_header, base_path) = parse_worker_url(&selection.worker_url)?;
-    if selection.store_key.chars().any(|c| c.is_ascii_control())
-        || selection.worker_token.chars().any(|c| c.is_ascii_control())
-        || host_header.chars().any(|c| c.is_ascii_control())
-        || base_path.chars().any(|c| c.is_ascii_control())
-    {
-        return Err(at_step(
-            refused(
-                "InvalidInput",
-                "Cloudflare worker request parameters contain control characters",
-            ),
-            ConnectionStep::Configuration,
-        ));
-    }
+struct StoreProbe {
+    health: Result<String>,
+    r2: Result<()>,
+    binding: Option<std::result::Result<Vec<u8>, PersistenceError>>,
+}
+
+fn probe_store(selection: &CloudflareSelection, deadline: Instant) -> StoreProbe {
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
-        return Err(at_step(
-            refused("Timeout", "Cloudflare Worker health check timed out"),
-            ConnectionStep::Transport,
-        ));
-    }
-    let timeout = selection.connect_timeout.min(rem);
-    let addrs = layerfs_os::network::resolve_all_within(&host, port, deadline).map_err(|e| {
-        at_step(
-            refused("Unavailable", format!("{host}:{port}: {e}")),
-            ConnectionStep::Transport,
-        )
-    })?;
-    let mut stream = None;
-    let mut last_err = None;
-    for addr in addrs {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(at_step(
-                refused("Timeout", "Cloudflare Worker health check timed out"),
+        return StoreProbe {
+            health: Err(at_step(
+                refused("Timeout", "Cloudflare Store reach check timed out"),
                 ConnectionStep::Transport,
-            ));
-        }
-        match TcpStream::connect_timeout(&addr, timeout.min(left)) {
-            Ok(connected) => {
-                stream = Some(connected);
-                break;
-            }
-            Err(err) => last_err = Some(err),
-        }
+            )),
+            r2: Ok(()),
+            binding: None,
+        };
     }
-    let stream = stream.ok_or_else(|| {
-        let msg = last_err
-            .map(|e| e.to_string())
-            .unwrap_or_else(|| "address not resolved".to_owned());
-        at_step(
-            refused("Unavailable", format!("{host}:{port}: {msg}")),
-            ConnectionStep::Transport,
-        )
-    })?;
-    let io_timeout = selection.io_timeout.min(rem);
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
-    let target = format!("{base_path}/stores/{}/v1/health", encode_segment(&selection.store_key));
-    let req = format!(
-        "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nAuthorization: Bearer {}\r\nX-Layerfs-Store: {}\r\nConnection: close\r\n\r\n",
-        selection.worker_token, selection.store_key
-    );
-    let reply = send_health(stream, &host, tls, req.as_bytes())?;
-    parse_health_reply(&reply)
-}
-
-fn send_health(mut stream: TcpStream, host: &str, tls: bool, req: &[u8]) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    if !tls {
-        stream.write_all(req).map_err(|e| {
-            at_step(
-                refused("Unavailable", format!("Worker health write failed: {e}")),
-                ConnectionStep::Transport,
-            )
-        })?;
-        let read = stream.read_to_end(&mut buf);
-        if buf.is_empty() {
-            if let Err(e) = read {
-                return Err(at_step(
-                    refused("Unavailable", format!("Worker health read failed: {e}")),
+    let mut bounded = selection.clone();
+    bounded.connect_timeout = bounded.connect_timeout.min(rem);
+    bounded.io_timeout = bounded.io_timeout.min(rem);
+    std::thread::scope(|scope| {
+        let r2_handle = std::thread::Builder::new()
+            .name("layerfs-cf-probe-r2".to_owned())
+            .spawn_scoped(scope, || probe_r2(&bounded, deadline));
+        let mut worker = WorkerProbe::new(&bounded);
+        let health = worker.check_health(deadline);
+        let binding = if health.is_ok() {
+            Some(worker.discover_binding(deadline))
+        } else {
+            None
+        };
+        let r2 = match r2_handle {
+            Ok(h) => h.join().unwrap_or_else(|_| {
+                Err(at_step(
+                    refused("Failed", "R2 probe thread panicked"),
                     ConnectionStep::Transport,
-                ));
-            }
-        }
-        return Ok(buf);
-    }
-    let connector = native_tls::TlsConnector::new().map_err(|e| {
-        at_step(
-            refused("Failed", format!("TLS setup: {e}")),
-            ConnectionStep::Tls,
-        )
-    })?;
-    let mut tls_stream = connector.connect(host, stream).map_err(|e| {
-        at_step(
-            refused("Unavailable", format!("TLS handshake with {host}: {e}")),
-            ConnectionStep::Tls,
-        )
-    })?;
-    tls_stream.write_all(req).map_err(|e| {
-        at_step(
-            refused("Unavailable", format!("Worker health write failed: {e}")),
-            ConnectionStep::Transport,
-        )
-    })?;
-    let read = tls_stream.read_to_end(&mut buf);
-    if buf.is_empty() {
-        if let Err(e) = read {
-            return Err(at_step(
-                refused("Unavailable", format!("Worker health read failed: {e}")),
-                ConnectionStep::Transport,
-            ));
-        }
-    }
-    Ok(buf)
+                ))
+            }),
+            Err(_) => probe_r2(&bounded, deadline),
+        };
+        StoreProbe { health, r2, binding }
+    })
 }
 
-fn parse_health_reply(raw: &[u8]) -> Result<String> {
-    let text = String::from_utf8_lossy(raw);
-    let Some((head, body)) = text.split_once("\r\n\r\n") else {
-        return Err(at_step(
-            refused("Unavailable", "Cloudflare Worker closed connection before health response"),
-            ConnectionStep::Transport,
-        ));
-    };
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse().ok())
-        .unwrap_or(0);
-    if status == 401 || status == 403 {
-        return Err(at_step(
-            refused("Denied", format!("Cloudflare Worker rejected bearer token (HTTP {status})")),
-            ConnectionStep::Authentication,
-        ));
-    }
-    if !(200..300).contains(&status) {
-        return Err(at_step(
-            refused("Unavailable", format!("Cloudflare Worker health returned HTTP {status}")),
-            ConnectionStep::Transport,
-        ));
-    }
-    let json_body = body.trim();
-    if let Ok(val) = layerfs_home::json::parse(json_body) {
-        if let Some(version) = val.get_text("server_version") {
-            return Ok(version.to_owned());
-        }
-    }
-    Ok("cloudflare/1".to_owned())
-}
-
-fn parse_worker_url(url: &str) -> Result<(bool, String, u16, String, String)> {
+pub(super) fn parse_worker_url(url: &str) -> Result<(bool, String, u16, String, String)> {
     let (tls, default_port, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, 443u16, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -429,7 +321,7 @@ fn parse_worker_url(url: &str) -> Result<(bool, String, u16, String, String)> {
     Ok((tls, host, port, authority.to_owned(), base_path))
 }
 
-fn encode_segment(seg: &str) -> String {
+pub(super) fn encode_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -530,17 +422,35 @@ pub fn diagnose_store(
     connection_only: bool,
     observer: &mut dyn FnMut(layerfs_persistence::diagnostic::Observation),
 ) -> Result<()> {
+    diagnose_store_reach(home, record, options, connection_only, observer).map(|_| ())
+}
+
+/// Diagnoses a registered Cloudflare Store and returns the measured reach row
+/// (`{ at, server_version, latency_ms }`) so callers like `store doctor` do not
+/// repeat the entire probe suite to record observed reach.
+pub fn diagnose_store_reach(
+    home: &Path,
+    record: &StoreRecord,
+    options: layerfs_persistence::diagnostic::Options<'_>,
+    connection_only: bool,
+    observer: &mut dyn FnMut(layerfs_persistence::diagnostic::Observation),
+) -> Result<SdkValue> {
     use layerfs_persistence::diagnostic::{Observation, Outcome};
     let selection = super::open::selection(home, record)?;
     let deadline = options
         .deadline
         .unwrap_or_else(|| Instant::now() + selection.io_timeout);
-    match probe_health(&selection, deadline) {
-        Ok(version) => observer(Observation::new(
-            "store.connection.worker",
-            Outcome::Pass,
-            format!("Cloudflare Worker answered ({version})"),
-        )),
+    let started = Instant::now();
+    let probe = probe_store(&selection, deadline);
+    let version = match probe.health {
+        Ok(version) => {
+            observer(Observation::new(
+                "store.connection.worker",
+                Outcome::Pass,
+                format!("Cloudflare Worker answered ({version})"),
+            ));
+            version
+        }
         Err(refusal) => {
             observer(Observation::new(
                 "store.connection.worker",
@@ -549,8 +459,8 @@ pub fn diagnose_store(
             ));
             return Err(refusal);
         }
-    }
-    match probe_r2(&selection, deadline) {
+    };
+    match probe.r2 {
         Ok(()) => observer(Observation::new(
             "store.connection.r2",
             Outcome::Pass,
@@ -565,29 +475,15 @@ pub fn diagnose_store(
             return Err(refusal);
         }
     }
-    let mut bounded = selection.clone();
-    let rem = deadline.saturating_duration_since(Instant::now());
-    if rem.is_zero() {
-        let refusal = at_step(
-            refused("Timeout", "Cloudflare Store reach check timed out"),
-            ConnectionStep::Transport,
-        );
-        observer(Observation::new(
-            "store.connection.identity",
-            Outcome::Fail,
-            refusal.message.clone(),
-        ));
-        return Err(refusal);
-    }
-    bounded.connect_timeout = bounded.connect_timeout.min(rem);
-    bounded.io_timeout = bounded.io_timeout.min(rem);
-    match CloudflareHandles::binding(&bounded) {
-        Ok(binding) if record.binding() == Some(binding.as_slice()) => observer(Observation::new(
-            "store.connection.identity",
-            Outcome::Pass,
-            "Cloudflare Store Durable Object binding verified",
-        )),
-        Ok(_) => {
+    match probe.binding {
+        Some(Ok(binding)) if record.binding() == Some(binding.as_slice()) => {
+            observer(Observation::new(
+                "store.connection.identity",
+                Outcome::Pass,
+                "Cloudflare Store Durable Object binding verified",
+            ))
+        }
+        Some(Ok(_)) => {
             let err = another(record, ConnectionStep::Identity);
             observer(Observation::new(
                 "store.connection.identity",
@@ -596,7 +492,7 @@ pub fn diagnose_store(
             ));
             return Err(err);
         }
-        Err(err) => {
+        Some(Err(err)) => {
             let refusal = map_do_open_error(err);
             observer(Observation::new(
                 "store.connection.identity",
@@ -605,12 +501,15 @@ pub fn diagnose_store(
             ));
             return Err(refusal);
         }
+        None => unreachable!("health succeeded so binding probe ran"),
     }
+    let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    let reached = reached_row(&version, elapsed_ms);
     if !connection_only {
         let identity = crate::admin::record::identity::identity_in(record)?;
         let _ = verify(home, record, &identity, None, options, observer)?;
     }
-    Ok(())
+    Ok(reached)
 }
 
 /// Verifies a Cloudflare Store (or a single project within it) in read-only mode.
