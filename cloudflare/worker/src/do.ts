@@ -69,11 +69,19 @@ async function readJsonBody(request: Request): Promise<unknown> {
 }
 
 export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
+  private snapshotMutationGate: Promise<void> | null = null;
+
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       ensureSchema(this.ctx.storage.sql);
     });
+  }
+
+  private async waitForSnapshotGate(): Promise<void> {
+    while (this.snapshotMutationGate) {
+      await this.snapshotMutationGate;
+    }
   }
 
   private currentHeaders(): { headSeq: number; incarnation: number } {
@@ -402,6 +410,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/init") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         return this.handleInit(body);
       }
 
@@ -425,8 +434,18 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
       if (method === "POST" && path === "/v1/snapshot") {
         const body = asRecord(await readJsonBody(request), "snapshot");
         const compact = body.compact === true;
-        const snap = await createSnapshot(this.ctx, this.env.PACKS_BUCKET, compact);
-        return jsonResponse(200, snap, snap.head_seq, snap.incarnation);
+        await this.waitForSnapshotGate();
+        let releaseGate!: () => void;
+        this.snapshotMutationGate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        try {
+          const snap = await createSnapshot(this.ctx, this.env.PACKS_BUCKET, compact);
+          return jsonResponse(200, snap, snap.head_seq, snap.incarnation);
+        } finally {
+          this.snapshotMutationGate = null;
+          releaseGate();
+        }
       }
 
       if (method === "GET" && path === "/v1/snapshot") {
@@ -454,11 +473,13 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/reserve") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         return this.handleReserve(body, startMs);
       }
 
       if (method === "POST" && path === "/v1/lane/hold") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         const res = this.ctx.storage.transactionSync(() =>
           holdLane(this.ctx.storage.sql, body, startMs),
         );
@@ -467,6 +488,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/lane/pass") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         const res = this.ctx.storage.transactionSync(() =>
           passLane(this.ctx.storage.sql, body),
         );
@@ -475,6 +497,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/publish") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         const res = this.ctx.storage.transactionSync(() =>
           publishBatch(this.ctx.storage.sql, body, startMs),
         );
@@ -483,6 +506,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/commit/fused") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         const res = runFusedCommit(this.ctx, body, startMs);
         return jsonResponse(res.status, res.body, res.headSeq, res.incarnation);
       }
@@ -498,12 +522,14 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/history/op") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         const res = executeHistoryOp(this.ctx, body, startMs);
         return jsonResponse(200, res, res.head_seq, res.incarnation);
       }
 
       if (method === "POST" && path === "/v1/lease/heartbeat") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         const res = this.ctx.storage.transactionSync(() =>
           heartbeatLease(this.ctx.storage.sql, body, startMs),
         );
@@ -512,6 +538,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/gc/run") {
         const body = await readJsonBody(request);
+        await this.waitForSnapshotGate();
         const defaultGrace = this.env.LAYERFS_GC_GRACE_MS
           ? Number.parseInt(this.env.LAYERFS_GC_GRACE_MS, 10)
           : DEFAULT_GC_GRACE_MS;
@@ -569,6 +596,7 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
   }
 
   override async alarm(): Promise<void> {
+    await this.waitForSnapshotGate();
     const defaultGrace = this.env.LAYERFS_GC_GRACE_MS
       ? Number.parseInt(this.env.LAYERFS_GC_GRACE_MS, 10)
       : DEFAULT_GC_GRACE_MS;

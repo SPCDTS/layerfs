@@ -131,6 +131,11 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
           query: `SELECT commit_id FROM "commit" ORDER BY history_serial, commit_id`,
           params: [],
         },
+        {
+          name: "snapshot_commit_keyset_page",
+          query: `SELECT commit_id FROM "commit" WHERE (history_serial, commit_id) > (1, X'120000000000000000000000000000000000000000000000000000000000000000') ORDER BY history_serial, commit_id LIMIT 256`,
+          params: [],
+        },
       ];
 
       return queries.map((q) => ({
@@ -148,6 +153,7 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
       if (
         p.name === "snapshot_layer_order" ||
         p.name === "snapshot_commit_order" ||
+        p.name === "snapshot_commit_keyset_page" ||
         p.name === "gc_intent_active_store" ||
         p.name === "gc_intent_active_branch" ||
         p.name === "gc_mark_queue_pending"
@@ -266,5 +272,68 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
     });
     expect(fused.status).toBe(200);
     expect(fused.json.outcome).toBe("committed");
+  });
+
+  it("streams multi-page (>256 rows, >64 KiB) snapshots through gzip NDJSON cleanly", async () => {
+    const storeKey = "perf-stream-snapshot";
+    await initStore(storeKey, makeHex(0x77, 32), "snap-stream/");
+    const res = await apiRequest(storeKey, "/v1/reserve", { body: { packs: 1, ordinals: 600 } });
+    expect(res.status).toBe(200);
+
+    // Insert 400 objects (>256 SNAPSHOT_PAGE_ROWS) and 200 inode_value_blocks (>64 KiB NDJSON total)
+    const uniqueId = (ns: number, idx: number): string => {
+      const b = new Uint8Array(32);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(0, ns, false);
+      dv.setUint32(4, idx, false);
+      return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    };
+    const objects = Array.from({ length: 400 }, (_, i) => ({
+      object_id: uniqueId(10, i),
+      role: 1,
+      canonical_length: 128 + i,
+      pack_id: 1,
+      group_number: i % 16,
+      record_number: i,
+    }));
+    const inodeValues = Array.from({ length: 200 }, (_, i) => ({
+      first_ordinal: i * 2 + 1,
+      last_ordinal: i * 2 + 2,
+      body_b64: bytesToB64(new Uint8Array(256).fill(i & 0xff)),
+    }));
+    const pub = await apiRequest(storeKey, "/v1/publish", {
+      body: {
+        packs: [
+          {
+            pack_id: 1,
+            domain: 0,
+            digest: makeIdHex(999),
+            length: 256,
+            directory_b64: makePackDirectoryB64(0, 256, 1),
+          },
+        ],
+        objects,
+        inode_values: inodeValues,
+        signatures: [],
+      },
+    });
+    expect(pub.status).toBe(200);
+
+    const snap = await apiRequest(storeKey, "/v1/snapshot", { body: { compact: false } });
+    expect(snap.status).toBe(200);
+    // 3 meta rows + 1 pack + 400 objects + 200 inode_value_blocks = 604 rows
+    expect(snap.json.row_count).toBe(604);
+
+    const dl = await apiRequest(storeKey, "/v1/snapshot", { method: "GET" });
+    expect(dl.status).toBe(200);
+    const lines = dl.text.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(lines.length).toBe(606); // header + 604 rows + footer
+    expect(lines[0].type).toBe("header");
+    expect(lines[lines.length - 1].type).toBe("footer");
+    expect(lines[lines.length - 1].row_count).toBe(604);
+    const objRows = lines.filter((l) => l.type === "row" && l.table === "object_location");
+    expect(objRows.length).toBe(400);
+    const ivbRows = lines.filter((l) => l.type === "row" && l.table === "inode_value_block");
+    expect(ivbRows.length).toBe(200);
   });
 });
