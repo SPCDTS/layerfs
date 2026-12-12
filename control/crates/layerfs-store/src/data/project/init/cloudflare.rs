@@ -25,7 +25,10 @@ pub fn add_project_stoppable(
     }
     let deadline = crate::data::project::init::worker::deadline(add.timeout_ms)?;
     let counters = Arc::new(layerfs_project::InitCounters::new());
-    let selection = crate::backend::cloudflare::open::selection(home, record)?;
+    let mut selection = crate::backend::cloudflare::open::selection(home, record)?;
+    // Project init builds and uploads new packs; skip background prefetch of unrelated packs
+    // so open_writable does not spawn R2 GETs or stall close() joining prefetch threads.
+    selection.prefetch_max_packs = 0;
     let history = |text: &str| HistoryName::new(text).map_err(failed);
     let stack = LayerStackId::from_authority(crate::data::project::init::worker::sixteen(random()?));
     let branch = BranchId::from_authority(crate::data::project::init::worker::sixteen(random()?));

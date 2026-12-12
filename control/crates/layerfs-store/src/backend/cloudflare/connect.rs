@@ -460,8 +460,8 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         binding: layerfs_home::record::token::random()?.to_vec(),
         cursor_key: layerfs_home::record::token::random()?,
     };
-    let binding = match found_binding {
-        Some(binding) => binding,
+    let (binding, prelisted) = match found_binding {
+        Some(binding) => (binding, None),
         None => init_do(&probe, &fresh)?,
     };
 
@@ -474,7 +474,10 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         .with("cursor", SdkValue::Bytes(fresh.cursor_key.to_vec()))
         .with_new_login_revision()?;
 
-    let listed = list_remote_projects(home_dir, name, &record, &probe)?;
+    let listed = match prelisted {
+        Some(items) => items,
+        None => list_remote_projects(home_dir, name, &record, &probe)?,
+    };
     let _lock = layerfs_home::lock::home::take(home_dir)?;
     if paths::store_record(home_dir, name).exists() {
         return Err(refused("Exists", format!("a Store named {name} exists")));
@@ -504,9 +507,14 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
     Ok(answer(&record, "connected", Some(&names)))
 }
 
-fn init_do(probe: &CloudflareSelection, identity: &Identity) -> Result<Vec<u8>> {
+fn init_do(
+    probe: &CloudflareSelection,
+    identity: &Identity,
+) -> Result<(Vec<u8>, Option<Vec<crate::data::project::frame::ListedProject>>)> {
+    let mut init_probe = probe.clone();
+    init_probe.prefetch_max_packs = 0;
     let handles = CloudflareHandles::create(
-        probe,
+        &init_probe,
         StoragePolicy::frozen_default(),
         &HistoryCatalogConfig {
             binding_key: identity.binding.clone(),
@@ -516,11 +524,28 @@ fn init_do(probe: &CloudflareSelection, identity: &Identity) -> Result<Vec<u8>> 
     );
     match handles {
         Ok(h) => {
+            let listed = layerfs_project::store::projects(&h.history)
+                .map(|stacks| {
+                    stacks
+                        .into_iter()
+                        .map(|stack| crate::data::project::frame::ListedProject {
+                            name: stack.name.as_str().to_owned(),
+                            stack: stack.id,
+                            head: Some(layerfs_protocol::sdk::node_text(
+                                layerfs_history::NodeId::Layer(stack.head_layer),
+                            )),
+                            size: None,
+                        })
+                        .collect()
+                })
+                .map_err(|err| refused("Failed", format!("failed listing Cloudflare projects: {err}")));
             h.close();
-            Ok(identity.binding.clone())
+            Ok((identity.binding.clone(), Some(listed?)))
         }
         Err(PersistenceError::Refused { status }) if status.contains("already_initialized") => {
-            open::read_binding(probe).map_err(|r| check::at_step(r, ConnectionStep::Identity))
+            let binding =
+                open::read_binding(probe).map_err(|r| check::at_step(r, ConnectionStep::Identity))?;
+            Ok((binding, None))
         }
         Err(err) => Err(check::at_step(
             refused(
@@ -541,8 +566,14 @@ fn list_remote_projects(
     record: &StoreRecord,
     probe: &CloudflareSelection,
 ) -> Result<Vec<crate::data::project::frame::ListedProject>> {
-    let open_args = OpenArgs::cloudflare_dialled(home_dir, name, record, probe);
-    crate::admin::open::service::with_service(&open_args, |service| listing::listed(service, false))
+    let mut read_probe = probe.clone();
+    read_probe.prefetch_max_packs = 0;
+    let identity = crate::admin::record::identity::identity_in(record)?;
+    let open_args = OpenArgs::cloudflare_dialled(home_dir, name, record, &read_probe);
+    let service = open::open_cloudflare_read_args(&open_args, &identity)?;
+    let listed = listing::listed(&service, false);
+    drop(service);
+    listed
 }
 
 fn record_projects(
