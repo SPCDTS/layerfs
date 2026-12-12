@@ -19,7 +19,7 @@ pub(super) fn probe(probe: &Probe<'_>, record: &StoreRecord, _identity: &Identit
         cancelled: None,
     };
     let mut seen = Vec::new();
-    let res = layerfs_store::backend::cloudflare::check::diagnose_store(
+    let res = layerfs_store::backend::cloudflare::check::diagnose_store_reach(
         probe.home,
         record,
         options,
@@ -32,49 +32,38 @@ pub(super) fn probe(probe: &Probe<'_>, record: &StoreRecord, _identity: &Identit
     if probe.expired() || matches!(&res, Err(refusal) if refusal.code == "Timeout") {
         return Verdict::unchecked(Reason::Timeout, Some(CONNECTION));
     }
-    if let Err(err) = &res {
-        observed::record(
-            probe.home,
-            record.name(),
-            None,
-            &Reach::failed(&err.message),
-        );
-        if let Some(fail) = seen.iter().find(|o| o.outcome == Outcome::Fail) {
-            let step = fail.id.strip_prefix("store.connection.").unwrap_or(fail.id);
+    match res {
+        Ok(reached) => {
+            observed::record(probe.home, record.name(), None, &Reach::of(&Ok(reached)));
+        }
+        Err(err) => {
+            observed::record(
+                probe.home,
+                record.name(),
+                None,
+                &Reach::failed(&err.message),
+            );
+            if let Some(fail) = seen.iter().find(|o| o.outcome == Outcome::Fail) {
+                let step = fail.id.strip_prefix("store.connection.").unwrap_or(fail.id);
+                return Verdict::found(
+                    Status::Error,
+                    CONNECTION,
+                    format!("this computer cannot connect: {}", fail.message),
+                )
+                .evidence(SdkValue::map([("step", SdkValue::text(step))]))
+                .no_fix(UNREACHED);
+            }
             return Verdict::found(
                 Status::Error,
                 CONNECTION,
-                format!("this computer cannot connect: {}", fail.message),
+                format!("this computer cannot connect: {}", err.message),
             )
-            .evidence(SdkValue::map([("step", SdkValue::text(step))]))
+            .evidence(SdkValue::map([("step", SdkValue::text("login"))]))
             .no_fix(UNREACHED);
         }
-        return Verdict::found(
-            Status::Error,
-            CONNECTION,
-            format!("this computer cannot connect: {}", err.message),
-        )
-        .evidence(SdkValue::map([("step", SdkValue::text("login"))]))
-        .no_fix(UNREACHED);
     }
-    here(probe, record);
     let _ = seen;
     Findings::default().end()
-}
-
-fn here(probe: &Probe<'_>, record: &StoreRecord) {
-    if probe.expired() {
-        return;
-    }
-    let checked = layerfs_store::backend::cloudflare::reach::reach_here(
-        probe.home,
-        record,
-        probe.deadline.saturating_duration_since(std::time::Instant::now()),
-    );
-    if checked.is_err() && probe.expired() {
-        return;
-    }
-    observed::record(probe.home, record.name(), None, &Reach::of(&checked));
 }
 
 #[allow(dead_code)]
