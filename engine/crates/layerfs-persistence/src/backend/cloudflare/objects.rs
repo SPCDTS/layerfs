@@ -347,25 +347,12 @@ impl PackPersistence for CloudflareStorage {
                     answers[idx] = Some(PersistedPack::authenticate(read.pack, cached).map(GroupReadAnswer::Whole));
                     continue;
                 }
-            } else {
-                let mut hit = Vec::with_capacity(read.ranges.len());
-                let mut all_hit = true;
-                for r in &read.ranges {
-                    match self
-                        .cache
-                        .get_range(read.pack.key.as_bytes(), read.pack.length, r.offset, r.length)?
-                    {
-                        Some(b) => hit.push(b),
-                        None => {
-                            all_hit = false;
-                            break;
-                        }
-                    }
-                }
-                if all_hit {
-                    answers[idx] = Some(Ok(GroupReadAnswer::Ranges(hit)));
-                    continue;
-                }
+            } else if let Some(hit) =
+                self.cache
+                    .get_ranges(read.pack.key.as_bytes(), read.pack.length, &read.ranges)?
+            {
+                answers[idx] = Some(Ok(GroupReadAnswer::Ranges(hit)));
+                continue;
             }
             tasks.push((idx, read.clone()));
         }
@@ -412,11 +399,20 @@ impl PackPersistence for CloudflareStorage {
         }
         let infos = self.read_pack_infos(&[id])?;
         let (info, directory) = infos.into_iter().next().ok_or(PersistenceError::Missing)?;
-        if let Some(whole) = self.cache.get_whole(info.key.as_bytes(), info.length)? {
+        if let Some(handle) = self.cache.get_handle(info.key.as_bytes(), info.length)? {
             return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
-                let end = offset.checked_add(dst.len()).ok_or(PersistenceError::Malformed)?;
-                let slice = whole.get(offset..end).ok_or(PersistenceError::Malformed)?;
-                dst.copy_from_slice(slice);
+                if let Some(end) = offset.checked_add(dst.len()) {
+                    if end <= directory.len() {
+                        dst.copy_from_slice(&directory[offset..end]);
+                        return Ok(());
+                    }
+                }
+                if handle.read_exact_at(dst, offset as u64).is_ok() {
+                    return Ok(());
+                }
+                self.cache.invalidate_open_fd(info.key.as_bytes());
+                let slice = self.fetch_pack_range_raw(info, offset, dst.len())?;
+                dst.copy_from_slice(&slice);
                 Ok(())
             });
         }

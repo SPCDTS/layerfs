@@ -1,64 +1,238 @@
 //! Local NVMe/disk pack cache at `<cache_dir>/cloudflare/<store_hash>/packs/<digest[0..2]>/<digest>.pack`.
-use super::codec::hex_encode;
-use layerfs_storage::port::PersistenceError;
+use layerfs_storage::port::{PackRange, PersistenceError};
 use nix::sys::statvfs::statvfs;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 const WAL_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_OPEN_FDS: usize = 32;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
+pub(crate) struct CachedFile {
+    file: File,
+    len: u64,
+}
+
+impl CachedFile {
+    pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        self.file.read_exact_at(buf, offset)
+    }
+}
+
+#[derive(Debug)]
+struct OpenFdEntry {
+    digest: [u8; 32],
+    file: Arc<CachedFile>,
+    last_used: u64,
+}
+
+#[derive(Debug)]
+struct LruNode {
+    digest: [u8; 32],
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CacheEntry {
+    size: u64,
+    slot: usize,
+}
+
+#[derive(Debug)]
 struct CacheIndex {
-    entries: HashMap<[u8; 32], u64>,
-    lru: VecDeque<[u8; 32]>,
+    entries: HashMap<[u8; 32], CacheEntry>,
+    slots: Vec<Option<LruNode>>,
+    free_slots: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     pinned: HashMap<[u8; 32], usize>,
     total_bytes: u64,
+    open_fds: Vec<OpenFdEntry>,
+    fd_tick: u64,
 }
 
 impl CacheIndex {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            lru: VecDeque::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            head: None,
+            tail: None,
             pinned: HashMap::new(),
             total_bytes: 0,
+            open_fds: Vec::with_capacity(MAX_OPEN_FDS),
+            fd_tick: 0,
         }
+    }
+
+    fn unlink_slot(&mut self, slot: usize) {
+        let Some(node) = self.slots[slot].as_ref() else {
+            return;
+        };
+        let prev = node.prev;
+        let next = node.next;
+        match prev {
+            Some(p) => {
+                if let Some(pnode) = self.slots[p].as_mut() {
+                    pnode.next = next;
+                }
+            }
+            None => self.head = next,
+        }
+        match next {
+            Some(n) => {
+                if let Some(nnode) = self.slots[n].as_mut() {
+                    nnode.prev = prev;
+                }
+            }
+            None => self.tail = prev,
+        }
+        if let Some(node) = self.slots[slot].as_mut() {
+            node.prev = None;
+            node.next = None;
+        }
+    }
+
+    fn push_back_slot(&mut self, slot: usize) {
+        let prev_tail = self.tail;
+        if let Some(node) = self.slots[slot].as_mut() {
+            node.prev = prev_tail;
+            node.next = None;
+        }
+        match prev_tail {
+            Some(t) => {
+                if let Some(tnode) = self.slots[t].as_mut() {
+                    tnode.next = Some(slot);
+                }
+            }
+            None => self.head = Some(slot),
+        }
+        self.tail = Some(slot);
+    }
+
+    fn alloc_slot(&mut self, digest: [u8; 32]) -> usize {
+        let node = LruNode {
+            digest,
+            prev: None,
+            next: None,
+        };
+        if let Some(slot) = self.free_slots.pop() {
+            self.slots[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.slots.len();
+            self.slots.push(Some(node));
+            slot
+        }
+    }
+
+    fn free_slot(&mut self, slot: usize) {
+        self.unlink_slot(slot);
+        self.slots[slot] = None;
+        self.free_slots.push(slot);
     }
 
     fn touch(&mut self, digest: &[u8; 32]) {
-        if self.entries.contains_key(digest) {
-            if let Some(pos) = self.lru.iter().position(|d| d == digest) {
-                self.lru.remove(pos);
-            }
-            self.lru.push_back(*digest);
+        let Some(entry) = self.entries.get(digest) else {
+            return;
+        };
+        let slot = entry.slot;
+        if self.tail == Some(slot) {
+            return;
         }
+        self.unlink_slot(slot);
+        self.push_back_slot(slot);
     }
 
     fn record_insert(&mut self, digest: [u8; 32], size: u64) {
-        if let Some(prev) = self.entries.insert(digest, size) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev);
+        if let Some(existing) = self.entries.get_mut(&digest) {
+            let prev_size = existing.size;
+            let slot = existing.slot;
+            existing.size = size;
+            self.total_bytes = self.total_bytes.saturating_sub(prev_size).saturating_add(size);
+            if self.tail != Some(slot) {
+                self.unlink_slot(slot);
+                self.push_back_slot(slot);
+            }
+            return;
         }
+        let slot = self.alloc_slot(digest);
+        self.push_back_slot(slot);
+        self.entries.insert(digest, CacheEntry { size, slot });
         self.total_bytes = self.total_bytes.saturating_add(size);
-        if let Some(pos) = self.lru.iter().position(|d| *d == digest) {
-            self.lru.remove(pos);
+    }
+
+    fn remove_open_fd(&mut self, digest: &[u8; 32]) {
+        if let Some(pos) = self.open_fds.iter().position(|e| &e.digest == digest) {
+            self.open_fds.swap_remove(pos);
         }
-        self.lru.push_back(digest);
+    }
+
+    fn get_open_fd(&mut self, digest: &[u8; 32]) -> Option<Arc<CachedFile>> {
+        let pos = self.open_fds.iter().position(|e| &e.digest == digest)?;
+        self.fd_tick = self.fd_tick.wrapping_add(1);
+        self.open_fds[pos].last_used = self.fd_tick;
+        let file = Arc::clone(&self.open_fds[pos].file);
+        self.touch(digest);
+        Some(file)
+    }
+
+    fn insert_open_fd(&mut self, digest: [u8; 32], file: Arc<CachedFile>) {
+        self.fd_tick = self.fd_tick.wrapping_add(1);
+        if let Some(entry) = self.open_fds.iter_mut().find(|e| e.digest == digest) {
+            entry.file = file;
+            entry.last_used = self.fd_tick;
+            return;
+        }
+        if self.open_fds.len() >= MAX_OPEN_FDS {
+            if let Some((evict_pos, _)) = self
+                .open_fds
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+            {
+                self.open_fds.swap_remove(evict_pos);
+            }
+        }
+        self.open_fds.push(OpenFdEntry {
+            digest,
+            file,
+            last_used: self.fd_tick,
+        });
     }
 
     fn remove_entry(&mut self, digest: &[u8; 32]) {
-        if let Some(size) = self.entries.remove(digest) {
-            self.total_bytes = self.total_bytes.saturating_sub(size);
+        self.remove_open_fd(digest);
+        if let Some(entry) = self.entries.remove(digest) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.size);
+            self.free_slot(entry.slot);
         }
-        if let Some(pos) = self.lru.iter().position(|d| d == digest) {
-            self.lru.remove(pos);
+    }
+
+    fn pop_evictable(&mut self) -> Option<[u8; 32]> {
+        let mut cursor = self.head;
+        while let Some(slot) = cursor {
+            let Some(node) = self.slots[slot].as_ref() else {
+                break;
+            };
+            let digest = node.digest;
+            let next = node.next;
+            if !self.pinned.contains_key(&digest) {
+                self.remove_entry(&digest);
+                return Some(digest);
+            }
+            cursor = next;
         }
+        None
     }
 }
 
@@ -83,8 +257,9 @@ impl PackCache {
     }
 
     fn pack_path(&self, digest: &[u8; 32]) -> PathBuf {
-        let hex = hex_encode(digest);
-        self.packs_dir.join(&hex[0..2]).join(format!("{hex}.pack"))
+        let rel = pack_rel_path(digest);
+        let rel_str = std::str::from_utf8(&rel).expect("ascii hex path");
+        self.packs_dir.join(rel_str)
     }
 
     fn scan_existing(&self) {
@@ -175,38 +350,84 @@ impl PackCache {
         }
     }
 
+    pub(crate) fn invalidate_open_fd(&self, digest: &[u8; 32]) {
+        if let Ok(mut idx) = self.index.lock() {
+            idx.remove_open_fd(digest);
+        }
+    }
+
+    fn get_cached_file(
+        &self,
+        digest: &[u8; 32],
+        min_len: Option<usize>,
+        exact_len: Option<usize>,
+    ) -> Option<Arc<CachedFile>> {
+        if let Ok(mut idx) = self.index.lock() {
+            if let Some(cached) = idx.get_open_fd(digest) {
+                let len_ok = exact_len.is_none_or(|exp| cached.len as usize == exp)
+                    && min_len.is_none_or(|min| cached.len as usize >= min);
+                if len_ok {
+                    return Some(cached);
+                }
+                idx.remove_entry(digest);
+                drop(idx);
+                let _ = fs::remove_file(self.pack_path(digest));
+                return None;
+            }
+        }
+
+        let path = self.pack_path(digest);
+        let file = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Ok(mut idx) = self.index.lock() {
+                    idx.remove_entry(digest);
+                }
+                return None;
+            }
+            Err(_) => return None,
+        };
+        let Ok(meta) = file.metadata() else {
+            return None;
+        };
+        let file_len = meta.len();
+        let len_ok = exact_len.is_none_or(|exp| file_len as usize == exp)
+            && min_len.is_none_or(|min| file_len as usize >= min);
+        if !len_ok {
+            let _ = fs::remove_file(&path);
+            if let Ok(mut idx) = self.index.lock() {
+                idx.remove_entry(digest);
+            }
+            return None;
+        }
+        let cached = Arc::new(CachedFile { file, len: file_len });
+        if let Ok(mut idx) = self.index.lock() {
+            idx.record_insert(*digest, file_len);
+            idx.insert_open_fd(*digest, Arc::clone(&cached));
+        }
+        Some(cached)
+    }
+
+    pub(crate) fn get_handle(
+        &self,
+        digest: &[u8; 32],
+        expected_pack_len: usize,
+    ) -> Result<Option<Arc<CachedFile>>, PersistenceError> {
+        Ok(self.get_cached_file(digest, None, Some(expected_pack_len)))
+    }
+
     pub(crate) fn get_whole(
         &self,
         digest: &[u8; 32],
         expected_len: usize,
     ) -> Result<Option<Vec<u8>>, PersistenceError> {
-        let path = self.pack_path(digest);
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Ok(mut idx) = self.index.lock() {
-                    idx.remove_entry(digest);
-                }
-                return Ok(None);
-            }
-            Err(_) => return Ok(None),
-        };
-        let Ok(meta) = file.metadata() else {
+        let Some(cached) = self.get_cached_file(digest, None, Some(expected_len)) else {
             return Ok(None);
         };
-        if meta.len() as usize != expected_len {
-            let _ = fs::remove_file(&path);
-            if let Ok(mut idx) = self.index.lock() {
-                idx.remove_entry(digest);
-            }
-            return Ok(None);
-        }
         let mut buf = vec![0u8; expected_len];
-        if file.read_exact_at(&mut buf, 0).is_err() {
+        if cached.read_exact_at(&mut buf, 0).is_err() {
+            self.invalidate_open_fd(digest);
             return Ok(None);
-        }
-        if let Ok(mut idx) = self.index.lock() {
-            idx.touch(digest);
         }
         Ok(Some(buf))
     }
@@ -218,89 +439,98 @@ impl PackCache {
         offset: usize,
         len: usize,
     ) -> Result<Option<Vec<u8>>, PersistenceError> {
-        if offset.checked_add(len).is_none_or(|end| end > expected_pack_len) {
+        let Some(end) = offset.checked_add(len).filter(|e| *e <= expected_pack_len) else {
             return Err(PersistenceError::Malformed);
-        }
-        let path = self.pack_path(digest);
-        let file = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Ok(mut idx) = self.index.lock() {
-                    idx.remove_entry(digest);
-                }
-                return Ok(None);
-            }
-            Err(_) => return Ok(None),
         };
-        let Ok(meta) = file.metadata() else {
+        let Some(cached) = self.get_cached_file(digest, Some(end), None) else {
             return Ok(None);
         };
-        if (meta.len() as usize) < offset + len {
-            let _ = fs::remove_file(&path);
-            if let Ok(mut idx) = self.index.lock() {
-                idx.remove_entry(digest);
-            }
-            return Ok(None);
-        }
         let mut buf = vec![0u8; len];
-        if file.read_exact_at(&mut buf, offset as u64).is_err() {
+        if cached.read_exact_at(&mut buf, offset as u64).is_err() {
+            self.invalidate_open_fd(digest);
             return Ok(None);
-        }
-        if let Ok(mut idx) = self.index.lock() {
-            idx.touch(digest);
         }
         Ok(Some(buf))
     }
 
-    /// Best-effort write-through into local pack cache. Silently skips caching
-    /// if the disk falls below WAL headroom or budget even after LRU eviction.
-    pub(crate) fn put_pack(&self, digest: &[u8; 32], bytes: &[u8]) {
-        if self.configured_max_bytes == 0 || bytes.is_empty() {
-            return;
+    pub(crate) fn get_ranges(
+        &self,
+        digest: &[u8; 32],
+        expected_pack_len: usize,
+        ranges: &[PackRange],
+    ) -> Result<Option<Vec<Vec<u8>>>, PersistenceError> {
+        let mut max_end = 0usize;
+        for r in ranges {
+            let end = r
+                .offset
+                .checked_add(r.length)
+                .filter(|e| *e <= expected_pack_len)
+                .ok_or(PersistenceError::Malformed)?;
+            max_end = max_end.max(end);
+        }
+        let Some(cached) = self.get_cached_file(digest, Some(max_end), None) else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let mut buf = vec![0u8; r.length];
+            if cached.read_exact_at(&mut buf, r.offset as u64).is_err() {
+                self.invalidate_open_fd(digest);
+                return Ok(None);
+            }
+            out.push(buf);
+        }
+        Ok(Some(out))
+    }
+
+    fn prepare_write_slot(&self, digest: &[u8; 32], len: u64) -> Option<(PathBuf, PathBuf)> {
+        if self.configured_max_bytes == 0 || len == 0 {
+            return None;
         }
         let (budget, avail) = self.effective_budget_bytes();
-        if avail < WAL_HEADROOM_BYTES || budget < bytes.len() as u64 {
-            return;
+        if avail < WAL_HEADROOM_BYTES || budget < len {
+            return None;
         }
         let high_water = budget.saturating_mul(90) / 100;
         let low_water = budget.saturating_mul(80) / 100;
 
+        let already_indexed = self
+            .index
+            .lock()
+            .ok()
+            .is_some_and(|idx| idx.entries.contains_key(digest));
+        let dest = self.pack_path(digest);
+        if already_indexed && dest.is_file() {
+            if let Ok(mut idx) = self.index.lock() {
+                idx.touch(digest);
+            }
+            return None;
+        }
+
         let mut to_unlink: Vec<PathBuf> = Vec::new();
         {
             let Ok(mut idx) = self.index.lock() else {
-                return;
+                return None;
             };
-            if idx.entries.contains_key(digest) && self.pack_path(digest).is_file() {
-                idx.touch(digest);
-                return;
+            if already_indexed {
+                // External unlink detected outside lock; drop stale metadata/FD.
+                idx.remove_entry(digest);
             }
-            if idx.total_bytes.saturating_add(bytes.len() as u64) > high_water {
-                let target = low_water.saturating_sub(bytes.len() as u64);
-                let mut skipped: HashSet<[u8; 32]> = HashSet::new();
+            if idx.total_bytes.saturating_add(len) > high_water {
+                let target = low_water.saturating_sub(len);
                 while idx.total_bytes > target {
-                    let Some(candidate) = idx.lru.pop_front() else {
+                    let Some(candidate) = idx.pop_evictable() else {
                         break;
                     };
-                    if idx.pinned.contains_key(&candidate) {
-                        if skipped.insert(candidate) {
-                            idx.lru.push_back(candidate);
-                        } else {
-                            idx.lru.push_back(candidate);
-                            break;
-                        }
-                        continue;
-                    }
-                    if let Some(size) = idx.entries.remove(&candidate) {
-                        idx.total_bytes = idx.total_bytes.saturating_sub(size);
-                        to_unlink.push(self.pack_path(&candidate));
-                    }
+                    to_unlink.push(self.pack_path(&candidate));
                 }
             }
-            if idx.total_bytes.saturating_add(bytes.len() as u64) > budget {
+            if idx.total_bytes.saturating_add(len) > budget {
+                drop(idx);
                 for path in to_unlink {
                     let _ = fs::remove_file(path);
                 }
-                return;
+                return None;
             }
         }
 
@@ -308,20 +538,26 @@ impl PackCache {
             let _ = fs::remove_file(path);
         }
 
-        let dest = self.pack_path(digest);
-        let Some(parent) = dest.parent() else {
-            return;
-        };
+        let parent = dest.parent()?;
         if fs::create_dir_all(parent).is_err() {
-            return;
+            return None;
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let hex = hex_encode(digest);
+        let hex = super::codec::hex_encode(digest);
         let temp = parent.join(format!(
             "{hex}.part.{}.{}.{seq}",
             std::process::id(),
             thread_hash()
         ));
+        Some((temp, dest))
+    }
+
+    /// Best-effort write-through into local pack cache. Silently skips caching
+    /// if the disk falls below WAL headroom or budget even after LRU eviction.
+    pub(crate) fn put_pack(&self, digest: &[u8; 32], bytes: &[u8]) {
+        let Some((temp, dest)) = self.prepare_write_slot(digest, bytes.len() as u64) else {
+            return;
+        };
         let Ok(mut f) = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -334,16 +570,13 @@ impl PackCache {
             let _ = fs::remove_file(&temp);
             return;
         }
-        let ok_len = f
-            .metadata()
-            .map(|m| m.len() == bytes.len() as u64)
-            .unwrap_or(false);
         drop(f);
-        if !ok_len || fs::rename(&temp, &dest).is_err() {
+        if fs::rename(&temp, &dest).is_err() {
             let _ = fs::remove_file(&temp);
             return;
         }
         if let Ok(mut idx) = self.index.lock() {
+            idx.remove_open_fd(digest);
             idx.record_insert(*digest, bytes.len() as u64);
         }
     }
@@ -351,6 +584,20 @@ impl PackCache {
     pub(crate) fn cached_bytes(&self) -> u64 {
         self.index.lock().map_or(0, |i| i.total_bytes)
     }
+}
+
+fn pack_rel_path(digest: &[u8; 32]) -> [u8; 72] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 72];
+    out[0] = HEX[(digest[0] >> 4) as usize];
+    out[1] = HEX[(digest[0] & 0x0f) as usize];
+    out[2] = b'/';
+    for (i, &b) in digest.iter().enumerate() {
+        out[3 + i * 2] = HEX[(b >> 4) as usize];
+        out[3 + i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out[67..72].copy_from_slice(b".pack");
+    out
 }
 
 fn thread_hash() -> u64 {
