@@ -2,7 +2,7 @@
 use layerfs_storage::port::{PackRange, PersistenceError};
 use nix::sys::statvfs::statvfs;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::FileExt;
@@ -14,7 +14,23 @@ use std::time::UNIX_EPOCH;
 const WAL_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_OPEN_FDS: usize = 32;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
+const MAX_EVICTION_LOG: usize = 2048;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StreamPutOutcome {
+    Admitted,
+    AlreadyCached,
+    SkippedBudget,
+    IntegrityRejected,
+    IoFailed,
+}
+
+enum PrepareSlot {
+    Ready(PathBuf, PathBuf),
+    AlreadyCached,
+    SkippedBudget,
+}
 
 #[derive(Debug)]
 pub(crate) struct CachedFile {
@@ -46,6 +62,8 @@ struct LruNode {
 struct CacheEntry {
     size: u64,
     slot: usize,
+    prefetched: bool,
+    used_by_fg: bool,
 }
 
 #[derive(Debug)]
@@ -59,6 +77,7 @@ struct CacheIndex {
     total_bytes: u64,
     open_fds: Vec<OpenFdEntry>,
     fd_tick: u64,
+    evicted: VecDeque<[u8; 32]>,
 }
 
 impl CacheIndex {
@@ -73,7 +92,15 @@ impl CacheIndex {
             total_bytes: 0,
             open_fds: Vec::with_capacity(MAX_OPEN_FDS),
             fd_tick: 0,
+            evicted: VecDeque::new(),
         }
+    }
+
+    fn note_evicted(&mut self, digest: [u8; 32]) {
+        if self.evicted.len() >= MAX_EVICTION_LOG {
+            self.evicted.pop_front();
+        }
+        self.evicted.push_back(digest);
     }
 
     fn unlink_slot(&mut self, slot: usize) {
@@ -156,10 +183,17 @@ impl CacheIndex {
     }
 
     fn record_insert(&mut self, digest: [u8; 32], size: u64) {
+        self.record_insert_with_origin(digest, size, false);
+    }
+
+    fn record_insert_with_origin(&mut self, digest: [u8; 32], size: u64, prefetched: bool) {
         if let Some(existing) = self.entries.get_mut(&digest) {
             let prev_size = existing.size;
             let slot = existing.slot;
             existing.size = size;
+            if !prefetched {
+                existing.prefetched = false;
+            }
             self.total_bytes = self.total_bytes.saturating_sub(prev_size).saturating_add(size);
             if self.tail != Some(slot) {
                 self.unlink_slot(slot);
@@ -169,8 +203,25 @@ impl CacheIndex {
         }
         let slot = self.alloc_slot(digest);
         self.push_back_slot(slot);
-        self.entries.insert(digest, CacheEntry { size, slot });
+        self.entries.insert(
+            digest,
+            CacheEntry {
+                size,
+                slot,
+                prefetched,
+                used_by_fg: false,
+            },
+        );
         self.total_bytes = self.total_bytes.saturating_add(size);
+    }
+
+    fn mark_fg_use(&mut self, digest: &[u8; 32]) -> Option<u64> {
+        let entry = self.entries.get_mut(digest)?;
+        if entry.prefetched && !entry.used_by_fg {
+            entry.used_by_fg = true;
+            return Some(entry.size);
+        }
+        None
     }
 
     fn remove_open_fd(&mut self, digest: &[u8; 32]) {
@@ -217,6 +268,7 @@ impl CacheIndex {
         if let Some(entry) = self.entries.remove(digest) {
             self.total_bytes = self.total_bytes.saturating_sub(entry.size);
             self.free_slot(entry.slot);
+            self.note_evicted(*digest);
         }
     }
 
@@ -326,6 +378,14 @@ impl PackCache {
         (cap, avail)
     }
 
+    pub(crate) fn can_cache_len(&self, len: usize) -> bool {
+        if self.configured_max_bytes == 0 || len == 0 {
+            return false;
+        }
+        let (budget, avail) = self.effective_budget_bytes();
+        avail >= WAL_HEADROOM_BYTES && budget >= len as u64
+    }
+
     pub(crate) fn has_pack(&self, digest: &[u8; 32]) -> bool {
         if let Ok(idx) = self.index.lock() {
             if idx.entries.contains_key(digest) {
@@ -404,7 +464,8 @@ impl PackCache {
         }
         let cached = Arc::new(CachedFile { file, len: file_len });
         if let Ok(mut idx) = self.index.lock() {
-            idx.record_insert(*digest, file_len);
+            let keep_prefetched = idx.entries.get(digest).is_some_and(|e| e.prefetched);
+            idx.record_insert_with_origin(*digest, file_len, keep_prefetched);
             idx.insert_open_fd(*digest, Arc::clone(&cached));
         }
         Some(cached)
@@ -485,13 +546,13 @@ impl PackCache {
         Ok(Some(out))
     }
 
-    fn prepare_write_slot(&self, digest: &[u8; 32], len: u64) -> Option<(PathBuf, PathBuf)> {
+    fn prepare_write_slot(&self, digest: &[u8; 32], len: u64) -> PrepareSlot {
         if self.configured_max_bytes == 0 || len == 0 {
-            return None;
+            return PrepareSlot::SkippedBudget;
         }
         let (budget, avail) = self.effective_budget_bytes();
         if avail < WAL_HEADROOM_BYTES || budget < len {
-            return None;
+            return PrepareSlot::SkippedBudget;
         }
         let high_water = budget.saturating_mul(90) / 100;
         let low_water = budget.saturating_mul(80) / 100;
@@ -506,13 +567,13 @@ impl PackCache {
             if let Ok(mut idx) = self.index.lock() {
                 idx.touch(digest);
             }
-            return None;
+            return PrepareSlot::AlreadyCached;
         }
 
         let mut to_unlink: Vec<PathBuf> = Vec::new();
         {
             let Ok(mut idx) = self.index.lock() else {
-                return None;
+                return PrepareSlot::SkippedBudget;
             };
             if already_indexed {
                 // External unlink detected outside lock; drop stale metadata/FD.
@@ -532,7 +593,7 @@ impl PackCache {
                 for path in to_unlink {
                     let _ = fs::remove_file(path);
                 }
-                return None;
+                return PrepareSlot::SkippedBudget;
             }
         }
 
@@ -540,9 +601,11 @@ impl PackCache {
             let _ = fs::remove_file(path);
         }
 
-        let parent = dest.parent()?;
+        let Some(parent) = dest.parent() else {
+            return PrepareSlot::SkippedBudget;
+        };
         if fs::create_dir_all(parent).is_err() {
-            return None;
+            return PrepareSlot::SkippedBudget;
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let hex = super::codec::hex_encode(digest);
@@ -551,58 +614,64 @@ impl PackCache {
             std::process::id(),
             thread_hash()
         ));
-        Some((temp, dest))
+        PrepareSlot::Ready(temp, dest)
     }
 
-    /// Best-effort write-through into local pack cache. Silently skips caching
-    /// if the disk falls below WAL headroom or budget even after LRU eviction.
-    pub(crate) fn put_pack(&self, digest: &[u8; 32], bytes: &[u8]) {
-        let Some((temp, dest)) = self.prepare_write_slot(digest, bytes.len() as u64) else {
-            return;
+    /// Best-effort write-through into local pack cache. Returns `true` if the
+    /// pack is present in cache after the call, or `false` if skipped/failed.
+    pub(crate) fn put_pack(&self, digest: &[u8; 32], bytes: &[u8]) -> bool {
+        let (temp, dest) = match self.prepare_write_slot(digest, bytes.len() as u64) {
+            PrepareSlot::Ready(t, d) => (t, d),
+            PrepareSlot::AlreadyCached => return true,
+            PrepareSlot::SkippedBudget => return false,
         };
         let Ok(mut f) = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)
         else {
-            return;
+            return false;
         };
         if f.write_all(bytes).is_err() || f.sync_data().is_err() {
             drop(f);
             let _ = fs::remove_file(&temp);
-            return;
+            return false;
         }
         drop(f);
         if fs::rename(&temp, &dest).is_err() {
             let _ = fs::remove_file(&temp);
-            return;
+            return false;
         }
         if let Ok(mut idx) = self.index.lock() {
             idx.remove_open_fd(digest);
             idx.record_insert(*digest, bytes.len() as u64);
         }
+        true
     }
 
     /// Streams an immutable pack into a temp `.part` file while hashing SHA-256,
     /// then syncs and atomically promotes it into `PackCache`.
-    pub(crate) fn put_pack_streaming<F>(
+    pub(crate) fn put_pack_streaming_origin<F>(
         &self,
         digest: &[u8; 32],
         expected_len: usize,
+        prefetched: bool,
         fetch: F,
-    ) -> Result<bool, PersistenceError>
+    ) -> Result<StreamPutOutcome, PersistenceError>
     where
         F: FnOnce(&mut dyn Write) -> Result<u64, PersistenceError>,
     {
-        let Some((temp, dest)) = self.prepare_write_slot(digest, expected_len as u64) else {
-            return Ok(false);
+        let (temp, dest) = match self.prepare_write_slot(digest, expected_len as u64) {
+            PrepareSlot::Ready(t, d) => (t, d),
+            PrepareSlot::AlreadyCached => return Ok(StreamPutOutcome::AlreadyCached),
+            PrepareSlot::SkippedBudget => return Ok(StreamPutOutcome::SkippedBudget),
         };
         let Ok(file) = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&temp)
         else {
-            return Ok(false);
+            return Ok(StreamPutOutcome::IoFailed);
         };
         let mut writer = HashingWriter {
             inner: BufWriter::with_capacity(STREAM_BUF_BYTES, file),
@@ -610,35 +679,52 @@ impl PackCache {
             written: 0,
         };
         let res = fetch(&mut writer);
-        if res.is_err() || writer.inner.flush().is_err() {
+        if let Err(e) = res {
             drop(writer);
             let _ = fs::remove_file(&temp);
-            return match res {
-                Err(e) => Err(e),
-                Ok(_) => Ok(false),
-            };
+            return Err(e);
+        }
+        if writer.inner.flush().is_err() {
+            drop(writer);
+            let _ = fs::remove_file(&temp);
+            return Ok(StreamPutOutcome::IoFailed);
         }
         let actual_hash: [u8; 32] = writer.hasher.finalize().into();
         let written = writer.written;
         let Ok(file) = writer.inner.into_inner() else {
             let _ = fs::remove_file(&temp);
-            return Ok(false);
+            return Ok(StreamPutOutcome::IoFailed);
         };
-        if written != expected_len as u64 || actual_hash != *digest || file.sync_data().is_err() {
+        if written != expected_len as u64 || actual_hash != *digest {
             drop(file);
             let _ = fs::remove_file(&temp);
-            return Ok(false);
+            return Ok(StreamPutOutcome::IntegrityRejected);
+        }
+        if file.sync_data().is_err() {
+            drop(file);
+            let _ = fs::remove_file(&temp);
+            return Ok(StreamPutOutcome::IoFailed);
         }
         drop(file);
         if fs::rename(&temp, &dest).is_err() {
             let _ = fs::remove_file(&temp);
-            return Ok(false);
+            return Ok(StreamPutOutcome::IoFailed);
         }
         if let Ok(mut idx) = self.index.lock() {
             idx.remove_open_fd(digest);
-            idx.record_insert(*digest, expected_len as u64);
+            idx.record_insert_with_origin(*digest, expected_len as u64, prefetched);
         }
-        Ok(true)
+        Ok(StreamPutOutcome::Admitted)
+    }
+
+    pub(crate) fn drain_evictions(&self, out: &mut Vec<[u8; 32]>) {
+        if let Ok(mut idx) = self.index.lock() {
+            out.extend(idx.evicted.drain(..));
+        }
+    }
+
+    pub(crate) fn mark_fg_use(&self, digest: &[u8; 32]) -> Option<u64> {
+        self.index.lock().ok()?.mark_fg_use(digest)
     }
 
     pub(crate) fn cached_bytes(&self) -> u64 {

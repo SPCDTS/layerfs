@@ -41,7 +41,7 @@ pub use backend::sqlite::session::thread_work::{
 };
 pub use config::cloudflare::{
     Acquisition as CloudflareAcquisition, CloudflareHandles, CloudflareLaneHold, CloudflareR2Config,
-    CloudflareSelection, Storage as CloudflareStorage,
+    CloudflareReadMetrics, CloudflareReadPolicy, CloudflareSelection, Storage as CloudflareStorage,
 };
 pub use config::postgresql::{
     PostgresAcquisition, PostgresHandles, PostgresLaneHold, PostgresStorage,

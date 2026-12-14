@@ -4,11 +4,15 @@
 mod objects_read;
 use super::client::{parse_change_entries, DoClient, DoError};
 use super::codec::{hex_encode, JsonValue};
+use super::coordination::{
+    check_not_closed, InFlightCoordinator, PackAccessTracker,
+};
 use super::lease::LeaseHandle;
 use super::local_catalog::LocalCatalog;
 use super::merge_scratch::CloudflareScratch;
 use super::pack_cache::PackCache;
 use super::prefetch::PrefetchHandle;
+use super::read_metrics::{CloudflareReadMetrics, ReadMetricsRecorder};
 use super::objects_publish::{build_publish_waves, parse_lost_ids};
 pub(crate) use super::objects_sql::{
     inode_values_tx, locate_chains_tx, locate_tx, read_pack_rows_tx, read_policy_tx,
@@ -16,6 +20,7 @@ pub(crate) use super::objects_sql::{
 };
 use crate::backend::error::BackendError;
 use crate::backend::sqlite::session::rows;
+use crate::config::cloudflare::CloudflareReadPolicy;
 use crate::s3::{RemoteError, S3Client};
 use crate::SqlWork;
 use layerfs_content::ObjectId;
@@ -32,7 +37,7 @@ use layerfs_storage::port::{
 };
 use layerfs_storage::StoragePolicy;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub(super) const SPAN_FILL: usize = 8 * 1024;
@@ -53,6 +58,11 @@ pub struct CloudflareStorage {
     prefetch: Mutex<Option<PrefetchHandle>>,
     local_reads: AtomicU64,
     r2_ops: AtomicU64,
+    pub(crate) metrics: Arc<ReadMetricsRecorder>,
+    pub(crate) coordinator: Arc<InFlightCoordinator>,
+    pub(crate) access_tracker: Mutex<PackAccessTracker>,
+    pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) read_policy: CloudflareReadPolicy,
 }
 
 impl std::fmt::Debug for CloudflareStorage {
@@ -76,6 +86,10 @@ impl CloudflareStorage {
         _binding: Vec<u8>,
         lease: Option<LeaseHandle>,
         prefetch: Option<PrefetchHandle>,
+        metrics: Arc<ReadMetricsRecorder>,
+        coordinator: Arc<InFlightCoordinator>,
+        closed: Arc<AtomicBool>,
+        read_policy: CloudflareReadPolicy,
     ) -> Self {
         Self {
             client,
@@ -90,7 +104,27 @@ impl CloudflareStorage {
             prefetch: Mutex::new(prefetch),
             local_reads: AtomicU64::new(0),
             r2_ops: AtomicU64::new(0),
+            metrics,
+            coordinator,
+            access_tracker: Mutex::new(PackAccessTracker::default()),
+            closed,
+            read_policy,
         }
+    }
+
+    /// Enables or disables detailed bounded read/prefetch diagnostics.
+    pub fn set_read_metrics_enabled(&self, enabled: bool) {
+        self.metrics.set_enabled(enabled);
+    }
+
+    /// Returns a snapshot of bounded read/prefetch diagnostics.
+    pub fn read_metrics(&self) -> CloudflareReadMetrics {
+        self.metrics.snapshot()
+    }
+
+    /// Resets bounded read/prefetch diagnostic counters.
+    pub fn reset_read_metrics(&self) {
+        self.metrics.reset();
     }
 
     /// Merge build records over local temporary SQLite scratch; writable sessions only.
@@ -114,8 +148,9 @@ impl CloudflareStorage {
         self.catalog.sync(&self.client).map_err(Into::into)
     }
 
-    /// Cancels background prefetch and releases the active DO mount lease.
+    /// Cancels background prefetch, aborts in-flight read waiters, and releases the active DO mount lease.
     pub fn close(&self) {
+        self.coordinator.signal_close();
         if let Ok(mut guard) = self.prefetch.lock() {
             if let Some(mut handle) = guard.take() {
                 handle.cancel();
@@ -144,21 +179,7 @@ impl CloudflareStorage {
     }
 
     pub(crate) fn fetch_whole_pack(&self, info: PackInfo) -> Result<PersistedPack, PersistenceError> {
-        if let Some(bytes) = self.cache.get_whole(info.key.as_bytes(), info.length)? {
-            return PersistedPack::authenticate(info, bytes);
-        }
-        let key = pack_r2_key(&info);
-        self.r2_ops.fetch_add(1, Ordering::Relaxed);
-        let mut bytes = Vec::with_capacity(info.length);
-        self.r2
-            .download_file(&key, None, &mut bytes)
-            .map_err(s3_to_persistence)?;
-        if bytes.len() != info.length {
-            return Err(PersistenceError::Malformed);
-        }
-        let pack = PersistedPack::authenticate(info, bytes)?;
-        self.cache.put_pack(info.key.as_bytes(), pack.body());
-        Ok(pack)
+        objects_read::fetch_whole_pack_impl(self, info)
     }
 
     pub(super) fn fetch_pack_range_raw(
@@ -167,22 +188,7 @@ impl CloudflareStorage {
         offset: usize,
         len: usize,
     ) -> Result<Vec<u8>, PersistenceError> {
-        if let Some(bytes) = self
-            .cache
-            .get_range(info.key.as_bytes(), info.length, offset, len)?
-        {
-            return Ok(bytes);
-        }
-        let key = pack_r2_key(&info);
-        self.r2_ops.fetch_add(1, Ordering::Relaxed);
-        let bytes = self
-            .r2
-            .get_bytes(&key, Some((offset as u64, len as u64)))
-            .map_err(s3_to_persistence)?;
-        if bytes.len() != len {
-            return Err(PersistenceError::Malformed);
-        }
-        Ok(bytes)
+        objects_read::fetch_pack_range_raw_impl(self, info, offset, len)
     }
 }
 
@@ -263,6 +269,9 @@ impl PackPersistence for CloudflareStorage {
         if ids.is_empty() {
             return Ok(());
         }
+        if self.read_policy == CloudflareReadPolicy::Coordinated {
+            check_not_closed(&self.closed)?;
+        }
         let unique: Vec<i64> = ids
             .iter()
             .copied()
@@ -285,8 +294,15 @@ impl PackPersistence for CloudflareStorage {
         let mut results: Vec<Option<PersistedPack>> = vec![None; infos.len()];
         let mut misses: Vec<(usize, PackInfo)> = Vec::new();
         for (idx, (info, _)) in infos.iter().enumerate() {
+            let hit_started = std::time::Instant::now();
             if let Some(bytes) = self.cache.get_whole(info.key.as_bytes(), info.length)? {
-                results[idx] = Some(PersistedPack::authenticate(*info, bytes)?);
+                let pack = PersistedPack::authenticate(*info, bytes)?;
+                self.metrics.note_fg_cache_hit_whole();
+                if let Some(used_bytes) = self.cache.mark_fg_use(info.key.as_bytes()) {
+                    self.metrics.note_prefetched_pack_used(used_bytes);
+                }
+                self.metrics.record_fg_latency(hit_started.elapsed());
+                results[idx] = Some(pack);
             } else {
                 misses.push((idx, *info));
             }
@@ -326,6 +342,9 @@ impl PackPersistence for CloudflareStorage {
         if reads.is_empty() {
             return Ok(());
         }
+        if self.read_policy == CloudflareReadPolicy::Coordinated {
+            check_not_closed(&self.closed)?;
+        }
         let mut bytes: usize = 0;
         for read in reads {
             let req = if read.ranges.is_empty() {
@@ -346,18 +365,38 @@ impl PackPersistence for CloudflareStorage {
         let mut tasks: Vec<(usize, GroupRead)> = Vec::new();
 
         for (idx, read) in reads.iter().enumerate() {
+            let hit_started = std::time::Instant::now();
             if read.ranges.is_empty() {
                 if let Some(cached) = self
                     .cache
                     .get_whole(read.pack.key.as_bytes(), read.pack.length)?
                 {
-                    answers[idx] = Some(PersistedPack::authenticate(read.pack, cached).map(GroupReadAnswer::Whole));
+                    match PersistedPack::authenticate(read.pack, cached) {
+                        Ok(pack) => {
+                            self.metrics.note_fg_cache_hit_whole();
+                            if let Some(used_bytes) =
+                                self.cache.mark_fg_use(read.pack.key.as_bytes())
+                            {
+                                self.metrics.note_prefetched_pack_used(used_bytes);
+                            }
+                            self.metrics.record_fg_latency(hit_started.elapsed());
+                            answers[idx] = Some(Ok(GroupReadAnswer::Whole(pack)));
+                        }
+                        Err(e) => {
+                            answers[idx] = Some(Err(e));
+                        }
+                    }
                     continue;
                 }
             } else if let Some(hit) =
                 self.cache
                     .get_ranges(read.pack.key.as_bytes(), read.pack.length, &read.ranges)?
             {
+                self.metrics.note_fg_cache_hit_range();
+                if let Some(used_bytes) = self.cache.mark_fg_use(read.pack.key.as_bytes()) {
+                    self.metrics.note_prefetched_pack_used(used_bytes);
+                }
+                self.metrics.record_fg_latency(hit_started.elapsed());
                 answers[idx] = Some(Ok(GroupReadAnswer::Ranges(hit)));
                 continue;
             }
@@ -628,7 +667,7 @@ pub(crate) fn upload_packs_parallel(
     Ok(())
 }
 
-fn pack_r2_key(info: &PackInfo) -> String {
+pub(super) fn pack_r2_key(info: &PackInfo) -> String {
     format!("packs/{}", hex_encode(info.key.as_bytes()))
 }
 
