@@ -903,7 +903,12 @@ fn count_json_array_items(body: &str, key: &str) -> usize {
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex_dec(hex: &str) -> Vec<u8> {

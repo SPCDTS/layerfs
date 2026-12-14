@@ -67,7 +67,10 @@ fn opt_b64(obj: &JsonValue, key: &str) -> Result<Option<Vec<u8>>, BackendError> 
 }
 
 fn opt_str_owned(obj: &JsonValue, key: &str) -> Result<Option<String>, BackendError> {
-    Ok(obj.opt_str(key).ok_or_else(err_integrity)?.map(str::to_owned))
+    Ok(obj
+        .opt_str(key)
+        .ok_or_else(err_integrity)?
+        .map(str::to_owned))
 }
 
 fn opt_i64(obj: &JsonValue, key: &str) -> Result<Option<i64>, BackendError> {
@@ -330,7 +333,10 @@ pub(crate) fn apply_snapshot_row(
     Ok(None)
 }
 
-pub(crate) fn apply_store_totals(tx: &Transaction<'_>, row: &JsonValue) -> Result<(), BackendError> {
+pub(crate) fn apply_store_totals(
+    tx: &Transaction<'_>,
+    row: &JsonValue,
+) -> Result<(), BackendError> {
     exec_cached(
         tx,
         "INSERT OR REPLACE INTO store_totals (
@@ -370,7 +376,10 @@ pub(crate) fn apply_change_entry(
         }
         "publish" => apply_publication(tx, p)?,
         "commit_fused" => {
-            if let Some(pub_val) = p.get("publication").filter(|v| !matches!(v, JsonValue::Null)) {
+            if let Some(pub_val) = p
+                .get("publication")
+                .filter(|v| !matches!(v, JsonValue::Null))
+            {
                 apply_publication(tx, pub_val)?;
             }
             if let Some(hints) = p.get("binding_hint_blocks").and_then(JsonValue::as_array) {
@@ -390,7 +399,10 @@ pub(crate) fn apply_change_entry(
             exec_cached(
                 tx,
                 "UPDATE branch SET head_commit_id = ?1 WHERE branch_id = ?2",
-                params![req_hex(adv, "head_commit_id", 33)?, req_hex(adv, "branch_id", 17)?],
+                params![
+                    req_hex(adv, "head_commit_id", 33)?,
+                    req_hex(adv, "branch_id", 17)?
+                ],
             )?;
         }
         "initialize_layerstack" => {
@@ -462,7 +474,10 @@ pub(crate) fn apply_change_entry(
             exec_cached(
                 tx,
                 "UPDATE branch SET head_commit_id = ?1 WHERE branch_id = ?2",
-                params![req_hex(adv, "head_commit_id", 33)?, req_hex(adv, "branch_id", 17)?],
+                params![
+                    req_hex(adv, "head_commit_id", 33)?,
+                    req_hex(adv, "branch_id", 17)?
+                ],
             )?;
         }
         "add_layer" => {
@@ -497,16 +512,27 @@ pub(crate) fn apply_change_entry(
             exec_cached(
                 tx,
                 "UPDATE layer_stack SET head_layer_id = ?1 WHERE layer_stack_id = ?2",
-                params![req_hex(adv, "head_layer_id", 33)?, req_hex(adv, "layer_stack_id", 17)?],
+                params![
+                    req_hex(adv, "head_layer_id", 33)?,
+                    req_hex(adv, "layer_stack_id", 17)?
+                ],
             )?;
-            super::catalog_apply_history::absorb_layer_local(tx, &stack_id, &source_commit, height)?;
+            super::catalog_apply_history::absorb_layer_local(
+                tx,
+                &stack_id,
+                &source_commit,
+                height,
+            )?;
         }
         "merge_branch" | "merge_into_branch" => {
             if let Some(c) = p.get("commit").filter(|v| !matches!(v, JsonValue::Null)) {
                 insert_commit_row(tx, c)?;
                 bump_serial(tx, req_i64(c, "history_serial")? + 1)?;
             }
-            if let Some(cl) = p.get("commit_lineage").filter(|v| !matches!(v, JsonValue::Null)) {
+            if let Some(cl) = p
+                .get("commit_lineage")
+                .filter(|v| !matches!(v, JsonValue::Null))
+            {
                 insert_commit_lineage(tx, cl)?;
             }
             let snap = p.get("snapshot").ok_or_else(err_integrity)?;
@@ -659,7 +685,10 @@ fn apply_publication(tx: &Transaction<'_>, p: &JsonValue) -> Result<(), BackendE
             )?;
         }
     }
-    if let Some(rel) = p.get("release_ordinals").filter(|v| !matches!(v, JsonValue::Null)) {
+    if let Some(rel) = p
+        .get("release_ordinals")
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
         let first = req_i64(rel, "first")?;
         let count = req_i64(rel, "count")?;
         if count > 0 {

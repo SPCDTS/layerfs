@@ -76,6 +76,7 @@ impl std::fmt::Debug for CloudflareStorage {
 }
 
 impl CloudflareStorage {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         client: Arc<DoClient>,
         catalog: Arc<LocalCatalog>,
@@ -529,7 +530,7 @@ impl PackPersistence for CloudflareStorage {
                         [],
                         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
                     )
-                    .map_err(|e| rows::error(e))
+                    .map_err(rows::error)
                 })
                 .map_err(PersistenceError::from)?;
             return Ok(Reserved {
@@ -681,8 +682,7 @@ pub(crate) fn upload_packs_parallel(
             storage
                 .cache
                 .put_pack(pack.info().key.as_bytes(), pack.body());
-            let res = spawned.join().map_err(|_| PersistenceError::Uncertain)?;
-            res
+            spawned.join().map_err(|_| PersistenceError::Uncertain)?
         });
     }
     for chunk in packs.chunks(MAX_PARALLEL_R2) {

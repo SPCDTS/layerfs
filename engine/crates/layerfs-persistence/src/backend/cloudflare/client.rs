@@ -4,11 +4,11 @@
 mod client_wire;
 
 use super::codec::JsonValue;
+use crate::backend::error::BackendError;
 use client_wire::{
     has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
     read_head, response_framing, FramedStream, Framing,
 };
-use crate::backend::error::BackendError;
 use layerfs_history::error::{
     GcHolder, HistoryError, HolderKind, HolderState, Missing, MountHolders, MovedState, NameHolder,
     NameSource, NameTakenState, OpConflict,
@@ -53,7 +53,6 @@ pub(crate) enum DoError {
 }
 
 impl DoError {
-
     pub(crate) fn into_persistence(self) -> PersistenceError {
         match self {
             Self::Invalid(msg) => PersistenceError::Refused {
@@ -542,7 +541,8 @@ impl DoClient {
             req_buf.extend_from_slice(payload);
         }
 
-        let uncertain = |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
+        let uncertain =
+            |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
         conn.write_all(&req_buf)
             .map_err(|e| uncertain(format!("send head: {e}")))?;
         if !coalesce && !payload.is_empty() {
@@ -556,7 +556,8 @@ impl DoClient {
         let framing = response_framing(method, status, &headers).map_err(uncertain)?;
         let until_close = matches!(framing, Framing::Close);
         let mut resp_body = Vec::new();
-        read_body_into(&mut reader, framing, &mut resp_body, SMALL_BODY_LIMIT).map_err(uncertain)?;
+        read_body_into(&mut reader, framing, &mut resp_body, SMALL_BODY_LIMIT)
+            .map_err(uncertain)?;
         let reusable = is_reusable(version, until_close, &reader, &headers);
         drop(reader);
         if reusable {
@@ -576,7 +577,11 @@ impl DoClient {
         body: Option<&JsonValue>,
     ) -> Result<(u16, BTreeMap<String, String>, JsonValue), DoError> {
         let encoded = body.map(|b| b.to_json_string());
-        let reply = self.send_raw(method, v1_path_and_query, encoded.as_deref().map(str::as_bytes))?;
+        let reply = self.send_raw(
+            method,
+            v1_path_and_query,
+            encoded.as_deref().map(str::as_bytes),
+        )?;
         let text = std::str::from_utf8(&reply.body).map_err(|_| {
             DoError::Unknown(format!("{method} {v1_path_and_query}: non-UTF-8 reply"))
         })?;
@@ -761,11 +766,7 @@ pub(crate) fn parse_change_entries(val: &JsonValue) -> Result<Vec<ChangeEntry>, 
             .get("payload")
             .cloned()
             .ok_or_else(|| DoError::Unknown("change entry missing payload".to_owned()))?;
-        out.push(ChangeEntry {
-            seq,
-            kind,
-            payload,
-        });
+        out.push(ChangeEntry { seq, kind, payload });
     }
     Ok(out)
 }

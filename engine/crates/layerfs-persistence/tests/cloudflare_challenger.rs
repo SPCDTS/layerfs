@@ -9,9 +9,7 @@ use layerfs_history::records::{
 };
 use layerfs_history::{CommitStatistics, HistoryCatalog, HistoryCatalogConfig, HistoryError};
 use layerfs_persistence::s3::{Credentials, Limits, RemoteError, S3Client, S3Config};
-use layerfs_persistence::{
-    CloudflareHandles, CloudflareR2Config, CloudflareSelection, Fused,
-};
+use layerfs_persistence::{CloudflareHandles, CloudflareR2Config, CloudflareSelection, Fused};
 use layerfs_storage::location::{
     InodeValueRow, LocatedChains, ObjectLocation, PackDomain, PackInfo, SignatureRow,
 };
@@ -328,9 +326,7 @@ fn dispatch_r2(
             match fault {
                 DoFault::None => HttpAction::Reply(200, "application/octet-stream", Vec::new()),
                 DoFault::DropAfterApply => HttpAction::DropSocket,
-                DoFault::TruncateBodyAfterApply => {
-                    HttpAction::TruncateBody(b"partial".to_vec())
-                }
+                DoFault::TruncateBodyAfterApply => HttpAction::TruncateBody(b"partial".to_vec()),
                 DoFault::Http500JsonAfterApply | DoFault::Http500TextAfterApply => {
                     HttpAction::Reply(
                         500,
@@ -401,8 +397,7 @@ fn dispatch_do(
             let cid = layerfs_history::identity::CatalogId::derive(&b_bytes).unwrap();
             st.catalog_id_hex = hex_enc(&cid.to_bytes());
             st.r2_prefix = json_str(body_str, "r2_prefix").unwrap_or_default();
-            st.trace_salt_hex =
-                json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
+            st.trace_salt_hex = json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
             let resp = format!(
                 r#"{{"ok":true,"catalog_id":"{}","incarnation":{},"head_seq":0}}"#,
                 st.catalog_id_hex, st.incarnation
@@ -453,7 +448,9 @@ fn dispatch_do(
                 .iter()
                 .filter(|(seq, _, _)| *seq > after)
                 .map(|(seq, kind, payload)| {
-                    format!(r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#)
+                    format!(
+                        r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#
+                    )
                 })
                 .collect();
             let resp = format!(
@@ -477,7 +474,8 @@ fn dispatch_do(
                 r#"{{"next_pack_id":{},"next_ordinal":{}}}"#,
                 st.next_pack_id, st.next_ordinal
             );
-            st.changes.push((seq, "reserve".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "reserve".to_owned(), payload.clone()));
             let resp = format!(
                 r#"{{"first_pack_id":{first_pack},"first_ordinal":{first_ord},"head_seq":{seq},"incarnation":{},"change_entries":[{{"seq":{seq},"kind":"reserve","payload":{payload},"created_ms":100}}]}}"#,
                 st.incarnation
@@ -493,7 +491,8 @@ fn dispatch_do(
                 payload.pop();
                 payload.push_str(r#","totals_delta":{"canonical":0,"stored":0,"metadata":0}}"#);
             }
-            st.changes.push((seq, "publish".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "publish".to_owned(), payload.clone()));
             let fault = std::mem::replace(&mut st.next_publish_fault, DoFault::None);
             let resp = format!(
                 r#"{{"lost":[],"head_seq":{seq},"incarnation":{},"change_entries":[{{"seq":{seq},"kind":"publish","payload":{payload},"created_ms":100}}]}}"#,
@@ -508,7 +507,8 @@ fn dispatch_do(
                 DoFault::Http500JsonAfterApply => HttpAction::Reply(
                     500,
                     "application/json",
-                    br#"{"error":{"code":"internal_error","message":"boom after commit"}}"#.to_vec(),
+                    br#"{"error":{"code":"internal_error","message":"boom after commit"}}"#
+                        .to_vec(),
                 ),
                 DoFault::Http500TextAfterApply => {
                     HttpAction::Reply(500, "text/plain", b"Internal Server Error".to_vec())
@@ -557,7 +557,8 @@ fn dispatch_do(
             let payload = format!(
                 r#"{{"publication":{pub_payload},"binding_hint_blocks":[],"commit":{commit_json},"commit_lineage":{{"commit_id":"{cid_hex}","run":"{run_hex}","depth":{depth},"newest":{serial},"merged":null}},"branch_advance":{{"branch_id":"{branch_hex}","head_commit_id":"{cid_hex}"}}}}"#
             );
-            st.changes.push((seq, "commit_fused".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "commit_fused".to_owned(), payload.clone()));
             let resp = format!(
                 r#"{{"outcome":"committed","commit_id":"{cid_hex}","history_serial":{serial},"displaced_id":null,"created_ms":1000,"head_seq":{seq},"incarnation":{},"change_entries":[{{"seq":{seq},"kind":"commit_fused","payload":{payload},"created_ms":100}}]}}"#,
                 st.incarnation
@@ -572,7 +573,8 @@ fn dispatch_do(
                 DoFault::Http500JsonAfterApply => HttpAction::Reply(
                     500,
                     "application/json",
-                    br#"{"error":{"code":"internal_error","message":"boom after commit"}}"#.to_vec(),
+                    br#"{"error":{"code":"internal_error","message":"boom after commit"}}"#
+                        .to_vec(),
                 ),
                 DoFault::Http500TextAfterApply => {
                     HttpAction::Reply(500, "text/plain", b"Internal Server Error".to_vec())
@@ -669,15 +671,21 @@ fn handle_history_op(body_str: &str, st: &mut AdvState) -> HttpAction {
             let p = format!(
                 r#"{{"layer_stack":{rec},"genesis_layer":{{"layer_id":"{gen_hex}","layer_stack_id":"{stack}","root_id":"{root}","logical":{logical},"history_serial":{serial}}}}}"#
             );
-            (format!(r#"{{"stack":{rec}}}"#), Some("initialize_layerstack"), p)
+            (
+                format!(r#"{{"stack":{rec}}}"#),
+                Some("initialize_layerstack"),
+                p,
+            )
         }
         "fork" => {
             let stack = json_str(body_str, "stack").unwrap();
             let branch = json_str(body_str, "branch").unwrap();
             let name = json_str(body_str, "name").unwrap();
             let base = json_str(body_str, "layer").unwrap_or_else(|| st.stacks[&stack].3.clone());
-            st.branches
-                .insert(branch.clone(), (stack.clone(), name.clone(), base.clone(), None));
+            st.branches.insert(
+                branch.clone(),
+                (stack.clone(), name.clone(), base.clone(), None),
+            );
             let s = &st.stacks[&stack];
             let snap = format!(
                 r#"{{"branch":{{"id":"{branch}","stack":"{stack}","name":"{name}","base_layer":"{base}","head_commit":null,"forked_from":"{base}"}},"stack":{{"id":"{stack}","name":"{}","scope":"{}","profile":"{}","head_layer":"{}"}}}}"#,
@@ -695,7 +703,8 @@ fn handle_history_op(body_str: &str, st: &mut AdvState) -> HttpAction {
     let change_arr = if let Some(kind) = change_kind {
         st.head_seq += 1;
         let seq = st.head_seq;
-        st.changes.push((seq, kind.to_owned(), payload_json.clone()));
+        st.changes
+            .push((seq, kind.to_owned(), payload_json.clone()));
         format!(r#"[{{"seq":{seq},"kind":"{kind}","payload":{payload_json},"created_ms":100}}]"#)
     } else {
         "[]".to_owned()
@@ -767,7 +776,12 @@ fn json_int(src: &str, key: &str) -> Option<i64> {
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex_dec(hex: &str) -> Vec<u8> {
@@ -818,7 +832,14 @@ fn valid_pack_bytes(domain: PackDomain, seed: u8, total_len: usize) -> Vec<u8> {
 
 fn setup_stack_and_branch(
     handles: &CloudflareHandles,
-) -> (LayerStackId, BranchId, layerfs_history::LayerId, ObjectId, ObjectId, ObjectId) {
+) -> (
+    LayerStackId,
+    BranchId,
+    layerfs_history::LayerId,
+    ObjectId,
+    ObjectId,
+    ObjectId,
+) {
     let scope = ObjectId::for_bytes(b"ch2-scope");
     let profile = ObjectId::for_bytes(b"ch2-profile");
     let gen_root = ObjectId::for_bytes(b"ch2-gen-root");
@@ -939,7 +960,10 @@ fn probe1_one_attempt_rule_and_custody_resolution_under_faults() {
             matches!(dup_err, Fused::Race),
             "{label}: duplicate attempt should return Fused::Race, got {dup_err:?}"
         );
-        assert_eq!(srv.state.lock().unwrap().fused_requests - fused_dup_before, 1);
+        assert_eq!(
+            srv.state.lock().unwrap().fused_requests - fused_dup_before,
+            1
+        );
 
         prev_head = Some(resolved.id);
         prev_root = next_root;
@@ -1035,7 +1059,10 @@ fn probe1_one_attempt_rule_and_custody_resolution_under_faults() {
             release_ordinals: None,
         })
         .unwrap_err();
-    eprintln!("[probe1] r2 put drop err = {err:?}, r2_puts delta = {}", srv.state.lock().unwrap().r2_puts - r2_puts_before);
+    eprintln!(
+        "[probe1] r2 put drop err = {err:?}, r2_puts delta = {}",
+        srv.state.lock().unwrap().r2_puts - r2_puts_before
+    );
     assert_eq!(err, PersistenceError::Uncertain);
     assert_eq!(srv.state.lock().unwrap().r2_puts - r2_puts_before, 1);
 
@@ -1146,7 +1173,13 @@ fn probe2_concurrent_pack_cache_eviction_and_enoent_fallback() {
     let mut locs = Vec::new();
     handles
         .storage
-        .locate(&[ObjectId::for_bytes(&[b'p', 2]), ObjectId::for_bytes(&[b'p', 3])], &mut locs)
+        .locate(
+            &[
+                ObjectId::for_bytes(&[b'p', 2]),
+                ObjectId::for_bytes(&[b'p', 3]),
+            ],
+            &mut locs,
+        )
         .unwrap();
     let p2_info = locs
         .iter()
@@ -1390,7 +1423,11 @@ fn probe3_concurrent_sync_and_open_same_cache_dir() {
     let final_seq = h2.storage.sync_catalog().unwrap();
     assert_eq!(final_seq, max_seq);
     let last_attempt = CommitAttempt::from_slice(&[20u8; 16]).unwrap();
-    assert!(h2.history.commit_by_attempt(last_attempt).unwrap().is_some());
+    assert!(h2
+        .history
+        .commit_by_attempt(last_attempt)
+        .unwrap()
+        .is_some());
 
     // Now test concurrent writes + sync_catalog simultaneously on h1 (reserving) and h2 (syncing).
     let barrier2 = Arc::new(Barrier::new(2));
@@ -1559,7 +1596,10 @@ fn verify_sigv4(
     assert_eq!(path, expected_path, "request path mismatch");
     assert_eq!(query, expected_query, "request query mismatch");
 
-    let auth = req.headers.get("authorization").expect("authorization header");
+    let auth = req
+        .headers
+        .get("authorization")
+        .expect("authorization header");
     let rest = auth.strip_prefix("AWS4-HMAC-SHA256 ").expect("AWS4 prefix");
     let mut cred = "";
     let mut signed_headers = "";
@@ -1589,10 +1629,7 @@ fn verify_sigv4(
         req.method
     );
     let req_hash: [u8; 32] = Sha256::digest(canonical_req.as_bytes()).into();
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
-        hex_enc(&req_hash)
-    );
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}", hex_enc(&req_hash));
     let k_date = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), date.as_bytes());
     let k_region = hmac_sha256(&k_date, region.as_bytes());
     let k_service = hmac_sha256(&k_region, b"s3");
@@ -1611,9 +1648,14 @@ fn probe4_s3_config_edge_cases() {
     );
 
     // 2. allow_endpoint_path: false refuses path component
-    let path_err =
-        S3Client::new(s3_cfg("http://127.0.0.1:9000/cdn-cgi/local/r2/s3", "", false, false, 4))
-            .unwrap_err();
+    let path_err = S3Client::new(s3_cfg(
+        "http://127.0.0.1:9000/cdn-cgi/local/r2/s3",
+        "",
+        false,
+        false,
+        4,
+    ))
+    .unwrap_err();
     assert!(
         matches!(path_err, RemoteError::Invalid(_)),
         "expected Invalid for endpoint path when allow_endpoint_path=false, got {path_err:?}"
@@ -1677,7 +1719,10 @@ fn probe4_s3_config_edge_cases() {
     ));
     eprintln!(
         "[probe4] double trailing slash with allow_endpoint_path=true: {:?}",
-        double_slash_res.as_ref().map(|_| "Ok").map_err(|e| format!("{e}"))
+        double_slash_res
+            .as_ref()
+            .map(|_| "Ok")
+            .map_err(|e| format!("{e}"))
     );
 
     // 5. Probe max_kept reuse: max_kept=4 vs max_kept=0
@@ -1709,7 +1754,8 @@ fn probe4_s3_config_edge_cases() {
 
     // 6. Probe concurrent max_kept=4 reuse across 4 parallel readers followed by 4 sequential reads.
     {
-        let client = Arc::new(S3Client::new(s3_cfg(&srv.r2_endpoint, "", false, false, 4)).unwrap());
+        let client =
+            Arc::new(S3Client::new(s3_cfg(&srv.r2_endpoint, "", false, false, 4)).unwrap());
         client.put_bytes("k-conc", b"payload-conc").unwrap();
         let accepts_before = srv.state.lock().unwrap().r2_accepts;
         let b = Arc::new(Barrier::new(4));
@@ -1746,7 +1792,13 @@ fn probe4_s3_config_edge_cases() {
 
     // 8. Probe S3Config IPv6 endpoint parsing with allow_endpoint_path=true.
     {
-        let v6_cfg = s3_cfg("http://[::1]:9000/cdn-cgi/local/r2/s3/", "ns", true, false, 4);
+        let v6_cfg = s3_cfg(
+            "http://[::1]:9000/cdn-cgi/local/r2/s3/",
+            "ns",
+            true,
+            false,
+            4,
+        );
         assert!(v6_cfg.validate().is_ok());
     }
 }
@@ -1782,7 +1834,11 @@ fn probe5_cross_dc_75ms_latency_simulation() {
 
     let p1_bytes = Arc::new(valid_pack_bytes(PackDomain::Metadata, 0x11, 8192));
     let p2_bytes = Arc::new(valid_pack_bytes(PackDomain::Payload, 0x22, 16384));
-    let p1 = PublishedPack::seal(resv.first_pack_id, PackDomain::Metadata, Arc::clone(&p1_bytes));
+    let p1 = PublishedPack::seal(
+        resv.first_pack_id,
+        PackDomain::Metadata,
+        Arc::clone(&p1_bytes),
+    );
     let p2 = PublishedPack::seal(
         resv.first_pack_id + 1,
         PackDomain::Payload,
@@ -1899,7 +1955,10 @@ fn probe5_cross_dc_75ms_latency_simulation() {
     let mut warm_packs = Vec::new();
     handles_a
         .storage
-        .read_packs(&[resv.first_pack_id, resv.first_pack_id + 1], &mut warm_packs)
+        .read_packs(
+            &[resv.first_pack_id, resv.first_pack_id + 1],
+            &mut warm_packs,
+        )
         .unwrap();
     let mut warm_grps = Vec::new();
     handles_a
@@ -1939,7 +1998,10 @@ fn probe5_cross_dc_75ms_latency_simulation() {
     };
     let t_cold_meta = Instant::now();
     let mut locs_b = Vec::new();
-    handles_b.storage.locate(&[oid1, oid2], &mut locs_b).unwrap();
+    handles_b
+        .storage
+        .locate(&[oid1, oid2], &mut locs_b)
+        .unwrap();
     let cold_meta_ms = t_cold_meta.elapsed();
     assert_eq!(
         srv.state.lock().unwrap().do_requests - do_c0,
@@ -1951,7 +2013,10 @@ fn probe5_cross_dc_75ms_latency_simulation() {
     let mut cold_packs = Vec::new();
     handles_b
         .storage
-        .read_packs(&[resv.first_pack_id, resv.first_pack_id + 1], &mut cold_packs)
+        .read_packs(
+            &[resv.first_pack_id, resv.first_pack_id + 1],
+            &mut cold_packs,
+        )
         .unwrap();
     let cold_packs_ms = t_cold_packs.elapsed();
     let (do_c1, r2_c1) = {

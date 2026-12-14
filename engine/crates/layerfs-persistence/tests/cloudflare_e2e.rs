@@ -8,6 +8,7 @@
 //! - `LAYERFS_TEST_CF_R2_BUCKET`
 //! - `LAYERFS_TEST_CF_R2_ACCESS_KEY`
 //! - `LAYERFS_TEST_CF_R2_SECRET_KEY`
+//!
 //! Optional:
 //! - `LAYERFS_TEST_CF_R2_REGION` (default `"auto"`)
 //! - `LAYERFS_TEST_CF_R2_PREFIX` (default `""`)
@@ -155,7 +156,9 @@ impl LiveEnv {
 fn require_live_env(test_name: &str) -> Option<LiveEnv> {
     let env = LiveEnv::from_env();
     if env.is_none() {
-        eprintln!("NOT_RUN[{test_name}]: LAYERFS_TEST_CF_WORKER_URL (and/or R2/token vars) is unset");
+        eprintln!(
+            "NOT_RUN[{test_name}]: LAYERFS_TEST_CF_WORKER_URL (and/or R2/token vars) is unset"
+        );
     }
     env
 }
@@ -191,7 +194,14 @@ fn worker_admin_request(
         let (authority, base_path) = match rest.split_once('/') {
             Some((a, p)) => {
                 let p = p.trim_end_matches('/');
-                (a, if p.is_empty() { String::new() } else { format!("/{p}") })
+                (
+                    a,
+                    if p.is_empty() {
+                        String::new()
+                    } else {
+                        format!("/{p}")
+                    },
+                )
             }
             None => (rest, String::new()),
         };
@@ -204,7 +214,8 @@ fn worker_admin_request(
             .expect("resolve worker")
             .next()
             .expect("worker addr");
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect");
+        let mut stream =
+            TcpStream::connect_timeout(&addr, Duration::from_secs(5)).expect("connect");
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
             .unwrap();
@@ -217,7 +228,10 @@ fn worker_admin_request(
         if json_body.is_some() {
             req.push_str("Content-Type: application/json\r\n");
         }
-        req.push_str(&format!("Content-Length: {}\r\n\r\n{payload}", payload.len()));
+        req.push_str(&format!(
+            "Content-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        ));
         stream.write_all(req.as_bytes()).expect("write request");
         stream.flush().expect("flush");
 
@@ -316,15 +330,18 @@ fn cf_e2e_create_open_discover_publish_and_r2_reads() {
     let sel_a = env.selection(&store_key, &prefix, dir_a.path());
 
     // Uninitialized Store returns PersistenceError::Missing.
-    assert_eq!(CloudflareHandles::binding(&sel_a), Err(PersistenceError::Missing));
+    assert_eq!(
+        CloudflareHandles::binding(&sel_a),
+        Err(PersistenceError::Missing)
+    );
 
     let cfg = HistoryCatalogConfig {
         incarnation: 1,
         binding_key: b"live-binding-key-pub-01".to_vec(),
         cursor_key: [0x3c; 32],
     };
-    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg)
-        .expect("create store");
+    let handles_a =
+        CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).expect("create store");
 
     // Duplicate create is refused (409 exists -> Refused).
     assert!(CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).is_err());
@@ -360,7 +377,11 @@ fn cf_e2e_create_open_discover_publish_and_r2_reads() {
     assert_eq!(res1.first_ordinal, 1);
 
     let pack1_bytes = Arc::new(valid_pack_bytes(PackDomain::Metadata, 0x11, 8192));
-    let pack1 = PublishedPack::seal(res1.first_pack_id, PackDomain::Metadata, Arc::clone(&pack1_bytes));
+    let pack1 = PublishedPack::seal(
+        res1.first_pack_id,
+        PackDomain::Metadata,
+        Arc::clone(&pack1_bytes),
+    );
     let oid1 = ObjectId::for_bytes(b"cf-e2e-obj-1");
     let oid2 = ObjectId::for_bytes(b"cf-e2e-obj-2");
 
@@ -416,7 +437,11 @@ fn cf_e2e_create_open_discover_publish_and_r2_reads() {
     assert_eq!(res2.first_ordinal, 2);
 
     let pack2_bytes = Arc::new(valid_pack_bytes(PackDomain::Payload, 0x44, 16384));
-    let pack2 = PublishedPack::seal(res2.first_pack_id, PackDomain::Payload, Arc::clone(&pack2_bytes));
+    let pack2 = PublishedPack::seal(
+        res2.first_pack_id,
+        PackDomain::Payload,
+        Arc::clone(&pack2_bytes),
+    );
     let oid3 = ObjectId::for_bytes(b"cf-e2e-obj-3-delta");
     let pub2 = handles_a
         .storage
@@ -444,7 +469,10 @@ fn cf_e2e_create_open_discover_publish_and_r2_reads() {
     // Verify local 0-RTT metadata & write-through cache reads on machine A.
     let diag_before = handles_a.diagnostics().expect("diag before").round_trips;
     let mut locs = Vec::new();
-    handles_a.storage.locate(&[oid1, oid2, oid3], &mut locs).expect("locate");
+    handles_a
+        .storage
+        .locate(&[oid1, oid2, oid3], &mut locs)
+        .expect("locate");
     assert_eq!(locs.len(), 3);
 
     let mut chain_rows = Vec::new();
@@ -508,7 +536,10 @@ fn cf_e2e_create_open_discover_publish_and_r2_reads() {
     assert_eq!(chains_rows_b.len(), 1);
     assert_eq!(chains_b.chains.len(), 1);
     assert_eq!(chains_b.chains[0].members.len(), 1);
-    assert_eq!(chains_b.chains[0].members[0].pack.pack_id, res1.first_pack_id);
+    assert_eq!(
+        chains_b.chains[0].members[0].pack.pack_id,
+        res1.first_pack_id
+    );
 
     // Force R2 fetch on machine B (whole pack + ranged read_groups + read_scoped_pack).
     let mut packs_b = Vec::new();
@@ -587,8 +618,8 @@ fn cf_e2e_fused_commit_history_and_snapshot_rehydration() {
         binding_key: b"live-binding-key-hist-02".to_vec(),
         cursor_key: [0x7e; 32],
     };
-    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg)
-        .expect("create store");
+    let handles_a =
+        CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).expect("create store");
 
     let scope = ObjectId::for_bytes(b"cf-scope-hist");
     let profile = ObjectId::for_bytes(b"cf-profile-hist");
@@ -638,7 +669,11 @@ fn cf_e2e_fused_commit_history_and_snapshot_rehydration() {
         })
         .expect("reserve for fused tail");
     let pack1_bytes = Arc::new(valid_pack_bytes(PackDomain::Metadata, 0x71, 4128));
-    let pack1 = PublishedPack::seal(res1.first_pack_id, PackDomain::Metadata, Arc::clone(&pack1_bytes));
+    let pack1 = PublishedPack::seal(
+        res1.first_pack_id,
+        PackDomain::Metadata,
+        Arc::clone(&pack1_bytes),
+    );
     let root1 = ObjectId::for_bytes(b"cf-root-1");
     let tail = Publication {
         packs: vec![pack1],
@@ -764,7 +799,10 @@ fn cf_e2e_fused_commit_history_and_snapshot_rehydration() {
         ..req1.clone()
     };
     let lane = handles_a.history.publish_lane().expect("publish_lane");
-    let out2 = handles_a.history.commit_branch(&req2).expect("commit_branch");
+    let out2 = handles_a
+        .history
+        .commit_branch(&req2)
+        .expect("commit_branch");
     let c2 = match out2 {
         CommitOutcome::Committed { record, .. } => record,
         other => panic!("expected Committed, got {other:?}"),
@@ -822,11 +860,19 @@ fn cf_e2e_fused_commit_history_and_snapshot_rehydration() {
         .history
         .gc_register_mount(&intent, stack_id, NodeId::Commit(c2.id))
         .expect("gc_register_mount");
-    handles_a.history.gc_release(&intent.op_id).expect("gc_release");
+    handles_a
+        .history
+        .gc_release(&intent.op_id)
+        .expect("gc_release");
 
     // Generate R2 catalog snapshot + compact change_log on real Worker/DO!
-    let (snap_status, snap_body) =
-        worker_admin_request(&env, &store_key, "POST", "/v1/snapshot", Some(r#"{"compact":true}"#));
+    let (snap_status, snap_body) = worker_admin_request(
+        &env,
+        &store_key,
+        "POST",
+        "/v1/snapshot",
+        Some(r#"{"compact":true}"#),
+    );
     assert_eq!(
         snap_status, 200,
         "POST /v1/snapshot failed: {snap_status} {snap_body}"
@@ -846,7 +892,9 @@ fn cf_e2e_fused_commit_history_and_snapshot_rehydration() {
         },
         ..req1
     };
-    let out3 = committer.commit(None, stack_id, &req3, &[]).expect("commit 3");
+    let out3 = committer
+        .commit(None, stack_id, &req3, &[])
+        .expect("commit 3");
     let c3 = match out3 {
         CommitOutcome::Committed { record, .. } => record,
         other => panic!("expected Committed, got {other:?}"),
@@ -890,7 +938,10 @@ fn cf_e2e_fused_commit_history_and_snapshot_rehydration() {
     // Machine D lagged behind compacted_seq (`applied_seq < compacted_seq`); calling
     // `sync_catalog()` hits `/v1/sync` returning `reset_required: true` and must
     // automatically rehydrate from `/v1/snapshot` + `/v1/sync`!
-    handles_d.storage.sync_catalog().expect("sync_catalog across compaction");
+    handles_d
+        .storage
+        .sync_catalog()
+        .expect("sync_catalog across compaction");
     assert_eq!(
         handles_d
             .history
@@ -920,8 +971,8 @@ fn cf_e2e_lease_release_and_gc_sweep() {
         binding_key: b"live-binding-key-gc-03".to_vec(),
         cursor_key: [0x99; 32],
     };
-    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg)
-        .expect("create store");
+    let handles_a =
+        CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).expect("create store");
 
     let scope = ObjectId::for_bytes(b"cf-scope-gc");
     let profile = ObjectId::for_bytes(b"cf-profile-gc");
@@ -1031,15 +1082,16 @@ fn cf_e2e_lease_release_and_gc_sweep() {
         "GC alarm did not complete in time: {final_status}"
     );
     assert!(
-        final_status.contains("\"swept_packs\":1") && final_status.contains("\"deleted_pack_gc\":1"),
+        final_status.contains("\"swept_packs\":1")
+            && final_status.contains("\"deleted_pack_gc\":1"),
         "expected 1 swept dead pack, got: {final_status}"
     );
 
     // Fresh machine verifies live pack 1 is intact in R2 and swept pack 2 is gone from R2!
     let dir_b = TempDir::new("gc-b");
     let sel_b = env.selection(&store_key, &prefix, dir_b.path());
-    let handles_b = CloudflareHandles::attach_read_only(&sel_b, cfg.cursor_key)
-        .expect("reopen after gc");
+    let handles_b =
+        CloudflareHandles::attach_read_only(&sel_b, cfg.cursor_key).expect("reopen after gc");
 
     let mut live_packs = Vec::new();
     handles_b

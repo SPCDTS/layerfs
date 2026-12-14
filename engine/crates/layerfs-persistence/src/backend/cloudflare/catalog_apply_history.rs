@@ -38,11 +38,31 @@ pub(super) fn apply_tail_change(
                 "DELETE FROM commit_lineage WHERE commit_id IN (SELECT commit_id FROM \"commit\" WHERE layer_stack_id = ?1)",
                 params![&stack],
             )?;
-            exec_cached(tx, "DELETE FROM layer_lineage WHERE layer_stack_id = ?1", params![&stack])?;
-            exec_cached(tx, "DELETE FROM branch WHERE layer_stack_id = ?1", params![&stack])?;
-            exec_cached(tx, "DELETE FROM \"commit\" WHERE layer_stack_id = ?1", params![&stack])?;
-            exec_cached(tx, "DELETE FROM layer WHERE layer_stack_id = ?1", params![&stack])?;
-            exec_cached(tx, "DELETE FROM layer_stack WHERE layer_stack_id = ?1", params![&stack])?;
+            exec_cached(
+                tx,
+                "DELETE FROM layer_lineage WHERE layer_stack_id = ?1",
+                params![&stack],
+            )?;
+            exec_cached(
+                tx,
+                "DELETE FROM branch WHERE layer_stack_id = ?1",
+                params![&stack],
+            )?;
+            exec_cached(
+                tx,
+                "DELETE FROM \"commit\" WHERE layer_stack_id = ?1",
+                params![&stack],
+            )?;
+            exec_cached(
+                tx,
+                "DELETE FROM layer WHERE layer_stack_id = ?1",
+                params![&stack],
+            )?;
+            exec_cached(
+                tx,
+                "DELETE FROM layer_stack WHERE layer_stack_id = ?1",
+                params![&stack],
+            )?;
         }
         "mark_branch_removed" => {
             exec_cached(
@@ -178,7 +198,9 @@ pub(super) fn absorb_layer_local(
         .query_row(params![source_commit], |r| Ok((r.get(0)?, r.get(1)?)))
         .map_err(sql_err)?;
     let before: Option<i64> = tx
-        .prepare_cached("SELECT height FROM absorbed WHERE run = ?1 AND depth >= ?2 ORDER BY depth LIMIT 1")
+        .prepare_cached(
+            "SELECT height FROM absorbed WHERE run = ?1 AND depth >= ?2 ORDER BY depth LIMIT 1",
+        )
         .map_err(sql_err)?
         .query_row(params![&run, depth], |r| r.get(0))
         .optional()
@@ -237,14 +259,22 @@ pub(super) fn absorb_layer_local(
             }
         }
     }
-    exec_cached(tx, "DELETE FROM reach WHERE key = ?1 AND x >= ?2", params![&run, depth])?;
+    exec_cached(
+        tx,
+        "DELETE FROM reach WHERE key = ?1 AND x >= ?2",
+        params![&run, depth],
+    )?;
     exec_cached(
         tx,
         "INSERT INTO reach (key, x, height) VALUES (?1, ?2, ?3)",
         params![&run, depth, height],
     )?;
     if let Some(b) = before {
-        exec_cached(tx, "DELETE FROM reach WHERE key = ?1 AND x >= ?2", params![stack, b])?;
+        exec_cached(
+            tx,
+            "DELETE FROM reach WHERE key = ?1 AND x >= ?2",
+            params![stack, b],
+        )?;
         exec_cached(
             tx,
             "INSERT INTO reach (key, x, height) VALUES (?1, ?2, ?3)",
@@ -271,9 +301,7 @@ fn remove_unreachable_local(tx: &Transaction<'_>, stack: &[u8]) -> Result<(), Ba
     .map_err(sql_err)?;
     loop {
         let added = tx
-            .execute_batch(include_str!(
-                "../../../sql/sqlite/gc/kept_node/expand.sql"
-            ))
+            .execute_batch(include_str!("../../../sql/sqlite/gc/kept_node/expand.sql"))
             .map(|_| tx.changes())
             .map_err(sql_err)?;
         if added == 0 {

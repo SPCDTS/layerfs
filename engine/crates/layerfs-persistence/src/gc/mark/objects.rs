@@ -327,13 +327,12 @@ impl HistoryProvider {
                 }
                 result
             }
-            crate::backend::Engine::Postgres(_) | crate::backend::Engine::Cloudflare(_) => {
-                self.write_snapshot(|tx| {
+            crate::backend::Engine::Postgres(_) | crate::backend::Engine::Cloudflare(_) => self
+                .write_snapshot(|tx| {
                     let mark = mark(tx, budget)?;
                     let keep = decide(tx, &mark)?;
                     Ok((mark, keep))
-                })
-            }
+                }),
         }
     }
 }

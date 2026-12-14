@@ -183,10 +183,7 @@ impl InFlightCoordinator {
     }
 
     /// Tries to start or join a whole-pack flight for `key`.
-    pub(crate) fn join_or_start(
-        self: &Arc<Self>,
-        key: FlightKey,
-    ) -> JoinResult {
+    pub(crate) fn join_or_start(self: &Arc<Self>, key: FlightKey) -> JoinResult {
         let Ok(mut map) = self.slots.lock() else {
             return JoinResult::Bypass;
         };
@@ -281,7 +278,9 @@ impl InFlightCoordinator {
                         self.metrics.note_coalesced_timeout();
                         return WaitOutcome::Timeout;
                     }
-                    let rem = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
+                    let rem = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(50));
                     match slot.cvar.wait_timeout(guard, rem) {
                         Ok((next_guard, _)) => guard = next_guard,
                         Err(_) => return WaitOutcome::Fallback,
@@ -298,7 +297,12 @@ pub(crate) struct FgActivityGuard<'a> {
 
 impl Drop for FgActivityGuard<'_> {
     fn drop(&mut self) {
-        let now_ns = self.coord.start_epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let now_ns = self
+            .coord
+            .start_epoch
+            .elapsed()
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
         self.coord.last_fg_ns.store(now_ns, Ordering::Release);
         self.coord.fg_active.fetch_sub(1, Ordering::AcqRel);
     }
@@ -345,8 +349,7 @@ impl PackAccessTracker {
             let prev_est = (entry.coverage_mask.count_ones() as usize * pack_len).div_ceil(64);
             entry.access_count = entry.access_count.saturating_add(1);
             entry.coverage_mask |= mask;
-            let covered_est =
-                (entry.coverage_mask.count_ones() as usize * pack_len).div_ceil(64);
+            let covered_est = (entry.coverage_mask.count_ones() as usize * pack_len).div_ceil(64);
             return (entry.access_count, prev_est, covered_est);
         }
 

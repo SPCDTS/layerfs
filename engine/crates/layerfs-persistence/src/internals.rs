@@ -592,7 +592,7 @@ impl Drop for SweepTraceGuard {
 
 /// Test-only helpers for Cloudflare codec, DO client one-attempt behavior, and NVMe pack cache.
 pub mod cloudflare {
-    use crate::backend::cloudflare::{codec, client, pack_cache};
+    use crate::backend::cloudflare::{client, codec, pack_cache};
     use layerfs_storage::port::PersistenceError;
     use std::path::Path;
     use std::time::Duration;

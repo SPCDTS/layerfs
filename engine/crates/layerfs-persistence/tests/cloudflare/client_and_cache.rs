@@ -150,7 +150,8 @@ fn pack_cache_writes_reads_evicts_and_handles_enoent() {
     let packs_dir = store_dir.join("packs").join("aa");
     std::fs::create_dir_all(&packs_dir).unwrap();
     // Stale .part.* file should be removed on cache open.
-    let stale = packs_dir.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.part.1.2.3");
+    let stale = packs_dir
+        .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.part.1.2.3");
     std::fs::write(&stale, b"stale").unwrap();
 
     // Budget 24 KiB: each pack is 8 KiB.
@@ -183,7 +184,11 @@ fn pack_cache_writes_reads_evicts_and_handles_enoent() {
     assert!(!cache.has(&d2), "unpinned oldest pack should be evicted");
 
     // External unlink (ENOENT race) returns Ok(None) cleanly instead of failing.
-    let d3_hex: String = d3.iter().map(|b| format!("{b:02x}")).collect();
+    let mut d3_hex = String::with_capacity(d3.len() * 2);
+    for b in d3 {
+        use std::fmt::Write;
+        let _ = write!(d3_hex, "{b:02x}");
+    }
     let d3_path = store_dir
         .join("packs")
         .join(&d3_hex[0..2])

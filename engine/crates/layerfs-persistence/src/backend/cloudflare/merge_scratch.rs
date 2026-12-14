@@ -260,7 +260,11 @@ impl Drop for CloudflareScratch {
     }
 }
 
-fn owned(tx: &rusqlite::Transaction<'_>, operation: i64, token: &[u8]) -> Result<(), PersistenceError> {
+fn owned(
+    tx: &rusqlite::Transaction<'_>,
+    operation: i64,
+    token: &[u8],
+) -> Result<(), PersistenceError> {
     let mut stmt = tx
         .prepare_cached(OWNER)
         .map_err(|e| PersistenceError::from(rows::error(e)))?;

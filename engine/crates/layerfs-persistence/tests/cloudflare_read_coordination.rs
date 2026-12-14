@@ -355,8 +355,7 @@ fn dispatch_do(
             let cid = layerfs_history::identity::CatalogId::derive(&b_bytes).unwrap();
             st.catalog_id_hex = hex_enc(&cid.to_bytes());
             st.r2_prefix = json_str(body_str, "r2_prefix").unwrap_or_default();
-            st.trace_salt_hex =
-                json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
+            st.trace_salt_hex = json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
             let resp = format!(
                 r#"{{"ok":true,"catalog_id":"{}","incarnation":{},"head_seq":0}}"#,
                 st.catalog_id_hex, st.incarnation
@@ -405,7 +404,9 @@ fn dispatch_do(
                 .iter()
                 .filter(|(seq, _, _)| *seq > after)
                 .map(|(seq, kind, payload)| {
-                    format!(r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#)
+                    format!(
+                        r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#
+                    )
                 })
                 .collect();
             let resp = format!(
@@ -416,7 +417,12 @@ fn dispatch_do(
             );
             (200, "application/json", Vec::new(), resp.into_bytes())
         }
-        "/v1/lease/heartbeat" => (200, "application/json", Vec::new(), br#"{"ok":true}"#.to_vec()),
+        "/v1/lease/heartbeat" => (
+            200,
+            "application/json",
+            Vec::new(),
+            br#"{"ok":true}"#.to_vec(),
+        ),
         "/v1/lease/release" => (
             200,
             "application/json",
@@ -489,7 +495,12 @@ fn json_int(src: &str, key: &str) -> Option<i64> {
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex_dec(hex: &str) -> Vec<u8> {
@@ -586,10 +597,7 @@ impl PackReadPlan for SelectWholePlan {
     }
 }
 
-fn wait_for_coalesced_waits(
-    storage: &layerfs_persistence::CloudflareStorage,
-    expected: u64,
-) {
+fn wait_for_coalesced_waits(storage: &layerfs_persistence::CloudflareStorage, expected: u64) {
     let deadline = Instant::now() + Duration::from_secs(3);
     while storage.read_metrics().fg_coalesced_waits < expected {
         assert!(
@@ -714,7 +722,10 @@ fn concurrent_foreground_reads_same_pack_coalesce_to_single_r2_get() {
 
     let gets = srv.state.lock().unwrap().r2_gets;
     let metrics = handles_b.storage.read_metrics();
-    assert_eq!(gets, 1, "8 concurrent readers on same pack must coalesce to 1 R2 GET");
+    assert_eq!(
+        gets, 1,
+        "8 concurrent readers on same pack must coalesce to 1 R2 GET"
+    );
     assert!(
         metrics.fg_coalesced_hits >= 1,
         "expected coalesced hits, got {metrics:?}"
@@ -799,16 +810,16 @@ fn foreground_coalesces_with_in_flight_background_prefetch() {
     let gout = fg_thread.join().unwrap();
     match &gout[0] {
         GroupReadAnswer::Ranges(slices) => {
-            assert_eq!(
-                slices[0].as_slice(),
-                &body[r.offset..r.offset + r.length]
-            );
+            assert_eq!(slices[0].as_slice(), &body[r.offset..r.offset + r.length]);
         }
         other => panic!("expected Ranges, got {other:?}"),
     }
     let gets = srv.state.lock().unwrap().r2_gets;
     let metrics = handles_b.storage.read_metrics();
-    assert_eq!(gets, 1, "foreground must coalesce with active background prefetch");
+    assert_eq!(
+        gets, 1,
+        "foreground must coalesce with active background prefetch"
+    );
     assert_eq!(metrics.fg_coalesced_hits, 1);
     assert_eq!(metrics.prefetched_packs_used, 1);
     handles_b.close();
@@ -885,7 +896,10 @@ fn adaptive_range_to_whole_preserves_sparse_reads_and_promotes_on_reuse() {
     assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 0);
     assert_eq!(pack_disk_count(dir_b.path()), 0);
     match &out[0] {
-        GroupReadAnswer::Ranges(s) => assert_eq!(s[0].as_slice(), &b2[r2[0].offset..r2[0].offset + r2[0].length]),
+        GroupReadAnswer::Ranges(s) => assert_eq!(
+            s[0].as_slice(),
+            &b2[r2[0].offset..r2[0].offset + r2[0].length]
+        ),
         _ => panic!("expected Ranges"),
     }
 
@@ -893,7 +907,13 @@ fn adaptive_range_to_whole_preserves_sparse_reads_and_promotes_on_reuse() {
     // Touch 1 (group 0) -> Range GET
     handles_b
         .storage
-        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[0]] }], &mut out)
+        .read_groups(
+            &[GroupRead {
+                pack: i1,
+                ranges: vec![r1[0]],
+            }],
+            &mut out,
+        )
         .unwrap();
     assert_eq!(srv.state.lock().unwrap().r2_range_gets, 2);
     assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 0);
@@ -901,7 +921,13 @@ fn adaptive_range_to_whole_preserves_sparse_reads_and_promotes_on_reuse() {
     // Touch 2 (group 1) -> promotes to Whole GET & writes to PackCache!
     handles_b
         .storage
-        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[1]] }], &mut out)
+        .read_groups(
+            &[GroupRead {
+                pack: i1,
+                ranges: vec![r1[1]],
+            }],
+            &mut out,
+        )
         .unwrap();
     assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 1);
     assert_eq!(pack_disk_count(dir_b.path()), 1);
@@ -911,11 +937,20 @@ fn adaptive_range_to_whole_preserves_sparse_reads_and_promotes_on_reuse() {
     for g in 2..6 {
         handles_b
             .storage
-            .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[g]] }], &mut out)
+            .read_groups(
+                &[GroupRead {
+                    pack: i1,
+                    ranges: vec![r1[g]],
+                }],
+                &mut out,
+            )
             .unwrap();
         match &out[0] {
             GroupReadAnswer::Ranges(s) => {
-                assert_eq!(s[0].as_slice(), &b1[r1[g].offset..r1[g].offset + r1[g].length]);
+                assert_eq!(
+                    s[0].as_slice(),
+                    &b1[r1[g].offset..r1[g].offset + r1[g].length]
+                );
             }
             _ => panic!("expected Ranges"),
         }
@@ -988,14 +1023,22 @@ fn corrupt_and_truncated_responses_never_enter_cache_and_retry_succeeds() {
         .read_packs(&[resv.first_pack_id], &mut out)
         .unwrap_err();
     assert_eq!(err1, PersistenceError::Malformed);
-    assert_eq!(pack_disk_count(dir_b.path()), 0, "corrupt pack must not enter cache");
+    assert_eq!(
+        pack_disk_count(dir_b.path()),
+        0,
+        "corrupt pack must not enter cache"
+    );
 
     let err2 = handles_b
         .storage
         .read_packs(&[resv.first_pack_id + 1], &mut out)
         .unwrap_err();
     assert_eq!(err2, PersistenceError::Malformed);
-    assert_eq!(pack_disk_count(dir_b.path()), 0, "truncated pack must not enter cache");
+    assert_eq!(
+        pack_disk_count(dir_b.path()),
+        0,
+        "truncated pack must not enter cache"
+    );
 
     // 2. Subsequent retry must succeed and admit verified packs.
     handles_b
@@ -1021,7 +1064,11 @@ fn corrupt_and_truncated_responses_never_enter_cache_and_retry_succeeds() {
     while handles_c.storage.read_metrics().integrity_rejections < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(pack_disk_count(dir_c.path()), 0, "corrupt prefetch must never populate PackCache");
+    assert_eq!(
+        pack_disk_count(dir_c.path()),
+        0,
+        "corrupt prefetch must never populate PackCache"
+    );
     handles_c
         .storage
         .read_packs(&[resv.first_pack_id, resv.first_pack_id + 1], &mut out)
@@ -1389,12 +1436,21 @@ fn high_coverage_second_read_promotes_while_tiny_sparse_stays_range() {
         )
         .unwrap();
     match &out[0] {
-        GroupReadAnswer::Ranges(s) => assert_eq!(s[0].as_slice(), &b1[r1[5].offset..r1[5].offset + r1[5].length]),
+        GroupReadAnswer::Ranges(s) => assert_eq!(
+            s[0].as_slice(),
+            &b1[r1[5].offset..r1[5].offset + r1[5].length]
+        ),
         other => panic!("expected Ranges, got {other:?}"),
     }
     assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 1);
     assert_eq!(pack_disk_count(dir_b.path()), 1);
-    assert_eq!(handles_b.storage.read_metrics().fg_range_to_whole_promotions, 1);
+    assert_eq!(
+        handles_b
+            .storage
+            .read_metrics()
+            .fg_range_to_whole_promotions,
+        1
+    );
 
     // Pack 2 Touch 1 & Touch 2: tiny sparse reads (~6.25% + ~6.25%) MUST both stay Range GETs!
     handles_b
@@ -1418,7 +1474,10 @@ fn high_coverage_second_read_promotes_while_tiny_sparse_stays_range() {
         )
         .unwrap();
     match &out[0] {
-        GroupReadAnswer::Ranges(s) => assert_eq!(s[0].as_slice(), &b2[r2[8].offset..r2[8].offset + r2[8].length]),
+        GroupReadAnswer::Ranges(s) => assert_eq!(
+            s[0].as_slice(),
+            &b2[r2[8].offset..r2[8].offset + r2[8].length]
+        ),
         other => panic!("expected Ranges, got {other:?}"),
     }
     assert_eq!(srv.state.lock().unwrap().r2_range_gets, 3);
@@ -1473,7 +1532,11 @@ fn singleton_pack_above_pack_limit_coalesced_range_does_not_promote_whole() {
         st.r2_gets = 0;
         st.r2_whole_gets = 0;
         st.r2_range_gets = 0;
-        st.block_get_once = Some((hex_enc(info.key.as_bytes()), arrived.clone(), release.clone()));
+        st.block_get_once = Some((
+            hex_enc(info.key.as_bytes()),
+            arrived.clone(),
+            release.clone(),
+        ));
     }
     let dir_b = TempDir::new("big-range-b");
     let sel_b = make_selection(&srv, dir_b.path(), 0);
@@ -1516,7 +1579,13 @@ fn singleton_pack_above_pack_limit_coalesced_range_does_not_promote_whole() {
     }
     assert_eq!(srv.state.lock().unwrap().r2_gets, 1);
     assert_eq!(handles_b.storage.read_metrics().fg_coalesced_hits, 1);
-    assert_eq!(handles_b.storage.read_metrics().fg_range_to_whole_promotions, 0);
+    assert_eq!(
+        handles_b
+            .storage
+            .read_metrics()
+            .fg_range_to_whole_promotions,
+        0
+    );
     handles_b.close();
 
     // Test 2: With cache disabled (pack_cache_max_bytes = 0), leader completes with CompletedNoCache;
@@ -1528,7 +1597,11 @@ fn singleton_pack_above_pack_limit_coalesced_range_does_not_promote_whole() {
         st.r2_gets = 0;
         st.r2_whole_gets = 0;
         st.r2_range_gets = 0;
-        st.block_get_once = Some((hex_enc(info.key.as_bytes()), arrived2.clone(), release2.clone()));
+        st.block_get_once = Some((
+            hex_enc(info.key.as_bytes()),
+            arrived2.clone(),
+            release2.clone(),
+        ));
     }
     let dir_c = TempDir::new("big-range-nocache");
     let mut sel_c = make_selection(&srv, dir_c.path(), 0);
@@ -1567,8 +1640,14 @@ fn singleton_pack_above_pack_limit_coalesced_range_does_not_promote_whole() {
         other => panic!("expected Ranges, got {other:?}"),
     }
     let st = srv.state.lock().unwrap();
-    assert_eq!(st.r2_whole_gets, 1, "must NOT issue a 2nd whole GET for >PACK_LIMIT range fallback");
-    assert_eq!(st.r2_range_gets, 1, "fallback for >PACK_LIMIT range must use Range GET");
+    assert_eq!(
+        st.r2_whole_gets, 1,
+        "must NOT issue a 2nd whole GET for >PACK_LIMIT range fallback"
+    );
+    assert_eq!(
+        st.r2_range_gets, 1,
+        "fallback for >PACK_LIMIT range must use Range GET"
+    );
     drop(st);
     assert_eq!(handles_c.storage.read_metrics().fg_coalesced_hits, 0);
     assert_eq!(handles_c.storage.read_metrics().fg_coalesced_fallbacks, 1);
@@ -1637,11 +1716,23 @@ fn pack_cache_eviction_resets_access_tracker_epoch() {
     // Touch 1 & Touch 2 on Pack 1 -> promotes Pack 1 into PackCache (~120 KiB).
     handles_b
         .storage
-        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[0]] }], &mut out)
+        .read_groups(
+            &[GroupRead {
+                pack: i1,
+                ranges: vec![r1[0]],
+            }],
+            &mut out,
+        )
         .unwrap();
     handles_b
         .storage
-        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[1]] }], &mut out)
+        .read_groups(
+            &[GroupRead {
+                pack: i1,
+                ranges: vec![r1[1]],
+            }],
+            &mut out,
+        )
         .unwrap();
     assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 1);
     assert_eq!(pack_disk_count(dir_b.path()), 1);
@@ -1660,10 +1751,19 @@ fn pack_cache_eviction_resets_access_tracker_epoch() {
     let range_before = srv.state.lock().unwrap().r2_range_gets;
     handles_b
         .storage
-        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[2]] }], &mut out)
+        .read_groups(
+            &[GroupRead {
+                pack: i1,
+                ranges: vec![r1[2]],
+            }],
+            &mut out,
+        )
         .unwrap();
     match &out[0] {
-        GroupReadAnswer::Ranges(s) => assert_eq!(s[0].as_slice(), &b1[r1[2].offset..r1[2].offset + r1[2].length]),
+        GroupReadAnswer::Ranges(s) => assert_eq!(
+            s[0].as_slice(),
+            &b1[r1[2].offset..r1[2].offset + r1[2].length]
+        ),
         other => panic!("expected Ranges, got {other:?}"),
     }
     assert_eq!(srv.state.lock().unwrap().r2_whole_gets, whole_before);
@@ -1733,34 +1833,53 @@ fn cache_disabled_prefetch_skip_and_direct_cache_hit_metrics() {
     // direct cache hits in read_packs, read_groups, and read_scoped_pack populate fg_first_read_ns > 0.
     let dir_warm = TempDir::new("metrics-warm");
     let sel_warm = make_selection(&srv, dir_warm.path(), 0);
-    let h_warm = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let h_warm =
+        CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
     let mut tmp = Vec::new();
-    h_warm.storage.read_packs(&[info.pack_id], &mut tmp).unwrap();
+    h_warm
+        .storage
+        .read_packs(&[info.pack_id], &mut tmp)
+        .unwrap();
     h_warm.close();
 
     srv.state.lock().unwrap().r2_gets = 0;
 
-    let h_packs = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let h_packs =
+        CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
     let mut packs_out = Vec::new();
-    h_packs.storage.read_packs(&[info.pack_id], &mut packs_out).unwrap();
+    h_packs
+        .storage
+        .read_packs(&[info.pack_id], &mut packs_out)
+        .unwrap();
     assert_eq!(packs_out[0].body(), body.as_slice());
     assert!(h_packs.storage.read_metrics().fg_first_read_ns > 0);
     assert_eq!(h_packs.storage.read_metrics().fg_read_ops, 1);
     h_packs.close();
 
-    let h_groups = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let h_groups =
+        CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
     let mut g_out = Vec::new();
     h_groups
         .storage
-        .read_groups(&[GroupRead { pack: info, ranges: vec![ranges[0]] }], &mut g_out)
+        .read_groups(
+            &[GroupRead {
+                pack: info,
+                ranges: vec![ranges[0]],
+            }],
+            &mut g_out,
+        )
         .unwrap();
     assert!(h_groups.storage.read_metrics().fg_first_read_ns > 0);
     assert_eq!(h_groups.storage.read_metrics().fg_read_ops, 1);
     h_groups.close();
 
-    let h_scoped = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let h_scoped =
+        CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
     let mut plan = SelectWholePlan;
-    let acq = h_scoped.storage.read_scoped_pack(info.pack_id, &mut plan).unwrap();
+    let acq = h_scoped
+        .storage
+        .read_scoped_pack(info.pack_id, &mut plan)
+        .unwrap();
     match acq {
         layerfs_storage::port::AcquiredPackRead::Whole(pack) => {
             assert_eq!(pack.body(), body.as_slice());

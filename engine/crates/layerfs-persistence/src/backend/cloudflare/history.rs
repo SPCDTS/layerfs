@@ -83,8 +83,7 @@ impl CloudflareSession {
         f: impl FnOnce(&HistoryTx<'_>) -> HistoryResult<T>,
     ) -> HistoryResult<T> {
         self.check_open()?;
-        let out = self
-            .storage
+        self.storage
             .catalog
             .with_read_tx(|tx| {
                 let stmts = CloudflareCatalogTx::new(tx, &self.storage);
@@ -94,8 +93,7 @@ impl CloudflareSession {
                     Err(err) => Ok(Err(err)),
                 }
             })
-            .map_err(|_| HistoryError::UnknownOutcome)?;
-        out
+            .map_err(|_| HistoryError::UnknownOutcome)?
     }
 
     pub(crate) fn current_lane_token(&self) -> Option<String> {

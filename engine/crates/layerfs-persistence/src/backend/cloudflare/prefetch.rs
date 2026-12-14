@@ -1,6 +1,6 @@
 //! Background closure prefetcher (`layerfs-cf-prefetch`) warming local pack
 //! cache from R2 without blocking mount or read calls.
-use super::coordination::{InFlightCoordinator, JoinResult, FlightKey};
+use super::coordination::{FlightKey, InFlightCoordinator, JoinResult};
 use super::local_catalog::LocalCatalog;
 use super::objects::s3_to_persistence;
 use super::pack_cache::{PackCache, StreamPutOutcome};
@@ -287,12 +287,12 @@ fn collect_head_packs(catalog: &LocalCatalog, limit: usize) -> Vec<([u8; 32], us
         // 1. Metadata packs (domain = 0) up to `limit`.
         let mut meta_stmt = tx
             .prepare("SELECT pack_id FROM pack WHERE domain = 0 ORDER BY pack_id DESC LIMIT ?1")
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         let meta_mapped = meta_stmt
             .query_map([limit as i64], |r| r.get::<_, i64>(0))
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         for pid in meta_mapped {
-            pack_ids.insert(pid.map_err(|e| rows::error(e))?);
+            pack_ids.insert(pid.map_err(rows::error)?);
         }
 
         // 2. Live layer_stack and branch head roots + their ancestor pack closures.
@@ -325,14 +325,14 @@ fn collect_head_packs(catalog: &LocalCatalog, limit: usize) -> Vec<([u8; 32], us
                  )
                  LIMIT ?1",
             )
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         let root_mapped = root_stmt
             .query_map([limit as i64], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, Option<Vec<u8>>>(1)?))
             })
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         for item in root_mapped {
-            let (own_pid, anc_opt) = item.map_err(|e| rows::error(e))?;
+            let (own_pid, anc_opt) = item.map_err(rows::error)?;
             pack_ids.insert(own_pid);
             if let Some(anc_bytes) = anc_opt {
                 if let Some(entries) = super::objects_sql::decode_ancestors(own_pid, &anc_bytes) {
@@ -363,7 +363,7 @@ fn collect_head_packs(catalog: &LocalCatalog, limit: usize) -> Vec<([u8; 32], us
              ORDER BY domain ASC, pack_id DESC
              LIMIT ?"
         );
-        let mut stmt = tx.prepare(&sql).map_err(|e| rows::error(e))?;
+        let mut stmt = tx.prepare(&sql).map_err(rows::error)?;
         let limit_i64 = limit as i64;
         let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(ids.len() + 1);
         for id in &ids {
@@ -374,10 +374,10 @@ fn collect_head_packs(catalog: &LocalCatalog, limit: usize) -> Vec<([u8; 32], us
             .query_map(params.as_slice(), |r| {
                 Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
             })
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         let mut out = Vec::new();
         for item in mapped {
-            let (digest_vec, len) = item.map_err(|e| rows::error(e))?;
+            let (digest_vec, len) = item.map_err(rows::error)?;
             if let (Ok(d), Ok(l)) = (<[u8; 32]>::try_from(digest_vec), usize::try_from(len)) {
                 out.push((d, l));
             }

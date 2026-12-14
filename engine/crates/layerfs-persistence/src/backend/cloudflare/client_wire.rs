@@ -86,7 +86,10 @@ pub(super) fn response_framing(
     if method == "HEAD" || status == 204 || status == 304 {
         return Ok(Framing::None);
     }
-    match (headers.get("content-length"), headers.get("transfer-encoding")) {
+    match (
+        headers.get("content-length"),
+        headers.get("transfer-encoding"),
+    ) {
         (Some(len), None) => Ok(Framing::Length(
             len.parse::<u64>()
                 .map_err(|_| format!("bad content-length {len:?}"))?,
@@ -106,10 +109,9 @@ pub(super) fn is_reusable(
     version == "HTTP/1.1"
         && !until_close
         && reader.buffer().is_empty()
-        && !headers.get("connection").is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("close"))
-        })
+        && !headers
+            .get("connection")
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
 }
 
 pub(super) fn read_head(

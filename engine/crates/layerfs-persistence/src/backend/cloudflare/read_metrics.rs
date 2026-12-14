@@ -13,29 +13,29 @@ const SEEN_PACK_WINDOW: usize = 4096;
 
 /// Upper bounds in nanoseconds for the 24-bucket logarithmic latency histogram.
 const BUCKET_BOUNDS_NS: [u64; HISTOGRAM_BUCKETS - 1] = [
-    100_000,         // 100 us
-    250_000,         // 250 us
-    500_000,         // 500 us
-    1_000_000,       // 1 ms
-    2_000_000,       // 2 ms
-    5_000_000,       // 5 ms
-    10_000_000,      // 10 ms
-    15_000_000,      // 15 ms
-    25_000_000,      // 25 ms
-    40_000_000,      // 40 ms
-    60_000_000,      // 60 ms
-    100_000_000,     // 100 ms
-    150_000_000,     // 150 ms
-    250_000_000,     // 250 ms
-    500_000_000,     // 500 ms
-    1_000_000_000,   // 1 s
-    2_000_000_000,   // 2 s
-    4_000_000_000,   // 4 s
-    8_000_000_000,   // 8 s
-    12_000_000_000,  // 12 s
-    16_000_000_000,  // 16 s
-    24_000_000_000,  // 24 s
-    30_000_000_000,  // 30 s
+    100_000,        // 100 us
+    250_000,        // 250 us
+    500_000,        // 500 us
+    1_000_000,      // 1 ms
+    2_000_000,      // 2 ms
+    5_000_000,      // 5 ms
+    10_000_000,     // 10 ms
+    15_000_000,     // 15 ms
+    25_000_000,     // 25 ms
+    40_000_000,     // 40 ms
+    60_000_000,     // 60 ms
+    100_000_000,    // 100 ms
+    150_000_000,    // 150 ms
+    250_000_000,    // 250 ms
+    500_000_000,    // 500 ms
+    1_000_000_000,  // 1 s
+    2_000_000_000,  // 2 s
+    4_000_000_000,  // 4 s
+    8_000_000_000,  // 8 s
+    12_000_000_000, // 12 s
+    16_000_000_000, // 16 s
+    24_000_000_000, // 24 s
+    30_000_000_000, // 30 s
 ];
 
 /// Snapshot of bounded Cloudflare read/prefetch diagnostics.
@@ -116,10 +116,7 @@ impl CloudflareReadMetrics {
         for (idx, &count) in self.fg_latency_buckets.iter().enumerate() {
             cum += count;
             if cum >= target {
-                let ns = BUCKET_BOUNDS_NS
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(30_000_000_000);
+                let ns = BUCKET_BOUNDS_NS.get(idx).copied().unwrap_or(30_000_000_000);
                 return ns as f64 / 1_000_000.0;
             }
         }
@@ -366,7 +363,8 @@ impl ReadMetricsRecorder {
     #[inline]
     pub(crate) fn note_bg_failed(&self) {
         if self.is_enabled() {
-            self.bg_prefetch_packs_failed.fetch_add(1, Ordering::Relaxed);
+            self.bg_prefetch_packs_failed
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -382,7 +380,8 @@ impl ReadMetricsRecorder {
     pub(crate) fn note_prefetched_pack_used(&self, bytes: u64) {
         if self.is_enabled() {
             self.prefetched_packs_used.fetch_add(1, Ordering::Relaxed);
-            self.prefetched_bytes_used.fetch_add(bytes, Ordering::Relaxed);
+            self.prefetched_bytes_used
+                .fetch_add(bytes, Ordering::Relaxed);
         }
     }
 
@@ -394,7 +393,8 @@ impl ReadMetricsRecorder {
         let fp = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]));
         if let Ok(mut seen) = self.seen_downloads.lock() {
             if seen.record(fp) {
-                self.duplicate_pack_downloads.fetch_add(1, Ordering::Relaxed);
+                self.duplicate_pack_downloads
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -481,7 +481,8 @@ impl ReadMetricsRecorder {
         self.fg_coalesced_timeouts.store(0, Ordering::Relaxed);
         self.fg_coalesced_fallbacks.store(0, Ordering::Relaxed);
         self.fg_coalesced_wait_ns.store(0, Ordering::Relaxed);
-        self.fg_range_to_whole_promotions.store(0, Ordering::Relaxed);
+        self.fg_range_to_whole_promotions
+            .store(0, Ordering::Relaxed);
         self.fg_failures.store(0, Ordering::Relaxed);
         self.fg_cancellations.store(0, Ordering::Relaxed);
         self.integrity_rejections.store(0, Ordering::Relaxed);

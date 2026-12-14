@@ -194,7 +194,10 @@ impl CacheIndex {
             if !prefetched {
                 existing.prefetched = false;
             }
-            self.total_bytes = self.total_bytes.saturating_sub(prev_size).saturating_add(size);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(prev_size)
+                .saturating_add(size);
             if self.tail != Some(slot) {
                 self.unlink_slot(slot);
                 self.push_back_slot(slot);
@@ -298,7 +301,10 @@ pub(crate) struct PackCache {
 }
 
 impl PackCache {
-    pub(crate) fn open(store_dir: &Path, configured_max_bytes: u64) -> Result<Self, PersistenceError> {
+    pub(crate) fn open(
+        store_dir: &Path,
+        configured_max_bytes: u64,
+    ) -> Result<Self, PersistenceError> {
         let packs_dir = store_dir.join("packs");
         fs::create_dir_all(&packs_dir).map_err(|_| PersistenceError::BackendUnavailable)?;
         let cache = Self {
@@ -373,6 +379,7 @@ impl PackCache {
         let Ok(st) = statvfs(&self.packs_dir) else {
             return (self.configured_max_bytes, u64::MAX);
         };
+        #[allow(clippy::unnecessary_cast)]
         let avail = (st.fragment_size() as u64).saturating_mul(st.blocks_available() as u64);
         let cap = self.configured_max_bytes.min(avail / 4);
         (cap, avail)
@@ -462,7 +469,10 @@ impl PackCache {
             }
             return None;
         }
-        let cached = Arc::new(CachedFile { file, len: file_len });
+        let cached = Arc::new(CachedFile {
+            file,
+            len: file_len,
+        });
         if let Ok(mut idx) = self.index.lock() {
             let keep_prefetched = idx.entries.get(digest).is_some_and(|e| e.prefetched);
             idx.record_insert_with_origin(*digest, file_len, keep_prefetched);
@@ -625,11 +635,7 @@ impl PackCache {
             PrepareSlot::AlreadyCached => return true,
             PrepareSlot::SkippedBudget => return false,
         };
-        let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        else {
+        let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
             return false;
         };
         if f.write_all(bytes).is_err() || f.sync_data().is_err() {
@@ -666,11 +672,7 @@ impl PackCache {
             PrepareSlot::AlreadyCached => return Ok(StreamPutOutcome::AlreadyCached),
             PrepareSlot::SkippedBudget => return Ok(StreamPutOutcome::SkippedBudget),
         };
-        let Ok(file) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        else {
+        let Ok(file) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
             return Ok(StreamPutOutcome::IoFailed);
         };
         let mut writer = HashingWriter {

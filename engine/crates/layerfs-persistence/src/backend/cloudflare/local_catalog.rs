@@ -363,7 +363,7 @@ impl LocalCatalog {
             let t_fin = Instant::now();
             let tx = stage_conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             if let Some(sp) = meta.store_policy.as_ref() {
                 let _ = apply_snapshot_row(&tx, "store_policy", sp)?;
             }
@@ -391,7 +391,7 @@ impl LocalCatalog {
                 }
             }
             write_sync_state(&tx, seq, meta)?;
-            tx.commit().map_err(|e| rows::error(e))?;
+            tx.commit().map_err(rows::error)?;
             verify_staging_foreign_keys(&stage_conn)?;
             stats.snapshot_finish_ns += t_fin.elapsed().as_nanos() as u64;
             (stage_conn, seq)
@@ -468,7 +468,7 @@ impl LocalCatalog {
         self.with_writer_conn_locked(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             let mut seq = read_seq_in_tx(&tx)?;
             let mut gap = false;
             for entry in entries {
@@ -486,10 +486,10 @@ impl LocalCatalog {
                 seq = entry.seq;
             }
             tx.prepare_cached("UPDATE cf_sync_state SET applied_seq = ?1 WHERE id = 1")
-                .map_err(|e| rows::error(e))?
+                .map_err(rows::error)?
                 .execute(params![seq as i64])
-                .map_err(|e| rows::error(e))?;
-            tx.commit().map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
+            tx.commit().map_err(rows::error)?;
             Ok((seq, gap))
         })
     }
@@ -654,9 +654,9 @@ impl LocalCatalog {
         self.with_reader_conn(|conn| {
             let seq: i64 = conn
                 .prepare_cached("SELECT applied_seq FROM cf_sync_state WHERE id = 1")
-                .map_err(|e| rows::error(e))?
+                .map_err(rows::error)?
                 .query_row([], |r| r.get(0))
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             Ok(seq.max(0) as u64)
         })
     }
@@ -700,9 +700,9 @@ impl LocalCatalog {
         self.with_reader_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Deferred)
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             let out = f(&tx)?;
-            tx.commit().map_err(|e| rows::error(e))?;
+            tx.commit().map_err(rows::error)?;
             Ok(out)
         })
     }
@@ -711,10 +711,10 @@ impl LocalCatalog {
         self.with_read_tx(|tx| {
             let page_count: i64 = tx
                 .query_row("PRAGMA page_count", [], |r| r.get(0))
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             let page_size: i64 = tx
                 .query_row("PRAGMA page_size", [], |r| r.get(0))
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             Ok((page_count.max(0) as u64) * (page_size.max(0) as u64))
         })
     }
@@ -723,8 +723,8 @@ impl LocalCatalog {
 fn read_seq_in_tx(tx: &Transaction<'_>) -> Result<u64, BackendError> {
     let seq: i64 = tx
         .prepare_cached("SELECT applied_seq FROM cf_sync_state WHERE id = 1")
-        .map_err(|e| rows::error(e))?
+        .map_err(rows::error)?
         .query_row([], |r| r.get(0))
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     Ok(seq.max(0) as u64)
 }

@@ -41,8 +41,8 @@ pub(crate) fn build_publish_json(
     incarnation: i64,
     lane_token: Option<&str>,
 ) -> Result<JsonValue, PersistenceError> {
-    let encoded_blocks =
-        crate::storage::blocks::values::encode(&batch.inode_values).map_err(PersistenceError::from)?;
+    let encoded_blocks = crate::storage::blocks::values::encode(&batch.inode_values)
+        .map_err(PersistenceError::from)?;
     let packs_json = batch
         .packs
         .iter()
@@ -68,8 +68,8 @@ pub(crate) fn build_publish_waves(
     incarnation: i64,
     lane_token: Option<&str>,
 ) -> Result<Vec<JsonValue>, PersistenceError> {
-    let encoded_blocks =
-        crate::storage::blocks::values::encode(&batch.inode_values).map_err(PersistenceError::from)?;
+    let encoded_blocks = crate::storage::blocks::values::encode(&batch.inode_values)
+        .map_err(PersistenceError::from)?;
     if fits_single_do_wave(batch, encoded_blocks.len()) {
         return Ok(vec![build_publish_json(batch, incarnation, lane_token)?]);
     }
@@ -297,9 +297,15 @@ fn encode_object_json(o: &layerfs_storage::location::ObjectLocation) -> JsonValu
         None => JsonValue::Null,
     };
     JsonValue::object([
-        ("object_id", JsonValue::Str(hex_encode(o.object_id.as_bytes()))),
+        (
+            "object_id",
+            JsonValue::Str(hex_encode(o.object_id.as_bytes())),
+        ),
         ("role", JsonValue::Int(i64::from(o.role.code()))),
-        ("canonical_length", JsonValue::Int(o.canonical_length as i64)),
+        (
+            "canonical_length",
+            JsonValue::Int(o.canonical_length as i64),
+        ),
         ("pack_id", JsonValue::Int(o.pack_id)),
         ("group_number", JsonValue::Int(o.group_number as i64)),
         ("record_number", JsonValue::Int(o.record_number as i64)),
@@ -319,7 +325,10 @@ fn encode_signature_json(s: &layerfs_storage::location::SignatureRow) -> JsonVal
     JsonValue::object([
         ("slot", JsonValue::Int(s.slot as i64)),
         ("stamp", JsonValue::Int(s.stamp as i64)),
-        ("object_id", JsonValue::Str(hex_encode(s.object_id.as_bytes()))),
+        (
+            "object_id",
+            JsonValue::Str(hex_encode(s.object_id.as_bytes())),
+        ),
         ("signature", JsonValue::Str(hex_encode(&s.signature))),
     ])
 }
