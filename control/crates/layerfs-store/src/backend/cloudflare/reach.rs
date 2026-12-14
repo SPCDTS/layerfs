@@ -193,10 +193,11 @@ pub fn check_from(
         Err(refusal) => return (Some(host), Err(refusal)),
     };
     let checked = match executor {
-        Executor::Local => match deadline {
-            Some(d) => check::check_before(record, &selection, d),
-            None => check::check(record, &selection),
-        },
+        Executor::Local => {
+            let effective_deadline =
+                deadline.unwrap_or_else(|| Instant::now() + selection.io_timeout);
+            check::check_before(record, &selection, effective_deadline)
+        }
         Executor::Worker(mut worker) => {
             let request = SdkValue::map([
                 ("store", SdkValue::text(record.name())),
@@ -204,7 +205,9 @@ pub fn check_from(
                 ("cloudflare", open::encode_selection(&selection)),
             ]);
             if let Some(deadline) = deadline {
-                let ms = deadline.saturating_duration_since(Instant::now()).as_millis();
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis();
                 let request = layerfs_home::disk::with_field(
                     request,
                     "timeout_ms",

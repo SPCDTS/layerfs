@@ -20,8 +20,8 @@ use crate::error::HistoryResult;
 use crate::identity::{BranchId, CatalogId, CommitId, HistoryName, LayerId, LayerStackId, NodeId};
 use crate::records::{
     AddLayerOutcome, AddLayerRequest, BranchMergeRequest, BranchRecord, BranchSnapshot,
-    CommitHistoryRequest, CommitOutcome, CommitRecord, CommitRequest, ForkRequest, GcAuditAfter,
-    GcAuditPage, GcBranchAuditPage, GcDeletion, GcIntent, GcReconcile, GcScopeKind,
+    CommitHistoryRequest, CommitOutcome, CommitRecord, CommitRequest, ForkOutcome, ForkRequest,
+    GcAuditAfter, GcAuditPage, GcBranchAuditPage, GcDeletion, GcIntent, GcReconcile, GcScopeKind,
     LayerHistoryRequest, LayerRecord, LayerStackRecord, Page, PageResult, PathRemovalOutcome,
     PathRemovalRecord, PathRemovalRequest, Reservation, ReserveRequest, StackInitialization,
 };
@@ -535,6 +535,12 @@ pub trait HistoryCatalog: Send + Sync {
 
     /// Creates one Branch sharing the selected ancestry.
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
+
+    /// Creates one Branch or returns an existing live Branch when `ensure` is true.
+    fn fork_or_ensure(&self, request: &ForkRequest, ensure: bool) -> HistoryResult<ForkOutcome> {
+        let _ = ensure;
+        self.fork(request).map(ForkOutcome::Forked)
+    }
 
     /// Removes one LayerStack (a project) in one write transaction: its
     /// Layers, Branches, Commits and their lineage, and their logical bytes

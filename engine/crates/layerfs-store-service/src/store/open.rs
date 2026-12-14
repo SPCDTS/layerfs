@@ -521,6 +521,33 @@ pub(crate) fn open_cloudflare_read_only(
     let mut selection = selection.clone();
     selection.prefetch_max_packs = 0;
     let opened = CloudflareHandles::open_read_only(&selection, binding, cursor_key)?;
+    assemble_cloudflare_read_only(opened, cache_bytes)
+}
+
+/// A one-shot read over a Cloudflare Store session reusing an already-fetched `/v1/open` reply.
+pub(crate) fn open_cloudflare_read_only_from_open_json(
+    selection: &layerfs_persistence::CloudflareSelection,
+    binding: &[u8],
+    cursor_key: [u8; 32],
+    open_reply_json: &str,
+    cache_bytes: usize,
+) -> StorageResult<OpenedStore> {
+    use layerfs_persistence::CloudflareHandles;
+    let mut selection = selection.clone();
+    selection.prefetch_max_packs = 0;
+    let opened = CloudflareHandles::open_read_only_from_open_json(
+        &selection,
+        binding,
+        cursor_key,
+        open_reply_json,
+    )?;
+    assemble_cloudflare_read_only(opened, cache_bytes)
+}
+
+fn assemble_cloudflare_read_only(
+    opened: layerfs_persistence::CloudflareHandles,
+    cache_bytes: usize,
+) -> StorageResult<OpenedStore> {
     let storage = opened.storage.clone();
     let observations = registry();
     let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
@@ -549,8 +576,57 @@ pub(crate) fn open_cloudflare_read_only(
     })
 }
 
+/// A metadata-only writable Cloudflare Store session (no DO mount lease, no R2 prefetch,
+/// and a locally derived control reader) for one-shot CLI metadata mutations.
+pub(crate) fn open_cloudflare_metadata_write(
+    selection: &layerfs_persistence::CloudflareSelection,
+    binding: &[u8],
+    cursor_key: [u8; 32],
+    cache_bytes: usize,
+) -> StorageResult<OpenedStore> {
+    use layerfs_persistence::{CloudflareHandles, CloudflareOpenOptions};
+    let writer = CloudflareHandles::open_writable_with_options(
+        selection,
+        binding,
+        cursor_key,
+        CloudflareOpenOptions::metadata_only(),
+    )?;
+    let control_handles = writer.derive_read_only()?;
+    let observations = registry();
+    let control_provider: Weak<dyn Observed> = Arc::downgrade(&control_handles.storage) as Weak<_>;
+    let control = StoreReader::new(
+        Storage::new(control_handles.storage)?,
+        Arc::new(control_handles.history),
+    );
+    let control = observe(&observations, 0, control_provider, control)?;
+    let committer = writer.history.committer();
+    let store = Arc::new(
+        Store::new(
+            writer.storage.clone(),
+            Arc::new(writer.history),
+            control,
+            Arc::new(|_| {
+                Err(StorageError::Integrity(
+                    "metadata-only write has no Workspace reader",
+                ))
+            }),
+            cache_bytes,
+            ReservationBlocks::default(),
+            1,
+        )?
+        .with_merge_scratch(writer.storage.merge_scratch())
+        .with_committer(committer),
+    );
+    Ok(OpenedStore {
+        store,
+        sqlite_version: "cloudflare/1".to_owned(),
+        writer: Writer::Cloudflare(writer.storage),
+        readers: observations,
+    })
+}
+
 /// A Cloudflare Store: one writer session over DO catalog + R2 packs + local
-/// NVMe cache, with shared read-only sessions over the same local cache.
+/// NVMe cache, with shared read-only sessions derived from the same local catalog.
 fn open_cloudflare(
     selection: &layerfs_persistence::CloudflareSelection,
     binding: &[u8],
@@ -561,15 +637,11 @@ fn open_cloudflare(
 ) -> StorageResult<OpenedStore> {
     use layerfs_persistence::CloudflareHandles;
     let writer = CloudflareHandles::open_writable(selection, binding, cursor_key)?;
-    let selection = selection.clone();
-    let binding = binding.to_vec();
+    let reader_template = writer.derive_read_only()?;
     let observations = registry();
     let registry = observations.clone();
     let factory: crate::store::ReaderFactory = Arc::new(move |index| {
-        let mut reader_sel = selection.clone();
-        reader_sel.prefetch_max_packs = 0;
-        reader_sel.holder = format!("{}-r{index}", selection.holder);
-        let opened = CloudflareHandles::open_read_only(&reader_sel, &binding, cursor_key)?;
+        let opened = reader_template.derive_read_only()?;
         let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
         let reader = StoreReader::new(Storage::new(opened.storage)?, Arc::new(opened.history));
         observe(&registry, index, provider, reader)

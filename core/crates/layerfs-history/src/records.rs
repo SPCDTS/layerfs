@@ -335,6 +335,31 @@ pub struct ForkRequest {
     pub source: ForkSource,
 }
 
+/// Result of `fork` or idempotent `ensure` branch creation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ForkOutcome {
+    /// A new Branch was created.
+    Forked(BranchSnapshot),
+    /// A live Branch with the requested identity already existed.
+    Existing(BranchSnapshot),
+}
+
+impl ForkOutcome {
+    /// Returns the resulting Branch snapshot regardless of whether it was created or already existed.
+    pub fn snapshot(&self) -> &BranchSnapshot {
+        match self {
+            Self::Forked(s) | Self::Existing(s) => s,
+        }
+    }
+
+    /// Consumes the outcome and returns the Branch snapshot.
+    pub fn into_snapshot(self) -> BranchSnapshot {
+        match self {
+            Self::Forked(s) | Self::Existing(s) => s,
+        }
+    }
+}
+
 /// One Commit publication against an expected Branch head, in one transaction.
 ///
 /// Without `force` the Branch must still hold `expected_head` and

@@ -134,29 +134,41 @@ impl LocalCatalog {
         raw_r2_prefix: &str,
         expected_catalog_id: Option<[u8; 32]>,
     ) -> Option<u64> {
+        let (seq, cid, _inc, prefix) = Self::probe_catalog_state(cache_dir, store_key)?;
+        if prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix) {
+            return None;
+        }
+        if let Some(expected_cid) = expected_catalog_id {
+            if cid != expected_cid {
+                return None;
+            }
+        }
+        Some(seq)
+    }
+
+    pub(crate) fn probe_catalog_state(
+        cache_dir: &Path,
+        store_key: &str,
+    ) -> Option<(u64, [u8; 32], i64, String)> {
         let db_path = store_cache_dir(cache_dir, store_key).join("catalog.sqlite");
         if !db_path.exists() {
             return None;
         }
         let conn = open_readonly_probe(&db_path).ok()?;
-        let row: Option<(i64, Vec<u8>, String)> = conn
+        let row: Option<(i64, Vec<u8>, i64, String)> = conn
             .query_row(
-                "SELECT applied_seq, catalog_id, r2_prefix FROM cf_sync_state WHERE id = 1",
+                "SELECT applied_seq, catalog_id, catalog_incarnation, r2_prefix FROM cf_sync_state WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()?;
-        let (seq_i64, cid, prefix) = row?;
-        if seq_i64 < 0 || (prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix)) {
+        let (seq_i64, cid, inc, prefix) = row?;
+        if seq_i64 < 0 {
             return None;
         }
-        if let Some(expected_cid) = expected_catalog_id {
-            if cid.as_slice() != expected_cid {
-                return None;
-            }
-        }
-        Some(seq_i64 as u64)
+        let cid: [u8; 32] = cid.try_into().ok()?;
+        Some((seq_i64 as u64, cid, inc, prefix))
     }
 
     pub(crate) fn store_dir(&self) -> &Path {
@@ -266,9 +278,10 @@ impl LocalCatalog {
     ) -> Result<u64, BackendError> {
         self.reset_connections_locked();
         let nonce = REHYDRATE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging = self
-            .store_dir
-            .join(format!("catalog.staging.{}.{nonce}.sqlite", std::process::id()));
+        let staging = self.store_dir.join(format!(
+            "catalog.staging.{}.{nonce}.sqlite",
+            std::process::id()
+        ));
         cleanup_sqlite_files(&staging);
         let mut staging_guard = StagingGuard {
             path: staging.clone(),
@@ -480,24 +493,30 @@ impl LocalCatalog {
     ) -> Result<u64, BackendError> {
         let mut after_seq = self.read_applied_seq_locked()?;
         loop {
-            let reply = match client.get_checked(&format!("/v1/sync?after_seq={after_seq}&limit=256")) {
-                Ok(v) => v,
-                Err(DoError::Http { status: 409, ref code, .. })
-                    if code == "compacted" || code == "stale_store" || code == "incarnation_mismatch" =>
-                {
-                    if reset_budget == 0 {
-                        return Err(BackendError::Stale);
+            let reply =
+                match client.get_checked(&format!("/v1/sync?after_seq={after_seq}&limit=256")) {
+                    Ok(v) => v,
+                    Err(DoError::Http {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "compacted"
+                        || code == "stale_store"
+                        || code == "incarnation_mismatch" =>
+                    {
+                        if reset_budget == 0 {
+                            return Err(BackendError::Stale);
+                        }
+                        reset_budget -= 1;
+                        let (seq, head_seq) = self.reset_from_open_locked(client)?;
+                        after_seq = seq;
+                        if after_seq >= head_seq {
+                            break;
+                        }
+                        continue;
                     }
-                    reset_budget -= 1;
-                    let (seq, head_seq) = self.reset_from_open_locked(client)?;
-                    after_seq = seq;
-                    if after_seq >= head_seq {
-                        break;
-                    }
-                    continue;
-                }
-                Err(err) => return Err(err.into_backend()),
-            };
+                    Err(err) => return Err(err.into_backend()),
+                };
             if reply.get_bool("reset_required") == Some(true) {
                 if reset_budget == 0 {
                     return Err(BackendError::Stale);

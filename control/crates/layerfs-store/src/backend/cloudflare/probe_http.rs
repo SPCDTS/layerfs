@@ -85,6 +85,15 @@ pub(super) struct WorkerProbe<'a> {
     conn: Option<WorkerConn>,
 }
 
+#[derive(Clone)]
+pub(super) struct OpenProbeReply {
+    pub(super) binding_key: Vec<u8>,
+    pub(super) raw_json: String,
+    pub(super) has_full_open: bool,
+    pub(super) r2_prefix: Option<String>,
+    pub(super) catalog: super::probe_cache::ProbeCatalogVersion,
+}
+
 impl<'a> WorkerProbe<'a> {
     pub(super) fn new(selection: &'a CloudflareSelection) -> Self {
         Self {
@@ -100,8 +109,16 @@ impl<'a> WorkerProbe<'a> {
         }
         let (tls, host, port, host_header, base_path) =
             parse_worker_url(&self.selection.worker_url)?;
-        if self.selection.store_key.chars().any(|c| c.is_ascii_control())
-            || self.selection.worker_token.chars().any(|c| c.is_ascii_control())
+        if self
+            .selection
+            .store_key
+            .chars()
+            .any(|c| c.is_ascii_control())
+            || self
+                .selection
+                .worker_token
+                .chars()
+                .any(|c| c.is_ascii_control())
             || host_header.chars().any(|c| c.is_ascii_control())
             || base_path.chars().any(|c| c.is_ascii_control())
         {
@@ -133,8 +150,8 @@ impl<'a> WorkerProbe<'a> {
             ));
         }
         let timeout = self.selection.connect_timeout.min(rem);
-        let addrs = layerfs_os::network::resolve_all_within(&ep.host, ep.port, deadline)
-            .map_err(|e| {
+        let addrs =
+            layerfs_os::network::resolve_all_within(&ep.host, ep.port, deadline).map_err(|e| {
                 at_step(
                     refused("Unavailable", format!("{}:{}: {e}", ep.host, ep.port)),
                     ConnectionStep::Transport,
@@ -182,7 +199,10 @@ impl<'a> WorkerProbe<'a> {
         })?;
         let tls_stream = connector.connect(&ep.host, stream).map_err(|e| {
             at_step(
-                refused("Unavailable", format!("TLS handshake with {}: {e}", ep.host)),
+                refused(
+                    "Unavailable",
+                    format!("TLS handshake with {}: {e}", ep.host),
+                ),
                 ConnectionStep::Tls,
             )
         })?;
@@ -245,15 +265,16 @@ impl<'a> WorkerProbe<'a> {
         parse_health_status(reply.status, &reply.body)
     }
 
-    pub(super) fn discover_binding(
+    pub(super) fn discover_binding_reply(
         &mut self,
         deadline: Instant,
-    ) -> std::result::Result<Vec<u8>, PersistenceError> {
-        let (mut conn, ep) = self.take_or_dial(deadline).map_err(|err| {
-            PersistenceError::Refused {
-                status: format!("cloudflare unavailable: {}", err.message),
-            }
-        })?;
+        default_r2_prefix: &str,
+    ) -> std::result::Result<OpenProbeReply, PersistenceError> {
+        let (mut conn, ep) =
+            self.take_or_dial(deadline)
+                .map_err(|err| PersistenceError::Refused {
+                    status: format!("cloudflare unavailable: {}", err.message),
+                })?;
         let target = format!(
             "{}/stores/{}/v1/open",
             ep.base_path,
@@ -276,7 +297,7 @@ impl<'a> WorkerProbe<'a> {
         if reply.reusable {
             self.conn = Some(conn);
         }
-        parse_discover_reply(reply.status, &reply.body)
+        parse_discover_reply(reply.status, &reply.body, default_r2_prefix)
     }
 }
 
@@ -321,7 +342,10 @@ fn read_http_reply(conn: &mut WorkerConn, method: &str) -> std::result::Result<H
     let framing = if method == "HEAD" || status == 204 || status == 304 {
         Framing::None
     } else {
-        match (headers.get("content-length"), headers.get("transfer-encoding")) {
+        match (
+            headers.get("content-length"),
+            headers.get("transfer-encoding"),
+        ) {
             (Some(len), None) => Framing::Length(
                 len.parse::<u64>()
                     .map_err(|_| format!("bad content-length {len:?}"))?,
@@ -359,10 +383,9 @@ fn read_http_reply(conn: &mut WorkerConn, method: &str) -> std::result::Result<H
     let reusable = version == "HTTP/1.1"
         && !until_close
         && reader.buffer().is_empty()
-        && !headers.get("connection").is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("close"))
-        });
+        && !headers
+            .get("connection")
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     Ok(HttpReply {
         status,
         body,
@@ -451,7 +474,11 @@ fn parse_health_status(status: u16, body: &[u8]) -> Result<String> {
     Ok("cloudflare/1".to_owned())
 }
 
-fn parse_discover_reply(status: u16, body: &[u8]) -> std::result::Result<Vec<u8>, PersistenceError> {
+fn parse_discover_reply(
+    status: u16,
+    body: &[u8],
+    default_r2_prefix: &str,
+) -> std::result::Result<OpenProbeReply, PersistenceError> {
     let text = std::str::from_utf8(body).map_err(|_| PersistenceError::Uncertain)?;
     let val = if text.trim().is_empty() {
         SdkValue::Map(Vec::new())
@@ -460,9 +487,7 @@ fn parse_discover_reply(status: u16, body: &[u8]) -> std::result::Result<Vec<u8>
     };
     if !(200..300).contains(&status) {
         let err = val.get("error");
-        let code = err
-            .and_then(|e| e.get_text("code"))
-            .unwrap_or("http_error");
+        let code = err.and_then(|e| e.get_text("code")).unwrap_or("http_error");
         let message = err
             .and_then(|e| e.get_text("message"))
             .unwrap_or("request refused");
@@ -482,7 +507,41 @@ fn parse_discover_reply(status: u16, body: &[u8]) -> std::result::Result<Vec<u8>
     let hex = val
         .get_text("binding_key")
         .ok_or(PersistenceError::Malformed)?;
-    hex_decode(hex).ok_or(PersistenceError::Malformed)
+    let binding_key = hex_decode(hex).ok_or(PersistenceError::Malformed)?;
+    let catalog_id = match val.get_text("catalog_id") {
+        Some(cid) => cid.to_owned(),
+        None => {
+            let derived = layerfs_history::CatalogId::derive(&binding_key)
+                .map_err(|_| PersistenceError::Malformed)?;
+            layerfs_protocol::sdk::hex(&derived.to_bytes())
+        }
+    };
+    let incarnation = val
+        .get_int("incarnation")
+        .or_else(|| {
+            val.get("history_meta")
+                .and_then(|m| m.get_int("catalog_incarnation"))
+        })
+        .unwrap_or(1);
+    let schema_version = val.get_int("schema_version").unwrap_or(1);
+    let r2_prefix = val
+        .get_text("r2_prefix")
+        .map(|p| p.trim_matches('/').to_owned());
+    let has_full_open = val.get("history_meta").is_some() && val.get("store_policy").is_some();
+    Ok(OpenProbeReply {
+        binding_key,
+        raw_json: text.to_owned(),
+        has_full_open,
+        catalog: super::probe_cache::ProbeCatalogVersion {
+            catalog_id,
+            incarnation,
+            schema_version,
+            r2_prefix: r2_prefix
+                .clone()
+                .unwrap_or_else(|| default_r2_prefix.trim_matches('/').to_owned()),
+        },
+        r2_prefix,
+    })
 }
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {

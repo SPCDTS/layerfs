@@ -162,7 +162,7 @@
         "branch.fork"
       ],
       "help": "a new Branch from another Branch's head, or from a Commit",
-      "cli": "layerfs branch fork <project> <name> [from] [--at C]",
+      "cli": "layerfs branch fork <project> <name> [from] [--at C] [--ensure]",
       "positionals": [
         {
           "name": "project",
@@ -184,6 +184,11 @@
           "name": "at",
           "kind": "Name",
           "help": "fork at this Commit instead of the head of `from`: a full id, or a prefix of 8 or more characters"
+        },
+        {
+          "name": "ensure",
+          "kind": "Bool",
+          "help": "return `outcome: existing` instead of refusing `NameTaken` when a live Branch with this name already exists"
         }
       ],
       "stdin": null,
@@ -196,7 +201,9 @@
         "always": [
           "commit"
         ],
-        "sometimes": []
+        "sometimes": [
+          "outcome"
+        ]
       },
       "long": [
         "commit",

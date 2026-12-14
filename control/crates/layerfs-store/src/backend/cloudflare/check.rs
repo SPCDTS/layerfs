@@ -1,6 +1,6 @@
 //! Cloudflare Store connectivity checks (DO `/v1/health` + `/v1/open` +
 //! R2 `ListObjectsV2(max-keys=1)`), plus machine attachment/detachment.
-use super::login;
+use super::{login, probe_cache};
 use crate::admin::record::store::{StoreKind, StoreRecord};
 use layerfs_home::disk;
 use layerfs_home::names::StoreName;
@@ -15,7 +15,7 @@ use std::time::Instant;
 
 #[path = "probe_http.rs"]
 mod probe_http;
-use probe_http::WorkerProbe;
+use probe_http::{OpenProbeReply, WorkerProbe};
 
 type Result<T> = std::result::Result<T, SdkRefusal>;
 
@@ -80,53 +80,176 @@ pub fn tested(checked: &Result<SdkValue>) -> SdkValue {
     }
 }
 
+/// Metadata discovered from an already-initialized Cloudflare Store probe.
+pub struct DiscoveredStore {
+    /// Durable Object `binding_key` bytes.
+    pub binding: Vec<u8>,
+    /// Full `/v1/open` JSON body when returned by the Worker probe.
+    pub open_reply_json: Option<String>,
+    /// Catalog version identity returned by the Worker probe.
+    pub catalog: probe_cache::ProbeCatalogVersion,
+    /// Server version string returned by `/v1/health`.
+    pub server_version: String,
+    /// Measured live probe latency in milliseconds.
+    pub latency_ms: i64,
+}
+
+fn check_r2_prefix(selection: &CloudflareSelection, reply: &OpenProbeReply) -> Result<()> {
+    if let Some(remote_prefix) = reply.r2_prefix.as_deref() {
+        let local_prefix = selection.r2.prefix.trim_matches('/');
+        if remote_prefix != local_prefix {
+            return Err(at_step(
+                refused(
+                    "Unavailable",
+                    format!(
+                        "Cloudflare Store R2 prefix mismatch: expected '{local_prefix}', got '{remote_prefix}'"
+                    ),
+                ),
+                ConnectionStep::Identity,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Probes the Cloudflare Store on initial `store.connect` (before `/v1/init`):
 /// checks DO `/v1/health`, R2 `ListObjectsV2(max-keys=1)`, and DO `/v1/open { discover: true }`
 /// concurrently across Worker and R2 while reusing the Worker keep-alive socket.
-/// Returns `(reached_row, Some(binding))` if initialized, or `(reached_row, None)` if uninitialized.
-pub fn first(selection: &CloudflareSelection) -> Result<(SdkValue, Option<Vec<u8>>)> {
+/// Returns `(reached_row, Some(DiscoveredStore))` if initialized, or `(reached_row, None)` if uninitialized.
+pub fn first_with_open(
+    selection: &CloudflareSelection,
+) -> Result<(SdkValue, Option<DiscoveredStore>)> {
     let deadline = Instant::now() + selection.io_timeout;
     let started = Instant::now();
     let probe = probe_store(selection, deadline);
-    let version = probe.health?;
-    probe.r2?;
-    let binding = match probe.binding {
+    let version = match probe.health {
+        Ok(v) => v,
+        Err(err) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+            return Err(err);
+        }
+    };
+    if let Err(err) = probe.r2 {
+        probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+        return Err(err);
+    }
+    let reply = match probe.binding {
         Some(Ok(b)) => Some(b),
         Some(Err(PersistenceError::Missing)) => None,
-        Some(Err(err)) => return Err(map_do_open_error(err)),
+        Some(Err(err)) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+            return Err(map_do_open_error(err));
+        }
         None => unreachable!("health succeeded so binding probe ran"),
     };
     let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-    Ok((reached_row(&version, elapsed_ms), binding))
+    let discovered = match reply {
+        Some(reply) => {
+            if let Err(err) = check_r2_prefix(selection, &reply) {
+                probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+                return Err(err);
+            }
+            Some(DiscoveredStore {
+                binding: reply.binding_key,
+                open_reply_json: reply.has_full_open.then_some(reply.raw_json),
+                catalog: reply.catalog,
+                server_version: version.clone(),
+                latency_ms: elapsed_ms,
+            })
+        }
+        None => None,
+    };
+    Ok((reached_row(&version, elapsed_ms), discovered))
+}
+
+/// Probes the Cloudflare Store on initial `store.connect` (before `/v1/init`).
+pub fn first(selection: &CloudflareSelection) -> Result<(SdkValue, Option<Vec<u8>>)> {
+    let (reached, discovered) = first_with_open(selection)?;
+    Ok((reached, discovered.map(|d| d.binding)))
 }
 
 /// Verifies connectivity and `binding` ownership of an already connected Cloudflare Store.
+/// Always performs a live remote probe.
 pub fn check(record: &StoreRecord, selection: &CloudflareSelection) -> Result<SdkValue> {
     check_before(record, selection, Instant::now() + selection.io_timeout)
 }
 
-/// Verifies connectivity and `binding` ownership within `deadline`.
+/// Verifies connectivity and `binding` ownership, reusing a valid short-lived
+/// `probe_cache.json` entry when Store, binding, credentials, `login_revision`,
+/// catalog version, JWT expiry, and TTL all match.
+pub fn check_cached(record: &StoreRecord, selection: &CloudflareSelection) -> Result<SdkValue> {
+    check_before_with_options(
+        record,
+        selection,
+        Instant::now() + selection.io_timeout,
+        true,
+    )
+}
+
+/// Verifies connectivity and `binding` ownership within `deadline` using a live probe.
 pub fn check_before(
     record: &StoreRecord,
     selection: &CloudflareSelection,
     deadline: Instant,
 ) -> Result<SdkValue> {
+    check_before_with_options(record, selection, deadline, false)
+}
+
+/// Verifies connectivity and `binding` ownership within `deadline`, optionally
+/// checking the short-lived `probe_cache.json` when `allow_cache` is true.
+pub fn check_before_with_options(
+    record: &StoreRecord,
+    selection: &CloudflareSelection,
+    deadline: Instant,
+    allow_cache: bool,
+) -> Result<SdkValue> {
+    if allow_cache {
+        if let Some(cached) = probe_cache::lookup_valid(record, selection) {
+            return Ok(cached);
+        }
+    }
     let started = Instant::now();
     let probe = probe_store(selection, deadline);
-    let version = probe.health?;
-    probe.r2?;
-    let binding = match probe.binding {
+    let version = match probe.health {
+        Ok(v) => v,
+        Err(err) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+            return Err(err);
+        }
+    };
+    if let Err(err) = probe.r2 {
+        probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+        return Err(err);
+    }
+    let reply = match probe.binding {
         Some(Ok(b)) => b,
         Some(Err(PersistenceError::Missing)) => {
-            return Err(another(record, ConnectionStep::Schema))
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+            return Err(another(record, ConnectionStep::Schema));
         }
-        Some(Err(other)) => return Err(map_do_open_error(other)),
+        Some(Err(other)) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+            return Err(map_do_open_error(other));
+        }
         None => unreachable!("health succeeded so binding probe ran"),
     };
-    if record.binding() != Some(binding.as_slice()) {
+    if record.binding() != Some(reply.binding_key.as_slice()) {
+        probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
         return Err(another(record, ConnectionStep::Identity));
     }
+    if let Err(err) = check_r2_prefix(selection, &reply) {
+        probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+        return Err(err);
+    }
     let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    probe_cache::store(
+        record,
+        selection,
+        &reply.binding_key,
+        &reply.catalog,
+        &version,
+        elapsed_ms,
+    );
     Ok(reached_row(&version, elapsed_ms))
 }
 
@@ -148,19 +271,30 @@ fn another(record: &StoreRecord, step: ConnectionStep) -> SdkRefusal {
 fn map_do_open_error(err: PersistenceError) -> SdkRefusal {
     match &err {
         PersistenceError::Refused { status }
-            if status.contains("unauthorized") || status.contains("401") || status.contains("403") =>
+            if status.contains("unauthorized")
+                || status.contains("401")
+                || status.contains("403") =>
         {
             at_step(
-                refused("Denied", format!("Cloudflare Worker refused auth: {status}")),
+                refused(
+                    "Denied",
+                    format!("Cloudflare Worker refused auth: {status}"),
+                ),
                 ConnectionStep::Authentication,
             )
         }
         PersistenceError::Refused { status } if status.contains("unavailable") => at_step(
-            refused("Unavailable", format!("Cloudflare Worker unreachable: {status}")),
+            refused(
+                "Unavailable",
+                format!("Cloudflare Worker unreachable: {status}"),
+            ),
             ConnectionStep::Transport,
         ),
         PersistenceError::Uncertain => at_step(
-            refused("Unavailable", "Cloudflare Worker returned an uncertain response"),
+            refused(
+                "Unavailable",
+                "Cloudflare Worker returned an uncertain response",
+            ),
             ConnectionStep::Transport,
         ),
         other => at_step(
@@ -210,12 +344,18 @@ fn probe_r2(selection: &CloudflareSelection, deadline: Instant) -> Result<()> {
         })?
         .with_diagnostic_resolver(layerfs_os::network::resolve_all_within);
     client.diagnostic_list(deadline).map_err(|err| match err {
-        RemoteError::Refused { status: 401 | 403, code } => at_step(
+        RemoteError::Refused {
+            status: 401 | 403,
+            code,
+        } => at_step(
             refused("Denied", format!("R2 rejected credentials ({code})")),
             ConnectionStep::Authentication,
         ),
         RemoteError::Refused { status, code } => at_step(
-            refused("Unavailable", format!("R2 refused check: HTTP {status} {code}")),
+            refused(
+                "Unavailable",
+                format!("R2 refused check: HTTP {status} {code}"),
+            ),
             ConnectionStep::Transport,
         ),
         RemoteError::Unavailable(msg) | RemoteError::Uncertain(msg) => at_step(
@@ -232,7 +372,7 @@ fn probe_r2(selection: &CloudflareSelection, deadline: Instant) -> Result<()> {
 struct StoreProbe {
     health: Result<String>,
     r2: Result<()>,
-    binding: Option<std::result::Result<Vec<u8>, PersistenceError>>,
+    binding: Option<std::result::Result<OpenProbeReply, PersistenceError>>,
 }
 
 fn probe_store(selection: &CloudflareSelection, deadline: Instant) -> StoreProbe {
@@ -257,7 +397,7 @@ fn probe_store(selection: &CloudflareSelection, deadline: Instant) -> StoreProbe
         let mut worker = WorkerProbe::new(&bounded);
         let health = worker.check_health(deadline);
         let binding = if health.is_ok() {
-            Some(worker.discover_binding(deadline))
+            Some(worker.discover_binding_reply(deadline, &bounded.r2.prefix))
         } else {
             None
         };
@@ -270,7 +410,11 @@ fn probe_store(selection: &CloudflareSelection, deadline: Instant) -> StoreProbe
             }),
             Err(_) => probe_r2(&bounded, deadline),
         };
-        StoreProbe { health, r2, binding }
+        StoreProbe {
+            health,
+            r2,
+            binding,
+        }
     })
 }
 
@@ -281,7 +425,10 @@ pub(super) fn parse_worker_url(url: &str) -> Result<(bool, String, u16, String, 
         (false, 80u16, rest)
     } else {
         return Err(at_step(
-            refused("InvalidInput", "Cloudflare Worker URL must use http:// or https://"),
+            refused(
+                "InvalidInput",
+                "Cloudflare Worker URL must use http:// or https://",
+            ),
             ConnectionStep::Configuration,
         ));
     };
@@ -293,7 +440,10 @@ pub(super) fn parse_worker_url(url: &str) -> Result<(bool, String, u16, String, 
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let (h, after) = v6.split_once(']').ok_or_else(|| {
             at_step(
-                refused("InvalidInput", "malformed IPv6 host in Cloudflare Worker URL"),
+                refused(
+                    "InvalidInput",
+                    "malformed IPv6 host in Cloudflare Worker URL",
+                ),
                 ConnectionStep::Configuration,
             )
         })?;
@@ -452,6 +602,7 @@ pub fn diagnose_store_reach(
             version
         }
         Err(refusal) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
             observer(Observation::new(
                 "store.connection.worker",
                 Outcome::Fail,
@@ -467,6 +618,7 @@ pub fn diagnose_store_reach(
             "R2 pack bucket reachable and authenticated",
         )),
         Err(refusal) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
             observer(Observation::new(
                 "store.connection.r2",
                 Outcome::Fail,
@@ -475,15 +627,26 @@ pub fn diagnose_store_reach(
             return Err(refusal);
         }
     }
-    match probe.binding {
-        Some(Ok(binding)) if record.binding() == Some(binding.as_slice()) => {
+    let reply = match probe.binding {
+        Some(Ok(reply)) if record.binding() == Some(reply.binding_key.as_slice()) => {
+            if let Err(err) = check_r2_prefix(&selection, &reply) {
+                probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
+                observer(Observation::new(
+                    "store.connection.identity",
+                    Outcome::Fail,
+                    err.message.clone(),
+                ));
+                return Err(err);
+            }
             observer(Observation::new(
                 "store.connection.identity",
                 Outcome::Pass,
                 "Cloudflare Store Durable Object binding verified",
-            ))
+            ));
+            reply
         }
         Some(Ok(_)) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
             let err = another(record, ConnectionStep::Identity);
             observer(Observation::new(
                 "store.connection.identity",
@@ -493,6 +656,7 @@ pub fn diagnose_store_reach(
             return Err(err);
         }
         Some(Err(err)) => {
+            probe_cache::invalidate(&selection.cache_dir, &selection.store_key);
             let refusal = map_do_open_error(err);
             observer(Observation::new(
                 "store.connection.identity",
@@ -502,8 +666,16 @@ pub fn diagnose_store_reach(
             return Err(refusal);
         }
         None => unreachable!("health succeeded so binding probe ran"),
-    }
+    };
     let elapsed_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+    probe_cache::store(
+        record,
+        &selection,
+        &reply.binding_key,
+        &reply.catalog,
+        &version,
+        elapsed_ms,
+    );
     let reached = reached_row(&version, elapsed_ms);
     if !connection_only {
         let identity = crate::admin::record::identity::identity_in(record)?;
@@ -533,8 +705,9 @@ pub fn verify(
         selection.connect_timeout = selection.connect_timeout.min(rem);
         selection.io_timeout = selection.io_timeout.min(rem);
     }
-    let handles = CloudflareHandles::open_read_only(&selection, &identity.binding, identity.cursor_key)
-        .map_err(map_do_open_error)?;
+    let handles =
+        CloudflareHandles::open_read_only(&selection, &identity.binding, identity.cursor_key)
+            .map_err(map_do_open_error)?;
     let mut count = 0usize;
     let mut found = project.is_none();
     let mut cursor = None;

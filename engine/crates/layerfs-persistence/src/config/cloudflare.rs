@@ -185,6 +185,25 @@ impl CloudflareSelection {
     }
 }
 
+/// Options controlling what background/lease resources a Cloudflare Store open acquires.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CloudflareOpenOptions {
+    /// Whether to take and heartbeat a DO mount lease (`true` for daemons and pack writers).
+    pub take_lease: bool,
+    /// Maximum packs warmed in background closure prefetch (`0` disables prefetch).
+    pub prefetch_packs: usize,
+}
+
+impl CloudflareOpenOptions {
+    /// Options for a read-only or metadata-only session (no DO lease, no background prefetch).
+    pub const fn metadata_only() -> Self {
+        Self {
+            take_lease: false,
+            prefetch_packs: 0,
+        }
+    }
+}
+
 /// Physical, history, and acquisition handles over one Cloudflare Store.
 pub struct CloudflareHandles {
     /// Bounded pack publication/read/allocation port backed by DO + R2 + local cache.
@@ -204,7 +223,9 @@ impl CloudflareHandles {
         policy: StoragePolicy,
         history: &HistoryCatalogConfig,
     ) -> Result<Self, PersistenceError> {
-        let policy = policy.validated().map_err(|_| PersistenceError::Malformed)?;
+        let policy = policy
+            .validated()
+            .map_err(|_| PersistenceError::Malformed)?;
         history.check().map_err(|_| PersistenceError::Malformed)?;
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
@@ -263,7 +284,12 @@ impl CloudflareHandles {
             Some(&history.binding_key),
             history.cursor_key,
             true,
+            CloudflareOpenOptions {
+                take_lease: true,
+                prefetch_packs: selection.prefetch_max_packs,
+            },
             Some(client),
+            None,
         )
     }
 
@@ -273,7 +299,33 @@ impl CloudflareHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open_internal(selection, Some(binding), cursor_key, true, None)
+        Self::open_writable_with_options(
+            selection,
+            binding,
+            cursor_key,
+            CloudflareOpenOptions {
+                take_lease: true,
+                prefetch_packs: selection.prefetch_max_packs,
+            },
+        )
+    }
+
+    /// Opens validated authority for writes with explicit lease and prefetch options.
+    pub fn open_writable_with_options(
+        selection: &CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+        options: CloudflareOpenOptions,
+    ) -> Result<Self, PersistenceError> {
+        Self::open_internal(
+            selection,
+            Some(binding),
+            cursor_key,
+            true,
+            options,
+            None,
+            None,
+        )
     }
 
     /// Opens one read-only session with binding validation.
@@ -282,7 +334,92 @@ impl CloudflareHandles {
         binding: &[u8],
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open_internal(selection, Some(binding), cursor_key, false, None)
+        Self::open_internal(
+            selection,
+            Some(binding),
+            cursor_key,
+            false,
+            CloudflareOpenOptions {
+                take_lease: false,
+                prefetch_packs: selection.prefetch_max_packs,
+            },
+            None,
+            None,
+        )
+    }
+
+    /// Opens one read-only session reusing an already-fetched `POST /v1/open` JSON body
+    /// (for example from a preceding `store connect` probe) without issuing a second `/v1/open`.
+    pub fn open_read_only_from_open_json(
+        selection: &CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+        open_reply_json: &str,
+    ) -> Result<Self, PersistenceError> {
+        let open_reply =
+            JsonValue::parse(open_reply_json).map_err(|_| PersistenceError::Malformed)?;
+        Self::open_internal(
+            selection,
+            Some(binding),
+            cursor_key,
+            false,
+            CloudflareOpenOptions::metadata_only(),
+            None,
+            Some(open_reply),
+        )
+    }
+
+    /// Derives a read-only handle sharing this session's `DoClient`, `LocalCatalog`,
+    /// `PackCache`, and `S3Client` without issuing another `/v1/open` request or holding a lease.
+    pub fn derive_read_only(&self) -> Result<Self, PersistenceError> {
+        self.session
+            .check_open()
+            .map_err(|_| PersistenceError::Refused {
+                status: "cloudflare session closed".to_owned(),
+            })?;
+        let storage = Arc::new(self.storage.derive_read_only());
+        let session = Arc::new(CloudflareSession::new(
+            Arc::clone(&storage),
+            false,
+            self.history.catalog_id.to_bytes(),
+            self.session.incarnation,
+        ));
+        let history = HistoryProvider {
+            engine: Engine::Cloudflare(Arc::clone(&session)),
+            sqlite_writer: None,
+            catalog_id: self.history.catalog_id,
+            incarnation: self.history.incarnation,
+            cursor_key: self.history.cursor_key,
+            digest_floor: self.history.digest_floor,
+            trace_salt: self.history.trace_salt,
+            mark_budget: AtomicU64::new(crate::history::spill::BUDGET_BYTES),
+        };
+        let acquisition = CloudflareAcquisition::new(
+            self.storage.catalog.store_dir().to_path_buf(),
+            self.storage.binding.clone(),
+            self.history.cursor_key,
+            false,
+        );
+        Ok(Self {
+            storage,
+            history,
+            acquisition,
+            session,
+        })
+    }
+
+    /// Reads the locally cached Cloudflare catalog identity `(applied_seq, catalog_id, incarnation, r2_prefix)`
+    /// if a `catalog.sqlite` already exists under `cache_dir`.
+    pub fn cached_catalog_state(
+        cache_dir: &std::path::Path,
+        store_key: &str,
+    ) -> Option<(u64, [u8; 32], i64, String)> {
+        LocalCatalog::probe_catalog_state(cache_dir, store_key)
+    }
+
+    /// Returns the local cache subdirectory for `store_key` (`<cache_dir>/cloudflare/<store_hash>`).
+    pub fn store_cache_dir(cache_dir: &std::path::Path, store_key: &str) -> PathBuf {
+        store_cache_dir(cache_dir, store_key)
     }
 
     /// Discovers the Store's `binding_key` via `POST /v1/open { discover: true }`
@@ -291,7 +428,15 @@ impl CloudflareHandles {
         selection: &CloudflareSelection,
         cursor_key: [u8; 32],
     ) -> Result<Self, PersistenceError> {
-        Self::open_internal(selection, None, cursor_key, false, None)
+        Self::open_internal(
+            selection,
+            None,
+            cursor_key,
+            false,
+            CloudflareOpenOptions::metadata_only(),
+            None,
+            None,
+        )
     }
 
     /// Discovers and returns the Store's `binding_key` via `POST /v1/open { discover: true }`.
@@ -326,7 +471,9 @@ impl CloudflareHandles {
         binding: Option<&[u8]>,
         cursor_key: [u8; 32],
         writable: bool,
+        options: CloudflareOpenOptions,
         existing_client: Option<Arc<DoClient>>,
+        prefetched_open_reply: Option<JsonValue>,
     ) -> Result<Self, PersistenceError> {
         let is_fresh_create = existing_client.is_some();
         let client = match existing_client {
@@ -343,38 +490,49 @@ impl CloudflareHandles {
             ),
         };
         let r2 = Arc::new(
-            S3Client::new(selection.s3_config()).map_err(crate::backend::cloudflare::objects::s3_to_persistence)?,
+            S3Client::new(selection.s3_config())
+                .map_err(crate::backend::cloudflare::objects::s3_to_persistence)?,
         );
         let expected_cid = binding
             .and_then(|b| CatalogId::derive(b).ok())
             .map(|cid| cid.to_bytes());
-        let since_seq = if is_fresh_create {
-            None
-        } else {
-            LocalCatalog::probe_since_seq(
-                &selection.cache_dir,
-                &selection.store_key,
-                &selection.r2.prefix,
-                expected_cid,
-            )
+        let open_reply = match prefetched_open_reply {
+            Some(reply) => reply,
+            None => {
+                let since_seq = if is_fresh_create {
+                    None
+                } else {
+                    LocalCatalog::probe_since_seq(
+                        &selection.cache_dir,
+                        &selection.store_key,
+                        &selection.r2.prefix,
+                        expected_cid,
+                    )
+                };
+                let mut open_fields = vec![
+                    ("schema_version", JsonValue::Int(1)),
+                    ("r2_prefix", JsonValue::Str(selection.r2.prefix.clone())),
+                ];
+                if let Some(b) = binding {
+                    open_fields.push(("binding_key", JsonValue::Str(hex_encode(b))));
+                } else {
+                    open_fields.push(("discover", JsonValue::Bool(true)));
+                }
+                if let Some(seq) = since_seq {
+                    open_fields.push(("since_seq", JsonValue::Int(seq as i64)));
+                    open_fields.push(("sync_limit", JsonValue::Int(256)));
+                }
+                client
+                    .post_checked("/v1/open", &JsonValue::object(open_fields))
+                    .map_err(DoError::into_persistence)?
+            }
         };
-        let mut open_fields = vec![
-            ("schema_version", JsonValue::Int(1)),
-            ("r2_prefix", JsonValue::Str(selection.r2.prefix.clone())),
-        ];
-        if let Some(b) = binding {
-            open_fields.push(("binding_key", JsonValue::Str(hex_encode(b))));
-        } else {
-            open_fields.push(("discover", JsonValue::Bool(true)));
-        }
-        if let Some(seq) = since_seq {
-            open_fields.push(("since_seq", JsonValue::Int(seq as i64)));
-            open_fields.push(("sync_limit", JsonValue::Int(256)));
-        }
-        let open_reply = client
-            .post_checked("/v1/open", &JsonValue::object(open_fields))
-            .map_err(DoError::into_persistence)?;
         let meta = OpenMetadata::from_open_json(&open_reply)?;
+        if meta.r2_prefix.trim_matches('/') != selection.r2.prefix.trim_matches('/') {
+            return Err(PersistenceError::Refused {
+                status: "r2_prefix mismatch".to_owned(),
+            });
+        }
         let resolved_binding = match (binding, meta.binding_key.as_ref()) {
             (Some(expected), Some(got)) if expected != got.as_slice() => {
                 return Err(PersistenceError::Refused {
@@ -422,19 +580,19 @@ impl CloudflareHandles {
             Arc::clone(&closed),
             Arc::clone(&metrics),
         ));
-        let lease = writable.then(|| {
+        let lease = (writable && options.take_lease).then(|| {
             LeaseHandle::start(
                 Arc::clone(&client),
                 selection.machine.clone(),
                 selection.holder.clone(),
             )
         });
-        let prefetch = if selection.prefetch_max_packs > 0 {
+        let prefetch = if options.prefetch_packs > 0 {
             Some(PrefetchHandle::start(
                 Arc::clone(&catalog),
                 Arc::clone(&cache),
                 Arc::clone(&r2),
-                selection.prefetch_max_packs,
+                options.prefetch_packs,
                 Arc::clone(&metrics),
                 Arc::clone(&coordinator),
                 selection.read_policy,

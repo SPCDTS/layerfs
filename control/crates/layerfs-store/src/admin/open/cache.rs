@@ -104,6 +104,15 @@ pub fn run(op: &str, open: &OpenArgs, args: SdkValue, lease: Option<Lease>) -> O
         let _lease = lease;
         return direct::cloudflare_read(op, open, args);
     }
+    if ONE_SHOT.get() && open.cloudflare.is_some() && direct::is_one_shot_metadata_write(op) {
+        let _lease = lease;
+        return match crate::admin::route::place_view::admits(op) {
+            true => crate::admin::route::place_view::scoped(open, || {
+                direct::cloudflare_metadata_write(op, open, args)
+            }),
+            false => direct::cloudflare_metadata_write(op, open, args),
+        };
+    }
     let running = Running {
         path: enter(open, lease, 1)?,
         owner: Route::Direct,

@@ -61,7 +61,7 @@ Front-end problems: none.
 | `project.hide_path` | project, path | - | yes | yes | admin |
 | `branch.list` | project | prefix, exclude_prefix, limit, cursor | yes | yes | admin |
 | `branch.get` | project, branch | - | yes | yes | admin |
-| `branch.fork` | project, name, ?from | at | yes | yes | yes |
+| `branch.fork` | project, name, ?from | at, ensure | yes | yes | yes |
 | `branch.merge` | project, branch, from | into, units, expected, message | yes | yes | admin |
 | `branch.publish` | project, branch | at, expected, force | yes | yes | admin |
 | `branch.remove` | project, branch | - | yes | yes | admin |

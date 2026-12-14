@@ -1,7 +1,7 @@
 //! Cloudflare history authority (`CloudflareSession`), DO lane hold,
 //! 1-RTT fused commits, and `/v1/history/op` RPCs paired with local `catalog.sqlite`.
 use super::client::{parse_change_entries, DoError};
-use super::codec::{b64_encode, hex_encode, JsonValue};
+use super::codec::{b64_encode, hex_decode, hex_encode, JsonValue};
 use super::objects::CloudflareStorage;
 use super::statements::CloudflareCatalogTx;
 use crate::history::graph::{branch, commit, layerstack};
@@ -10,12 +10,13 @@ use crate::history::Fused;
 use layerfs_content::ObjectId;
 use layerfs_history::error::{HistoryError, HistoryResult};
 use layerfs_history::identity::{
-    BranchId, CommitAttempt, CommitId, LayerId, LayerStackId,
+    BranchId, CommitAttempt, CommitId, HistoryName, LayerId, LayerStackId, NodeId,
 };
 use layerfs_history::records::{
-    AddLayerOutcome, AddLayerRequest, BindingHint, BranchMergeRequest, BranchSnapshot, CommitOutcome, CommitRecord, CommitRequest, ForkRequest, ForkSource, LayerStackRecord,
-    MergeHead, MergeSide, PathRemovalKind, PathRemovalOutcome, PathRemovalRequest, Reservation,
-    ReserveRequest, StackInitialization,
+    AddLayerOutcome, AddLayerRequest, BindingHint, BranchMergeRequest, BranchRecord,
+    BranchSnapshot, CommitOutcome, CommitRecord, CommitRequest, ForkOutcome, ForkRequest,
+    ForkSource, LayerStackRecord, MergeHead, MergeSide, PathRemovalKind, PathRemovalOutcome,
+    PathRemovalRequest, Reservation, ReserveRequest, StackInitialization,
 };
 use layerfs_history::{FileDigest, InitStatistics, StoreStatistics};
 use std::marker::PhantomData;
@@ -98,11 +99,7 @@ impl CloudflareSession {
     }
 
     pub(crate) fn current_lane_token(&self) -> Option<String> {
-        self.storage
-            .lane_token
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        self.storage.lane_token.lock().ok().and_then(|g| g.clone())
     }
 
     pub(crate) fn post_history_op(
@@ -242,7 +239,11 @@ impl Drop for CloudflareLaneHold {
             }
         }
         let body = JsonValue::object([("owner_token", JsonValue::Str(self.owner_token.clone()))]);
-        let _ = self.session.storage.client.post_checked("/v1/lane/pass", &body);
+        let _ = self
+            .session
+            .storage
+            .client
+            .post_checked("/v1/lane/pass", &body);
     }
 }
 
@@ -380,15 +381,24 @@ pub(crate) fn initialize_layerstack(
     session: &Arc<CloudflareSession>,
     request: &StackInitialization,
 ) -> HistoryResult<LayerStackRecord> {
-    let logical = i64::try_from(request.logical)
-        .map_err(|_| HistoryError::Capacity("LayerStack logical"))?;
+    let logical =
+        i64::try_from(request.logical).map_err(|_| HistoryError::Capacity("LayerStack logical"))?;
     session.post_history_op(
         "initialize_layerstack",
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
             ("name", JsonValue::Str(request.name.as_str().to_owned())),
-            ("scope", JsonValue::Str(hex_encode(request.scope.as_bytes()))),
-            ("profile", JsonValue::Str(hex_encode(request.profile.as_bytes()))),
+            (
+                "scope",
+                JsonValue::Str(hex_encode(request.scope.as_bytes())),
+            ),
+            (
+                "profile",
+                JsonValue::Str(hex_encode(request.profile.as_bytes())),
+            ),
             (
                 "genesis_root",
                 JsonValue::Str(hex_encode(request.genesis_root.as_bytes())),
@@ -405,6 +415,14 @@ pub(crate) fn fork(
     session: &Arc<CloudflareSession>,
     request: &ForkRequest,
 ) -> HistoryResult<BranchSnapshot> {
+    fork_or_ensure(session, request, false).map(ForkOutcome::into_snapshot)
+}
+
+pub(crate) fn fork_or_ensure(
+    session: &Arc<CloudflareSession>,
+    request: &ForkRequest,
+    ensure: bool,
+) -> HistoryResult<ForkOutcome> {
     let source = match request.source {
         ForkSource::Layer(layer) => JsonValue::object([
             ("kind", JsonValue::Str("layer".to_owned())),
@@ -416,18 +434,100 @@ pub(crate) fn fork(
             ("commit", JsonValue::Str(hex_encode(commit.as_slice()))),
         ]),
     };
-    session.post_history_op(
-        "fork",
-        vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
-            ("name", JsonValue::Str(request.name.as_str().to_owned())),
-            ("source", source),
-        ],
-    )?;
-    session
+    let mut fields = vec![
+        (
+            "stack",
+            JsonValue::Str(hex_encode(request.stack.as_slice())),
+        ),
+        (
+            "branch",
+            JsonValue::Str(hex_encode(request.branch.as_slice())),
+        ),
+        ("name", JsonValue::Str(request.name.as_str().to_owned())),
+        ("source", source),
+    ];
+    if ensure {
+        fields.push(("ensure", JsonValue::Bool(true)));
+    }
+    let result = session.post_history_op("fork", fields)?;
+    if ensure && result.get_bool("existing") == Some(true) {
+        if let Some(remote_snap) = result
+            .get("snapshot")
+            .and_then(|val| decode_branch_snapshot(val).transpose())
+            .transpose()?
+        {
+            let local_matches = session
+                .read_tx(|tx| branch::branch_snapshot(tx, request.branch))?
+                .as_ref()
+                == Some(&remote_snap);
+            if !local_matches {
+                session.sync()?;
+            }
+            return Ok(ForkOutcome::Existing(remote_snap));
+        }
+        session.sync()?;
+        let existing = session
+            .read_tx(|tx| branch::branch_snapshot(tx, request.branch))?
+            .ok_or(HistoryError::Integrity("missing existing Branch"))?;
+        return Ok(ForkOutcome::Existing(existing));
+    }
+    let snapshot = session
         .read_tx(|tx| branch::branch_snapshot(tx, request.branch))?
-        .ok_or(HistoryError::Integrity("missing forked Branch"))
+        .ok_or(HistoryError::Integrity("missing forked Branch"))?;
+    Ok(ForkOutcome::Forked(snapshot))
+}
+
+fn decode_branch_snapshot(val: &JsonValue) -> HistoryResult<Option<BranchSnapshot>> {
+    fn req_str<'a>(parent: &'a JsonValue, key: &str) -> HistoryResult<&'a str> {
+        parent.get_str(key).ok_or(HistoryError::UnknownOutcome)
+    }
+    if val.get("effective_root").is_none() {
+        return Ok(None);
+    }
+    let b = val.get("branch").ok_or(HistoryError::UnknownOutcome)?;
+    let parse_bytes = |hex: &str| hex_decode(hex).ok_or(HistoryError::UnknownOutcome);
+    let parse_obj = |hex: &str| {
+        ObjectId::from_bytes(&parse_bytes(hex)?).map_err(|_| HistoryError::UnknownOutcome)
+    };
+    let parse_opt_obj = |parent: &JsonValue, key: &str| -> HistoryResult<Option<ObjectId>> {
+        match parent.opt_str(key).ok_or(HistoryError::UnknownOutcome)? {
+            Some(hex) => parse_obj(hex).map(Some),
+            None => Ok(None),
+        }
+    };
+    let id = BranchId::from_slice(&parse_bytes(req_str(b, "id")?)?)?;
+    let stack = LayerStackId::from_slice(&parse_bytes(req_str(b, "stack")?)?)?;
+    let name = HistoryName::new(req_str(b, "name")?)?;
+    let base_layer = LayerId::from_slice(&parse_bytes(req_str(b, "base_layer")?)?)?;
+    let head_commit = match b
+        .opt_str("head_commit")
+        .ok_or(HistoryError::UnknownOutcome)?
+    {
+        Some(hex) => Some(CommitId::from_slice(&parse_bytes(hex)?)?),
+        None => None,
+    };
+    let forked_from = match b
+        .opt_str("forked_from")
+        .ok_or(HistoryError::UnknownOutcome)?
+    {
+        Some(hex) => Some(NodeId::from_slice(&parse_bytes(hex)?)?),
+        None => None,
+    };
+    Ok(Some(BranchSnapshot {
+        branch: BranchRecord {
+            id,
+            stack,
+            name,
+            base_layer,
+            head_commit,
+            forked_from,
+        },
+        head_root: parse_opt_obj(val, "head_root")?,
+        base_root: parse_obj(req_str(val, "base_root")?)?,
+        effective_root: parse_obj(req_str(val, "effective_root")?)?,
+        scope: parse_obj(req_str(val, "scope")?)?,
+        profile: parse_obj(req_str(val, "profile")?)?,
+    }))
 }
 
 pub(crate) fn remove_layerstack(
@@ -467,7 +567,10 @@ pub(crate) fn commit_branch(
     let result = session.post_history_op(
         "commit_branch",
         vec![
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+            (
+                "branch",
+                JsonValue::Str(hex_encode(request.branch.as_slice())),
+            ),
             (
                 "expected_head",
                 match request.expected_head {
@@ -516,15 +619,13 @@ pub(crate) fn commit_branch(
     match result.get_str("outcome") {
         Some("up_to_date") => {
             let head = match result.opt_str("head") {
-                Some(Some(h)) => Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?),
+                Some(Some(h)) => {
+                    Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?)
+                }
                 _ => None,
             };
-            let root = parse_object_id(
-                result
-                    .get_str("root")
-                    .ok_or(HistoryError::UnknownOutcome)?,
-            )
-            .map_err(|_| HistoryError::UnknownOutcome)?;
+            let root = parse_object_id(result.get_str("root").ok_or(HistoryError::UnknownOutcome)?)
+                .map_err(|_| HistoryError::UnknownOutcome)?;
             Ok(CommitOutcome::UpToDate { head, root })
         }
         Some("committed") => {
@@ -534,7 +635,9 @@ pub(crate) fn commit_branch(
                 .ok_or(HistoryError::UnknownOutcome)?;
             let cid = parse_commit_id(cid_hex).map_err(|_| HistoryError::UnknownOutcome)?;
             let displaced = match result.opt_str("displaced") {
-                Some(Some(h)) => Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?),
+                Some(Some(h)) => {
+                    Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?)
+                }
                 _ => None,
             };
             let record = session
@@ -560,9 +663,18 @@ pub(crate) fn add_layer(
         "add_layer"
     };
     let mut fields = vec![
-        ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-        ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
-        ("commit", JsonValue::Str(hex_encode(request.commit.as_slice()))),
+        (
+            "stack",
+            JsonValue::Str(hex_encode(request.stack.as_slice())),
+        ),
+        (
+            "branch",
+            JsonValue::Str(hex_encode(request.branch.as_slice())),
+        ),
+        (
+            "commit",
+            JsonValue::Str(hex_encode(request.commit.as_slice())),
+        ),
         (
             "expected_stack_head",
             JsonValue::Str(hex_encode(request.expected_stack_head.as_slice())),
@@ -573,10 +685,7 @@ pub(crate) fn add_layer(
         ),
     ];
     if let Some(root) = prepared_root {
-        fields.push((
-            "prepared_root",
-            JsonValue::Str(hex_encode(root.as_bytes())),
-        ));
+        fields.push(("prepared_root", JsonValue::Str(hex_encode(root.as_bytes()))));
     }
     let result = session.post_history_op(op, fields)?;
     match result.get_str("outcome") {
@@ -589,11 +698,7 @@ pub(crate) fn add_layer(
             Ok(AddLayerOutcome::UpToDate { layer: lid })
         }
         Some("no_changes") => {
-            let lid = parse_layer_id(
-                result
-                    .get_str("head")
-                    .ok_or(HistoryError::UnknownOutcome)?,
-            )?;
+            let lid = parse_layer_id(result.get_str("head").ok_or(HistoryError::UnknownOutcome)?)?;
             Ok(AddLayerOutcome::NoChanges { head: lid })
         }
         Some("added") => {
@@ -666,8 +771,14 @@ pub(crate) fn merge_branch(
     session.post_history_op(
         op,
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
+            (
+                "branch",
+                JsonValue::Str(hex_encode(request.branch.as_slice())),
+            ),
             ("name", JsonValue::Str(request.name.as_str().to_owned())),
             ("sides", JsonValue::Array(sides)),
             ("head", head),
@@ -697,24 +808,23 @@ pub(crate) fn reserve_inodes(
     session: &Arc<CloudflareSession>,
     request: &ReserveRequest,
 ) -> HistoryResult<Reservation> {
-    let count = i64::try_from(request.count)
-        .map_err(|_| HistoryError::Capacity("inode reservation"))?;
+    let count =
+        i64::try_from(request.count).map_err(|_| HistoryError::Capacity("inode reservation"))?;
     let result = session.post_history_op(
         "reserve_inodes",
         vec![
-            ("scope", JsonValue::Str(hex_encode(request.scope.as_bytes()))),
+            (
+                "scope",
+                JsonValue::Str(hex_encode(request.scope.as_bytes())),
+            ),
             ("count", JsonValue::Int(count)),
         ],
     )?;
     let r = result
         .get("reservation")
         .ok_or(HistoryError::UnknownOutcome)?;
-    let start = r
-        .get_u64("start")
-        .ok_or(HistoryError::UnknownOutcome)?;
-    let got_count = r
-        .get_u64("count")
-        .ok_or(HistoryError::UnknownOutcome)?;
+    let start = r.get_u64("start").ok_or(HistoryError::UnknownOutcome)?;
+    let got_count = r.get_u64("count").ok_or(HistoryError::UnknownOutcome)?;
     Ok(Reservation {
         scope: request.scope,
         start,
@@ -729,8 +839,8 @@ pub(crate) fn mark_path_removed(
     frontier_serial: u64,
     removed_ms: i64,
 ) -> HistoryResult<()> {
-    let frontier = i64::try_from(frontier_serial)
-        .map_err(|_| HistoryError::Capacity("path frontier"))?;
+    let frontier =
+        i64::try_from(frontier_serial).map_err(|_| HistoryError::Capacity("path frontier"))?;
     session.post_history_op(
         "mark_path_removed",
         vec![
@@ -750,7 +860,10 @@ pub(crate) fn remove_path(
     let result = session.post_history_op(
         "remove_path",
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
             ("path_b64", JsonValue::Str(b64_encode(&request.path))),
             ("removed_ms", JsonValue::Int(request.removed_ms)),
         ],
@@ -800,4 +913,3 @@ pub(crate) fn decode_path_removal_outcome(
         removed_ms,
     })
 }
-

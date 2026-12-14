@@ -179,7 +179,7 @@ fn connect_checks_and_saves_the_login_and_a_reconnect_keeps_what_it_is_not_given
     assert_eq!(
         layerfs_home::json::print(&connected),
         format!(
-            r#"{{"ok":true,"projects":[],"projects_count":null,"outcome":"connected","store":"pg","engine":"postgresql","url":"{url}","user":"{user}","synchronous_commit":"local","machines":[],"here":null}}"#
+            r#"{{"ok":true,"projects":[],"projects_count":null,"branches":null,"outcome":"connected","store":"pg","engine":"postgresql","url":"{url}","user":"{user}","synchronous_commit":"local","machines":[],"here":null}}"#
         )
     );
     let file = password_file(&home, "pg").expect("the password is saved");

@@ -241,8 +241,10 @@ impl StoreService {
     ) -> Result<Self, OpenRefusal> {
         kernel_guard::check(&selection.cache_dir.join("catalog.sqlite"))
             .map_err(OpenRefusal::Unsupported)?;
+        let mut selection = selection.clone();
+        selection.prefetch_max_packs = 0;
         let opened = open_store_observed(
-            selection.clone(),
+            selection,
             binding,
             cursor_key,
             CALLS,
@@ -262,6 +264,44 @@ impl StoreService {
         kernel_guard::check(&selection.cache_dir.join("catalog.sqlite"))
             .map_err(OpenRefusal::Unsupported)?;
         let opened = crate::store::open::open_cloudflare_read_only(
+            selection,
+            binding,
+            cursor_key,
+            CACHE_BYTES,
+        )
+        .map_err(open_refusal)?;
+        Ok(Self::serving(opened, Overlay::ReadOnly, 0))
+    }
+
+    /// Opens a read-only Cloudflare Store session reusing an already-fetched `/v1/open` reply.
+    pub fn open_cloudflare_read_only_from_open_json(
+        selection: &layerfs_persistence::CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+        open_reply_json: &str,
+    ) -> Result<Self, OpenRefusal> {
+        kernel_guard::check(&selection.cache_dir.join("catalog.sqlite"))
+            .map_err(OpenRefusal::Unsupported)?;
+        let opened = crate::store::open::open_cloudflare_read_only_from_open_json(
+            selection,
+            binding,
+            cursor_key,
+            open_reply_json,
+            CACHE_BYTES,
+        )
+        .map_err(open_refusal)?;
+        Ok(Self::serving(opened, Overlay::ReadOnly, 0))
+    }
+
+    /// Opens a metadata-only writable Cloudflare Store session (no DO mount lease, no R2 prefetch).
+    pub fn open_cloudflare_metadata_write(
+        selection: &layerfs_persistence::CloudflareSelection,
+        binding: &[u8],
+        cursor_key: [u8; 32],
+    ) -> Result<Self, OpenRefusal> {
+        kernel_guard::check(&selection.cache_dir.join("catalog.sqlite"))
+            .map_err(OpenRefusal::Unsupported)?;
+        let opened = crate::store::open::open_cloudflare_metadata_write(
             selection,
             binding,
             cursor_key,

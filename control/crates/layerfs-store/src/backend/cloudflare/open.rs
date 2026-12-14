@@ -1,7 +1,7 @@
 //! Opening a Cloudflare Store for direct calls, one-shot reads, and cache
 //! directory resolution.
 use super::address::ParsedAddress;
-use super::login;
+use super::{login, probe_cache};
 use crate::admin::record::identity::Identity;
 use crate::admin::record::store::{StoreRecord, StoreRef};
 use crate::data::project::record::discovery;
@@ -103,6 +103,22 @@ pub fn selection(home: &Path, record: &StoreRecord) -> Result<CloudflareSelectio
     ))
 }
 
+fn finish_open(
+    sel: &CloudflareSelection,
+    record: Option<&StoreRecord>,
+    opened: std::result::Result<StoreService, OpenRefusal>,
+) -> Result<StoreService> {
+    opened.map_err(|refusal| {
+        if !matches!(refusal, OpenRefusal::Busy(_)) {
+            probe_cache::invalidate(&sel.cache_dir, &sel.store_key);
+        }
+        match record {
+            Some(rec) => map_open_refusal(rec, refusal),
+            None => map_open_refusal_plain(refusal),
+        }
+    })
+}
+
 /// Opens a writable [`StoreService`] on the Cloudflare Store named by `record`.
 pub fn open_cloudflare(
     home: &Path,
@@ -111,8 +127,9 @@ pub fn open_cloudflare(
     template: &Path,
 ) -> Result<StoreService> {
     let sel = selection(home, record)?;
-    StoreService::open_cloudflare(&sel, &identity.binding, identity.cursor_key, template)
-        .map_err(|r| map_open_refusal(record, r))
+    let opened =
+        StoreService::open_cloudflare(&sel, &identity.binding, identity.cursor_key, template);
+    finish_open(&sel, Some(record), opened)
 }
 
 /// Opens a writable [`StoreService`] using `args.cloudflare` (or `args.home`/`args.store`).
@@ -127,11 +144,9 @@ pub fn open_cloudflare_args(
             let name = args.store.as_deref().unwrap_or("");
             StoreRecord::from_record(name, v.clone())
         });
-        return StoreService::open_cloudflare(sel, &identity.binding, identity.cursor_key, template)
-            .map_err(|r| match &record {
-                Some(rec) => map_open_refusal(rec, r),
-                None => map_open_refusal_plain(r),
-            });
+        let opened =
+            StoreService::open_cloudflare(sel, &identity.binding, identity.cursor_key, template);
+        return finish_open(sel, record.as_ref(), opened);
     }
     let home = discovery::home_of(args.home.as_deref())?;
     let store = args
@@ -142,6 +157,37 @@ pub fn open_cloudflare_args(
     open_cloudflare(&home, &record, identity, template)
 }
 
+/// Opens a metadata-only writable [`StoreService`] (no mount lease, no R2 pack prefetch)
+/// using `args.cloudflare` or `args.home`/`args.store`.
+pub fn open_cloudflare_metadata_write_args(
+    args: &crate::admin::open::args::OpenArgs,
+    identity: &Identity,
+) -> Result<StoreService> {
+    if let Some(sel) = args.cloudflare.as_ref() {
+        disk::private_dir(&sel.cache_dir)?;
+        let record = args.store_record.as_ref().map(|v| {
+            let name = args.store.as_deref().unwrap_or("");
+            StoreRecord::from_record(name, v.clone())
+        });
+        let opened = StoreService::open_cloudflare_metadata_write(
+            sel,
+            &identity.binding,
+            identity.cursor_key,
+        );
+        return finish_open(sel, record.as_ref(), opened);
+    }
+    let home = discovery::home_of(args.home.as_deref())?;
+    let store = args
+        .store
+        .as_deref()
+        .ok_or_else(|| refused("NoSuchStore", "the call names no Store"))?;
+    let record = StoreRecord::of(&home, store)?;
+    let sel = selection(&home, &record)?;
+    let opened =
+        StoreService::open_cloudflare_metadata_write(&sel, &identity.binding, identity.cursor_key);
+    finish_open(&sel, Some(&record), opened)
+}
+
 /// Opens a one-shot read-only [`StoreService`] on the Cloudflare Store named by `record`.
 pub fn open_cloudflare_read_only(
     home: &Path,
@@ -149,8 +195,9 @@ pub fn open_cloudflare_read_only(
     identity: &Identity,
 ) -> Result<StoreService> {
     let sel = selection(home, record)?;
-    StoreService::open_cloudflare_read_only(&sel, &identity.binding, identity.cursor_key)
-        .map_err(|r| map_open_refusal(record, r))
+    let opened =
+        StoreService::open_cloudflare_read_only(&sel, &identity.binding, identity.cursor_key);
+    finish_open(&sel, Some(record), opened)
 }
 
 /// Opens a one-shot read-only [`StoreService`] using `args`.
@@ -164,15 +211,9 @@ pub fn open_cloudflare_read_args(
             let name = args.store.as_deref().unwrap_or("");
             StoreRecord::from_record(name, v.clone())
         });
-        return StoreService::open_cloudflare_read_only(
-            sel,
-            &identity.binding,
-            identity.cursor_key,
-        )
-        .map_err(|r| match &record {
-            Some(rec) => map_open_refusal(rec, r),
-            None => map_open_refusal_plain(r),
-        });
+        let opened =
+            StoreService::open_cloudflare_read_only(sel, &identity.binding, identity.cursor_key);
+        return finish_open(sel, record.as_ref(), opened);
     }
     let home = discovery::home_of(args.home.as_deref())?;
     let store = args
@@ -181,6 +222,38 @@ pub fn open_cloudflare_read_args(
         .ok_or_else(|| refused("NoSuchStore", "the call names no Store"))?;
     let record = StoreRecord::of(&home, store)?;
     open_cloudflare_read_only(&home, &record, identity)
+}
+
+/// Opens a one-shot read-only [`StoreService`] reusing an already-fetched
+/// `POST /v1/open` JSON body from a preceding probe.
+pub fn open_cloudflare_read_from_open_json(
+    args: &crate::admin::open::args::OpenArgs,
+    identity: &Identity,
+    open_reply_json: &str,
+) -> Result<StoreService> {
+    let sel = if let Some(sel) = args.cloudflare.as_ref() {
+        disk::private_dir(&sel.cache_dir)?;
+        sel.clone()
+    } else {
+        let home = discovery::home_of(args.home.as_deref())?;
+        let store = args
+            .store
+            .as_deref()
+            .ok_or_else(|| refused("NoSuchStore", "the call names no Store"))?;
+        let record = StoreRecord::of(&home, store)?;
+        selection(&home, &record)?
+    };
+    let record = args.store_record.as_ref().map(|v| {
+        let name = args.store.as_deref().unwrap_or("");
+        StoreRecord::from_record(name, v.clone())
+    });
+    let opened = StoreService::open_cloudflare_read_only_from_open_json(
+        &sel,
+        &identity.binding,
+        identity.cursor_key,
+        open_reply_json,
+    );
+    finish_open(&sel, record.as_ref(), opened)
 }
 
 /// Whether `message` describes a transport/connection failure before a Cloudflare
@@ -203,9 +276,7 @@ pub(crate) fn encode_selection(selection: &CloudflareSelection) -> SdkValue {
         ("r2_secret_key", SdkValue::text(&selection.r2.secret_key)),
         (
             "connect_timeout_ms",
-            SdkValue::Int(
-                i64::try_from(selection.connect_timeout.as_millis()).unwrap_or(i64::MAX),
-            ),
+            SdkValue::Int(i64::try_from(selection.connect_timeout.as_millis()).unwrap_or(i64::MAX)),
         ),
         (
             "io_timeout_ms",
@@ -217,10 +288,12 @@ pub(crate) fn encode_selection(selection: &CloudflareSelection) -> SdkValue {
 /// Decodes a `CloudflareSelection` carried by a worker `store.reach` request.
 pub(crate) fn decode_selection(value: &SdkValue) -> Result<CloudflareSelection> {
     let field = |key: &str| {
-        value
-            .get_text(key)
-            .map(str::to_owned)
-            .ok_or_else(|| refused("InvalidInput", format!("store.reach missing cloudflare.{key}")))
+        value.get_text(key).map(str::to_owned).ok_or_else(|| {
+            refused(
+                "InvalidInput",
+                format!("store.reach missing cloudflare.{key}"),
+            )
+        })
     };
     let mut selection = CloudflareSelection::new(
         field("worker_url")?,
@@ -265,15 +338,10 @@ fn map_open_refusal(record: &StoreRecord, refusal: OpenRefusal) -> SdkRefusal {
         OpenRefusal::Unsupported(reason) => refused("Unsupported", reason.0),
         OpenRefusal::Missing(reason) => refused("NoStore", reason),
         OpenRefusal::Busy(reason) => refused("Busy", reason),
-        OpenRefusal::Outdated(status) => {
-            refused(crate::admin::status::state::OLD_STORE, status)
-        }
+        OpenRefusal::Outdated(status) => refused(crate::admin::status::state::OLD_STORE, status),
         OpenRefusal::Failed(reason) => {
             if reason.contains("401") || reason.contains("unauthorized") {
-                with_fix(
-                    refused("Denied", reason),
-                    login::password_fix(record),
-                )
+                with_fix(refused("Denied", reason), login::password_fix(record))
             } else if reason.contains("unavailable") {
                 refused("Unavailable", reason)
             } else {

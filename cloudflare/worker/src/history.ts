@@ -134,6 +134,7 @@ function runHistoryOpInner(
       }
       const name = checkHistoryName(body.name, "name");
       const source = asRecord(body.source, "source");
+      const ensure = body.ensure === true;
 
       const liveStack = sql
         .exec<{ layer_stack_id: ArrayBuffer }>(
@@ -147,17 +148,47 @@ function runHistoryOpInner(
       }
       const epoch = readProjectEpoch(sql, stack);
 
-      const dupBranch = sql
-        .exec<{ branch_id: ArrayBuffer }>(
-          "SELECT branch_id FROM branch WHERE branch_id = ?",
-          branchId,
-        )
-        .toArray();
-      if (dupBranch.length > 0) {
-        checkBranchNameTaken(sql, stack, name);
-        throw new StoreHttpError(409, "integrity", "Branch identity already exists");
+      let existingLive = false;
+      if (ensure) {
+        const namedRows = sql
+          .exec<{ branch_id: ArrayBuffer; retired: number }>(
+            `SELECT b.branch_id, CASE WHEN r.branch_id IS NULL THEN 0 ELSE 1 END AS retired
+             FROM branch b
+             LEFT JOIN branch_retired r ON r.branch_id = b.branch_id
+             WHERE b.layer_stack_id = ? AND b.name = ?`,
+            stack,
+            name,
+          )
+          .toArray();
+        if (namedRows.length > 0) {
+          if (namedRows[0].retired !== 0) {
+            throw new StoreHttpError(409, "name_taken", "branch name already taken", {
+              holder_kind: "branch",
+              name,
+              state: "retired",
+              source: "store",
+            });
+          }
+          if (!bytesEqual(toBytes(namedRows[0].branch_id), branchId)) {
+            throw new StoreHttpError(409, "integrity", "Branch identity mismatch");
+          }
+          existingLive = true;
+        }
       }
-      checkBranchNameTaken(sql, stack, name);
+
+      if (!existingLive) {
+        const dupBranch = sql
+          .exec<{ branch_id: ArrayBuffer }>(
+            "SELECT branch_id FROM branch WHERE branch_id = ?",
+            branchId,
+          )
+          .toArray();
+        if (dupBranch.length > 0) {
+          checkBranchNameTaken(sql, stack, name);
+          throw new StoreHttpError(409, "integrity", "Branch identity already exists");
+        }
+        checkBranchNameTaken(sql, stack, name);
+      }
 
       let baseLayer: Uint8Array;
       let headCommit: Uint8Array | null = null;
@@ -219,6 +250,12 @@ function runHistoryOpInner(
         throw new StoreHttpError(400, "invalid_input", "source.kind must be layer or commit");
       }
 
+      if (existingLive) {
+        confirmProjectEpoch(sql, stack, epoch);
+        const snapshot = resolveBranchSnapshot(sql, branchId);
+        return { result: { existing: true, snapshot }, changeEntry: null };
+      }
+
       sql.exec(
         "INSERT INTO branch (branch_id, layer_stack_id, name, base_layer_id, head_commit_id, forked_from_id) VALUES (?, ?, ?, ?, ?, ?)",
         branchId,
@@ -231,7 +268,7 @@ function runHistoryOpInner(
       confirmProjectEpoch(sql, stack, epoch);
       const snapshot = resolveBranchSnapshot(sql, branchId);
       const change = appendChange(sql, "fork", { snapshot }, nowMs);
-      return { result: { snapshot }, changeEntry: change };
+      return { result: { existing: false, snapshot }, changeEntry: change };
     }
 
     case "commit_branch": {

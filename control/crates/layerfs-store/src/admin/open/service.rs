@@ -224,6 +224,15 @@ pub(crate) fn is_one_shot_read(method: &str) -> bool {
     )
 }
 
+/// Direct Cloudflare metadata-only mutations that do not acquire a mount lease
+/// or warm R2 pack caches (`branch.fork`, `branch.remove`, `branch.publish`, `project.hide_path`).
+pub(crate) fn is_one_shot_metadata_write(method: &str) -> bool {
+    matches!(
+        method,
+        "branch.fork" | "branch.remove" | "branch.publish" | "project.hide_path"
+    )
+}
+
 /// Checks the authoritative record's binding on the only session this read uses.
 pub(crate) fn postgres_read(method: &str, args: &OpenArgs, fields: SdkValue) -> Outcome {
     let service = open_postgres_read(args)?;
@@ -240,6 +249,24 @@ pub(crate) fn cloudflare_read(method: &str, args: &OpenArgs, fields: SdkValue) -
     let identity = crate::admin::record::identity::identity(args)?;
     let service = crate::backend::cloudflare::open::open_cloudflare_read_args(args, &identity)
         .map_err(|refusal| with_upgrade_fix(args, &identity, refusal))?;
+    layerfs_home::log::trace::step("store_open");
+    let outcome = dispatch(&service, method, fields);
+    layerfs_home::log::trace::step("call");
+    drop(service);
+    layerfs_home::log::trace::step("store_close");
+    outcome
+}
+
+/// One-shot metadata write over a Cloudflare Store session (no mount lease, no R2 pack prefetch).
+pub(crate) fn cloudflare_metadata_write(
+    method: &str,
+    args: &OpenArgs,
+    fields: SdkValue,
+) -> Outcome {
+    let identity = crate::admin::record::identity::identity(args)?;
+    let service =
+        crate::backend::cloudflare::open::open_cloudflare_metadata_write_args(args, &identity)
+            .map_err(|refusal| with_upgrade_fix(args, &identity, refusal))?;
     layerfs_home::log::trace::step("store_open");
     let outcome = dispatch(&service, method, fields);
     layerfs_home::log::trace::step("call");

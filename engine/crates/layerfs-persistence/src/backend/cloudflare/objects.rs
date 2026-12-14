@@ -4,20 +4,18 @@
 mod objects_read;
 use super::client::{parse_change_entries, DoClient, DoError};
 use super::codec::{hex_encode, JsonValue};
-use super::coordination::{
-    check_not_closed, InFlightCoordinator, PackAccessTracker,
-};
+use super::coordination::{check_not_closed, InFlightCoordinator, PackAccessTracker};
 use super::lease::LeaseHandle;
 use super::local_catalog::LocalCatalog;
 use super::merge_scratch::CloudflareScratch;
+use super::objects_publish::{build_publish_waves, parse_lost_ids};
+pub(crate) use super::objects_sql::{
+    inode_values_tx, locate_chains_tx, locate_tx, read_pack_rows_tx, read_policy_tx, signatures_tx,
+    ChainPacks,
+};
 use super::pack_cache::PackCache;
 use super::prefetch::PrefetchHandle;
 use super::read_metrics::{CloudflareReadMetrics, ReadMetricsRecorder};
-use super::objects_publish::{build_publish_waves, parse_lost_ids};
-pub(crate) use super::objects_sql::{
-    inode_values_tx, locate_chains_tx, locate_tx, read_pack_rows_tx, read_policy_tx,
-    signatures_tx, ChainPacks,
-};
 use crate::backend::error::BackendError;
 use crate::backend::sqlite::session::rows;
 use crate::config::cloudflare::CloudflareReadPolicy;
@@ -32,8 +30,8 @@ use layerfs_storage::policy::{
     TRANSACTION_CANONICAL_BYTES_LIMIT,
 };
 use layerfs_storage::port::{
-    AcquiredPackRead, GroupRead, GroupReadAnswer, PackReadPlan, PackPersistence, PersistedPack,
-    PersistedPackRead, Publication, Published, PublishedPack, PersistenceError, Reserve, Reserved,
+    AcquiredPackRead, GroupRead, GroupReadAnswer, PackPersistence, PackReadPlan, PersistedPack,
+    PersistedPackRead, PersistenceError, Publication, Published, PublishedPack, Reserve, Reserved,
 };
 use layerfs_storage::StoragePolicy;
 use std::collections::BTreeSet;
@@ -52,10 +50,12 @@ pub struct CloudflareStorage {
     pub(crate) r2: Arc<S3Client>,
     pub(crate) scratch: Arc<CloudflareScratch>,
     pub(crate) incarnation: i64,
+    pub(crate) binding: Vec<u8>,
     chain_packs: Mutex<ChainPacks>,
     pub(crate) lane_token: Mutex<Option<String>>,
     lease: Mutex<Option<LeaseHandle>>,
     prefetch: Mutex<Option<PrefetchHandle>>,
+    is_derived_reader: bool,
     local_reads: AtomicU64,
     r2_ops: AtomicU64,
     pub(crate) metrics: Arc<ReadMetricsRecorder>,
@@ -83,7 +83,7 @@ impl CloudflareStorage {
         r2: Arc<S3Client>,
         scratch: Arc<CloudflareScratch>,
         incarnation: i64,
-        _binding: Vec<u8>,
+        binding: Vec<u8>,
         lease: Option<LeaseHandle>,
         prefetch: Option<PrefetchHandle>,
         metrics: Arc<ReadMetricsRecorder>,
@@ -98,10 +98,12 @@ impl CloudflareStorage {
             r2,
             scratch,
             incarnation,
+            binding,
             chain_packs: Mutex::new(ChainPacks::default()),
             lane_token: Mutex::new(None),
             lease: Mutex::new(lease),
             prefetch: Mutex::new(prefetch),
+            is_derived_reader: false,
             local_reads: AtomicU64::new(0),
             r2_ops: AtomicU64::new(0),
             metrics,
@@ -109,6 +111,30 @@ impl CloudflareStorage {
             access_tracker: Mutex::new(PackAccessTracker::default()),
             closed,
             read_policy,
+        }
+    }
+
+    pub(crate) fn derive_read_only(&self) -> Self {
+        Self {
+            client: Arc::clone(&self.client),
+            catalog: Arc::clone(&self.catalog),
+            cache: Arc::clone(&self.cache),
+            r2: Arc::clone(&self.r2),
+            scratch: Arc::clone(&self.scratch),
+            incarnation: self.incarnation,
+            binding: self.binding.clone(),
+            chain_packs: Mutex::new(ChainPacks::default()),
+            lane_token: Mutex::new(None),
+            lease: Mutex::new(None),
+            prefetch: Mutex::new(None),
+            is_derived_reader: true,
+            local_reads: AtomicU64::new(0),
+            r2_ops: AtomicU64::new(0),
+            metrics: Arc::clone(&self.metrics),
+            coordinator: Arc::clone(&self.coordinator),
+            access_tracker: Mutex::new(PackAccessTracker::default()),
+            closed: Arc::clone(&self.closed),
+            read_policy: self.read_policy,
         }
     }
 
@@ -137,8 +163,17 @@ impl CloudflareStorage {
     /// Counters of this session's attempted work, read without a query.
     pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
         let mut work = SqlWork::default();
-        work.round_trips = self.client.round_trips() + self.r2_ops.load(Ordering::Relaxed);
-        work.connect_ns = self.client.connect_ns();
+        let do_trips = if self.is_derived_reader {
+            0
+        } else {
+            self.client.round_trips()
+        };
+        work.round_trips = do_trips + self.r2_ops.load(Ordering::Relaxed);
+        work.connect_ns = if self.is_derived_reader {
+            0
+        } else {
+            self.client.connect_ns()
+        };
         work.read_snapshots = self.local_reads.load(Ordering::Relaxed);
         Ok(work)
     }
@@ -150,7 +185,9 @@ impl CloudflareStorage {
 
     /// Cancels background prefetch, aborts in-flight read waiters, and releases the active DO mount lease.
     pub fn close(&self) {
-        self.coordinator.signal_close();
+        if !self.is_derived_reader {
+            self.coordinator.signal_close();
+        }
         if let Ok(mut guard) = self.prefetch.lock() {
             if let Some(mut handle) = guard.take() {
                 handle.cancel();
@@ -171,14 +208,20 @@ impl CloudflareStorage {
         }
     }
 
-    pub(crate) fn read_pack_infos(&self, ids: &[i64]) -> Result<Vec<(PackInfo, Vec<u8>)>, PersistenceError> {
+    pub(crate) fn read_pack_infos(
+        &self,
+        ids: &[i64],
+    ) -> Result<Vec<(PackInfo, Vec<u8>)>, PersistenceError> {
         self.local_reads.fetch_add(1, Ordering::Relaxed);
         self.catalog
             .with_read_tx(|tx| read_pack_rows_tx(tx, ids))
             .map_err(Into::into)
     }
 
-    pub(crate) fn fetch_whole_pack(&self, info: PackInfo) -> Result<PersistedPack, PersistenceError> {
+    pub(crate) fn fetch_whole_pack(
+        &self,
+        info: PackInfo,
+    ) -> Result<PersistedPack, PersistenceError> {
         objects_read::fetch_whole_pack_impl(self, info)
     }
 
@@ -253,7 +296,10 @@ impl PackPersistence for CloudflareStorage {
         TRANSACTION_CANONICAL_BYTES_LIMIT
     }
 
-    fn publication_pack_cost(&self, pack: &PublishedPack) -> Result<(usize, u64), PersistenceError> {
+    fn publication_pack_cost(
+        &self,
+        pack: &PublishedPack,
+    ) -> Result<(usize, u64), PersistenceError> {
         Ok((1, pack.body().len() as u64))
     }
 
@@ -286,7 +332,8 @@ impl PackPersistence for CloudflareStorage {
             .iter()
             .try_fold(0usize, |acc, (i, _)| acc.checked_add(i.length))
             .ok_or(PersistenceError::from(BackendError::Capacity))?;
-        if total > DEPENDENCY_PACK_CACHE_BYTES && !(unique.len() == 1 && total <= SINGLETON_PACK_LIMIT)
+        if total > DEPENDENCY_PACK_CACHE_BYTES
+            && !(unique.len() == 1 && total <= SINGLETON_PACK_LIMIT)
         {
             return Err(PersistenceError::from(BackendError::Capacity));
         }
@@ -428,7 +475,9 @@ impl PackPersistence for CloudflareStorage {
         let pack = self.fetch_whole_pack(info)?;
         let bytes = pack.body();
         PersistedPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
-            let end = offset.checked_add(dst.len()).ok_or(PersistenceError::Malformed)?;
+            let end = offset
+                .checked_add(dst.len())
+                .ok_or(PersistenceError::Malformed)?;
             let slice = bytes.get(offset..end).ok_or(PersistenceError::Malformed)?;
             dst.copy_from_slice(slice);
             Ok(())
@@ -515,11 +564,7 @@ impl PackPersistence for CloudflareStorage {
     }
 
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
-        let token = self
-            .lane_token
-            .lock()
-            .ok()
-            .and_then(|g| g.clone());
+        let token = self.lane_token.lock().ok().and_then(|g| g.clone());
         self.publish_with_lane(batch, token.as_deref())
     }
 
@@ -675,9 +720,10 @@ pub(crate) fn s3_to_persistence(err: RemoteError) -> PersistenceError {
     match err {
         RemoteError::Missing => PersistenceError::Missing,
         RemoteError::Invalid(_) | RemoteError::Integrity(_) => PersistenceError::Malformed,
-        RemoteError::Unavailable(_) | RemoteError::Cancelled | RemoteError::Unsupported(_) | RemoteError::Local(_) => {
-            PersistenceError::BackendUnavailable
-        }
+        RemoteError::Unavailable(_)
+        | RemoteError::Cancelled
+        | RemoteError::Unsupported(_)
+        | RemoteError::Local(_) => PersistenceError::BackendUnavailable,
         RemoteError::TooLarge { .. } => PersistenceError::from(BackendError::Capacity),
         RemoteError::Uncertain(_) | RemoteError::PartsLeft { .. } | RemoteError::Stopped => {
             PersistenceError::Uncertain
@@ -692,4 +738,3 @@ pub(crate) fn s3_to_persistence(err: RemoteError) -> PersistenceError {
         },
     }
 }
-

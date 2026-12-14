@@ -9,11 +9,13 @@ use layerfs_protocol::sdk::SdkValue;
 pub fn fork(service: &StoreService, args: &SdkValue) -> Answer {
     let stack = project(service, args)?;
     let name = text(args, "name")?;
+    let ensure = args.get_bool("ensure");
     branch::fork(
         &service.store,
         &stack,
         name,
         args.get_text("from"),
         args.get_text("at"),
+        ensure,
     )
 }

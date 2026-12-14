@@ -15,7 +15,7 @@ use layerfs_history::identity::NodeId;
 use layerfs_history::identity::{BranchId, CatalogId, HistoryName, LayerStackId};
 use layerfs_history::records::PathRemovalRecord;
 use layerfs_history::records::{
-    BranchRecord, BranchSnapshot, ForkRequest, ForkSource, Page, PageResult,
+    BranchRecord, BranchSnapshot, ForkOutcome, ForkRequest, ForkSource, Page, PageResult,
 };
 use layerfs_history::{ContextTarget, NamedSnapshot, NodeRecord, ReadContext};
 
@@ -514,6 +514,16 @@ pub(crate) fn branches_from_checked(
 
 /// Creates one Branch that shares the selected ancestry.
 pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult<BranchSnapshot> {
+    fork_or_ensure(tx, request, false).map(ForkOutcome::into_snapshot)
+}
+
+/// Creates one Branch that shares the selected ancestry, or returns an existing
+/// live Branch when `ensure` is `true` and a live Branch with matching identity exists.
+pub(crate) fn fork_or_ensure(
+    tx: &Transaction<'_>,
+    request: &ForkRequest,
+    ensure: bool,
+) -> HistoryResult<ForkOutcome> {
     // Spec 5: a fork is a write and takes the project epoch fence. The stack
     // is read once to refuse a missing project with `Missing`, the fence
     // opens, and the stack is read again so a removal that committed in the
@@ -525,11 +535,27 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
     let fence = crate::gc::fence::open(tx, request.stack)?;
     let _ = super::layerstack::layer_stack(tx, request.stack)?
         .ok_or(HistoryError::Missing(Missing::LayerStack))?;
-    if branch_any(tx, request.branch)?.is_some() {
-        return Err(taken(tx, request.stack, &request.name)?);
+    let mut existing_live = None;
+    if ensure {
+        if let Some(state) = name_taken(tx, request.stack, &request.name)? {
+            if state.holder.state != HolderState::Live {
+                return Err(HistoryError::NameTaken(Box::new(state)));
+            }
+            let live = branch(tx, request.branch)?
+                .ok_or(HistoryError::Integrity("Branch identity mismatch"))?;
+            if live.stack != request.stack || live.name != request.name {
+                return Err(HistoryError::Integrity("Branch identity mismatch"));
+            }
+            existing_live = Some(live.id);
+        }
     }
-    if let Some(state) = name_taken(tx, request.stack, &request.name)? {
-        return Err(HistoryError::NameTaken(Box::new(state)));
+    if existing_live.is_none() {
+        if branch_any(tx, request.branch)?.is_some() {
+            return Err(taken(tx, request.stack, &request.name)?);
+        }
+        if let Some(state) = name_taken(tx, request.stack, &request.name)? {
+            return Err(HistoryError::NameTaken(Box::new(state)));
+        }
     }
     let (base_layer, head_commit) = match request.source {
         ForkSource::Layer(layer) => {
@@ -564,6 +590,12 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
             (selected.base_layer, Some(commit))
         }
     };
+    if let Some(existing_id) = existing_live {
+        let snapshot = branch_snapshot(tx, existing_id)?
+            .ok_or(HistoryError::Integrity("existing Branch missing"))?;
+        fence.confirm(tx)?;
+        return Ok(ForkOutcome::Existing(snapshot));
+    }
     tx.execute(
         INSERT_BRANCH,
         params![
@@ -582,5 +614,5 @@ pub(crate) fn fork(tx: &Transaction<'_>, request: &ForkRequest) -> HistoryResult
     let snapshot =
         branch_snapshot(tx, request.branch)?.ok_or(HistoryError::Integrity("Branch insertion"))?;
     fence.confirm(tx)?;
-    Ok(snapshot)
+    Ok(ForkOutcome::Forked(snapshot))
 }

@@ -423,6 +423,17 @@ impl HistoryCatalog for HistoryProvider {
         self.write(|tx| branch::fork(tx, request))
     }
 
+    fn fork_or_ensure(
+        &self,
+        request: &ForkRequest,
+        ensure: bool,
+    ) -> HistoryResult<layerfs_history::ForkOutcome> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::fork_or_ensure(session, request, ensure);
+        }
+        self.write(|tx| branch::fork_or_ensure(tx, request, ensure))
+    }
+
     fn remove_layerstack(&self, stack: LayerStackId) -> HistoryResult<()> {
         if let crate::backend::Engine::Cloudflare(session) = &self.engine {
             return crate::backend::cloudflare::history::remove_layerstack(session, stack);
@@ -433,9 +444,7 @@ impl HistoryCatalog for HistoryProvider {
     fn mark_stack_deleted(&self, stack: LayerStackId, deleted_ms: i64) -> HistoryResult<()> {
         if let crate::backend::Engine::Cloudflare(session) = &self.engine {
             return crate::backend::cloudflare::history::mark_stack_deleted(
-                session,
-                stack,
-                deleted_ms,
+                session, stack, deleted_ms,
             );
         }
         self.write(|tx| layerstack::mark_stack_deleted(tx, stack, deleted_ms))
@@ -536,9 +545,7 @@ impl HistoryCatalog for HistoryProvider {
     fn mark_branch_removed(&self, branch: BranchId, removed_ms: i64) -> HistoryResult<()> {
         if let crate::backend::Engine::Cloudflare(session) = &self.engine {
             return crate::backend::cloudflare::history::mark_branch_removed(
-                session,
-                branch,
-                removed_ms,
+                session, branch, removed_ms,
             );
         }
         self.write(|tx| super::graph::removal::mark_branch_removed(tx, branch, removed_ms))
@@ -704,10 +711,7 @@ impl HistoryCatalog for HistoryProvider {
     ) -> HistoryResult<()> {
         if let crate::backend::Engine::Cloudflare(session) = &self.engine {
             return crate::backend::cloudflare::gc_ops::gc_remove_branch(
-                session,
-                branch,
-                removed_ms,
-                intent,
+                session, branch, removed_ms, intent,
             );
         }
         super::super::gc::admission::intents::remove_branch(self, branch, removed_ms, intent)
@@ -721,10 +725,7 @@ impl HistoryCatalog for HistoryProvider {
     ) -> HistoryResult<GcDeletion> {
         if let crate::backend::Engine::Cloudflare(session) = &self.engine {
             return crate::backend::cloudflare::gc_ops::gc_delete_stack(
-                session,
-                stack,
-                deleted_ms,
-                intent,
+                session, stack, deleted_ms, intent,
             );
         }
         super::super::gc::admission::intents::delete_stack(self, stack, deleted_ms, intent)

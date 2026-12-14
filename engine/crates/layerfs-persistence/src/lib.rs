@@ -40,8 +40,9 @@ pub use backend::sqlite::session::thread_work::{
     profile_statements, take_statement_profile, thread_work, StatementCost,
 };
 pub use config::cloudflare::{
-    Acquisition as CloudflareAcquisition, CloudflareHandles, CloudflareLaneHold, CloudflareR2Config,
-    CloudflareReadMetrics, CloudflareReadPolicy, CloudflareSelection, Storage as CloudflareStorage,
+    Acquisition as CloudflareAcquisition, CloudflareHandles, CloudflareLaneHold,
+    CloudflareOpenOptions, CloudflareR2Config, CloudflareReadMetrics, CloudflareReadPolicy,
+    CloudflareSelection, Storage as CloudflareStorage,
 };
 pub use config::postgresql::{
     PostgresAcquisition, PostgresHandles, PostgresLaneHold, PostgresStorage,
