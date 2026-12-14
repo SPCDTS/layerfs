@@ -592,7 +592,7 @@ impl Drop for SweepTraceGuard {
 
 /// Test-only helpers for Cloudflare codec, DO client one-attempt behavior, and NVMe pack cache.
 pub mod cloudflare {
-    use crate::backend::cloudflare::{codec, client, pack_cache};
+    use crate::backend::cloudflare::{client, codec, pack_cache};
     use layerfs_storage::port::PersistenceError;
     use std::path::Path;
     use std::time::Duration;
@@ -713,6 +713,47 @@ pub mod cloudflare {
         /// Returns total cached bytes tracked in index.
         pub fn cached_bytes(&self) -> u64 {
             self.0.cached_bytes()
+        }
+    }
+
+    /// Detailed phase timings and counters from the last `LocalCatalog::open_or_rehydrate`.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct CatalogOpenReport {
+        pub probe_ms: f64,
+        pub schema_ms: f64,
+        pub snapshot_http_ms: f64,
+        pub snapshot_parse_ms: f64,
+        pub snapshot_apply_ms: f64,
+        pub snapshot_finish_ms: f64,
+        pub sync_rpc_ms: f64,
+        pub sync_apply_ms: f64,
+        pub total_ms: f64,
+        pub snapshot_bytes: u64,
+        pub snapshot_rows: u64,
+        pub sync_entries: u64,
+        pub used_snapshot: bool,
+        pub warm_hit: bool,
+    }
+
+    /// Reads the phase breakdown recorded during `handles`'s catalog open/rehydrate.
+    pub fn catalog_open_report(handles: &crate::CloudflareHandles) -> CatalogOpenReport {
+        let s = handles.storage.catalog.last_stats();
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        CatalogOpenReport {
+            probe_ms: ms(s.probe_ns),
+            schema_ms: ms(s.schema_ns),
+            snapshot_http_ms: ms(s.snapshot_http_ns),
+            snapshot_parse_ms: ms(s.snapshot_parse_ns),
+            snapshot_apply_ms: ms(s.snapshot_apply_ns),
+            snapshot_finish_ms: ms(s.snapshot_finish_ns),
+            sync_rpc_ms: ms(s.sync_rpc_ns),
+            sync_apply_ms: ms(s.sync_apply_ns),
+            total_ms: ms(s.total_ns),
+            snapshot_bytes: s.snapshot_bytes,
+            snapshot_rows: s.snapshot_rows,
+            sync_entries: s.sync_entries,
+            used_snapshot: s.used_snapshot,
+            warm_hit: s.warm_hit,
         }
     }
 }

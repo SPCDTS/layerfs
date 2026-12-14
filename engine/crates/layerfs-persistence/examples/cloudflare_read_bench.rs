@@ -3,7 +3,10 @@
 //! Run with:
 //! `cargo +1.85.1 run --release --locked -p layerfs-persistence --example cloudflare_read_bench`
 
-use layerfs_content::{construct_bytes, read_all, ConstructionPolicy, ContentResult, FinalizedConsumer, FinalizedObject, ObjectId};
+use layerfs_content::{
+    construct_bytes, read_all, ConstructionPolicy, ContentResult, FinalizedConsumer,
+    FinalizedObject, ObjectId,
+};
 use layerfs_history::identity::{BranchId, CommitAttempt, HistoryName, LayerStackId, NodeId};
 use layerfs_history::records::{
     CommitMeta, CommitRequest, CommitVia, ForkRequest, ForkSource, StackInitialization,
@@ -358,8 +361,7 @@ fn dispatch_do(
             let cid = layerfs_history::identity::CatalogId::derive(&b_bytes).unwrap();
             st.catalog_id_hex = hex_enc(&cid.to_bytes());
             st.r2_prefix = json_str(body_str, "r2_prefix").unwrap_or_default();
-            st.trace_salt_hex =
-                json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
+            st.trace_salt_hex = json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
             let resp = format!(
                 r#"{{"ok":true,"catalog_id":"{}","incarnation":{},"head_seq":0}}"#,
                 st.catalog_id_hex, st.incarnation
@@ -408,7 +410,9 @@ fn dispatch_do(
                 .iter()
                 .filter(|(seq, _, _)| *seq > after)
                 .map(|(seq, kind, payload)| {
-                    format!(r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#)
+                    format!(
+                        r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#
+                    )
                 })
                 .collect();
             let resp = format!(
@@ -419,7 +423,12 @@ fn dispatch_do(
             );
             (200, "application/json", Vec::new(), resp.into_bytes())
         }
-        "/v1/lease/heartbeat" => (200, "application/json", Vec::new(), br#"{"ok":true}"#.to_vec()),
+        "/v1/lease/heartbeat" => (
+            200,
+            "application/json",
+            Vec::new(),
+            br#"{"ok":true}"#.to_vec(),
+        ),
         "/v1/lease/release" => (
             200,
             "application/json",
@@ -473,8 +482,7 @@ fn dispatch_do(
                     let profile = json_str(body_str, "profile").unwrap();
                     let root = json_str(body_str, "genesis_root").unwrap();
                     let logical = json_int(body_str, "logical").unwrap_or(0);
-                    let stack_id =
-                        LayerStackId::from_slice(&hex_dec(&stack)).unwrap();
+                    let stack_id = LayerStackId::from_slice(&hex_dec(&stack)).unwrap();
                     let root_oid = ObjectId::from_bytes(&hex_dec(&root)).unwrap();
                     let genesis = layerfs_history::LayerId::derive(stack_id, None, root_oid);
                     let gen_hex = hex_enc(genesis.as_slice());
@@ -482,7 +490,13 @@ fn dispatch_do(
                     st.next_serial += 1;
                     st.stacks.insert(
                         stack.clone(),
-                        (name.clone(), scope.clone(), profile.clone(), gen_hex.clone(), root.clone()),
+                        (
+                            name.clone(),
+                            scope.clone(),
+                            profile.clone(),
+                            gen_hex.clone(),
+                            root.clone(),
+                        ),
                     );
                     let rec = format!(
                         r#"{{"id":"{stack}","name":"{name}","scope":"{scope}","profile":"{profile}","head_layer":"{gen_hex}"}}"#
@@ -490,16 +504,22 @@ fn dispatch_do(
                     let p = format!(
                         r#"{{"layer_stack":{rec},"genesis_layer":{{"layer_id":"{gen_hex}","layer_stack_id":"{stack}","root_id":"{root}","logical":{logical},"history_serial":{serial}}}}}"#
                     );
-                    (format!(r#"{{"stack":{rec}}}"#), Some("initialize_layerstack"), p)
+                    (
+                        format!(r#"{{"stack":{rec}}}"#),
+                        Some("initialize_layerstack"),
+                        p,
+                    )
                 }
                 "fork" => {
                     let stack = json_str(body_str, "stack").unwrap();
                     let branch = json_str(body_str, "branch").unwrap();
                     let name = json_str(body_str, "name").unwrap();
-                    let base = json_str(body_str, "layer")
-                        .unwrap_or_else(|| st.stacks[&stack].3.clone());
-                    st.branches
-                        .insert(branch.clone(), (stack.clone(), name.clone(), base.clone(), None));
+                    let base =
+                        json_str(body_str, "layer").unwrap_or_else(|| st.stacks[&stack].3.clone());
+                    st.branches.insert(
+                        branch.clone(),
+                        (stack.clone(), name.clone(), base.clone(), None),
+                    );
                     let s = &st.stacks[&stack];
                     let snap = format!(
                         r#"{{"branch":{{"id":"{branch}","stack":"{stack}","name":"{name}","base_layer":"{base}","head_commit":null,"forked_from":"{base}"}},"stack":{{"id":"{stack}","name":"{}","scope":"{}","profile":"{}","head_layer":"{}"}}}}"#,
@@ -516,8 +536,11 @@ fn dispatch_do(
             let change_arr = if let Some(kind) = change_kind {
                 st.head_seq += 1;
                 let seq = st.head_seq;
-                st.changes.push((seq, kind.to_owned(), payload_json.clone()));
-                format!(r#"[{{"seq":{seq},"kind":"{kind}","payload":{payload_json},"created_ms":100}}]"#)
+                st.changes
+                    .push((seq, kind.to_owned(), payload_json.clone()));
+                format!(
+                    r#"[{{"seq":{seq},"kind":"{kind}","payload":{payload_json},"created_ms":100}}]"#
+                )
             } else {
                 "[]".to_owned()
             };
@@ -567,7 +590,8 @@ fn dispatch_do(
             let payload = format!(
                 r#"{{"publication":null,"binding_hint_blocks":[],"commit":{commit_json},"commit_lineage":{{"commit_id":"{cid_hex}","run":"{cid_hex}","depth":1,"newest":{serial},"merged":null}},"branch_advance":{{"branch_id":"{branch_hex}","head_commit_id":"{cid_hex}"}}}}"#
             );
-            st.changes.push((seq, "commit_fused".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "commit_fused".to_owned(), payload.clone()));
             let resp = format!(
                 r#"{{"outcome":"committed","commit_id":"{cid_hex}","history_serial":{serial},"displaced_id":null,"created_ms":100,"head_seq":{seq},"incarnation":{},"change_entries":[{{"seq":{seq},"kind":"commit_fused","payload":{payload},"created_ms":100}}]}}"#,
                 st.incarnation
@@ -603,7 +627,12 @@ fn json_int(src: &str, key: &str) -> Option<i64> {
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex_dec(hex: &str) -> Vec<u8> {
@@ -630,7 +659,11 @@ fn pseudo_payload(seed: u64, len: usize) -> Vec<u8> {
         s ^= s >> 7;
         s ^= s << 17;
         // Mix compressible & random blocks so zstd/pack framing mirrors realistic source/data files.
-        out.push(if i % 4 == 0 { (i & 0xff) as u8 } else { s as u8 });
+        out.push(if i % 4 == 0 {
+            (i & 0xff) as u8
+        } else {
+            s as u8
+        });
     }
     out
 }
@@ -736,8 +769,8 @@ fn build_fixture(
     save.finish().unwrap();
 
     // Add 16 DirectoryLeaf metadata packs (one save per pack so domain=0 prefetch is active).
-    use layerfs_content::PathName;
     use layerfs_content::filesystem::tree::directory::{encode_directory_page, DirectoryPage};
+    use layerfs_content::PathName;
     let meta_pack_count = if small_count >= 1000 { 16 } else { 2 };
     for m in 0..meta_pack_count {
         let msave = storage.begin_save().unwrap();
@@ -752,7 +785,8 @@ fn build_fixture(
         let encoded = encode_directory_page(&DirectoryPage::Leaf { entries }).unwrap();
         let expected_len = encoded.len();
         let mhash = sha256_of(&encoded);
-        let obj = FinalizedObject::new(layerfs_content::ObjectRole::DirectoryLeaf, encoded).unwrap();
+        let obj =
+            FinalizedObject::new(layerfs_content::ObjectRole::DirectoryLeaf, encoded).unwrap();
         let oid = obj.id();
         msave.accept(obj).unwrap();
         msave.finish().unwrap();
@@ -903,12 +937,9 @@ fn run_workload_sample(
     let sel = make_selection(&fixture._srv, dir.path(), prefetch_packs, read_policy);
 
     let t_start = Instant::now();
-    let handles = CloudflareHandles::open_read_only(
-        &sel,
-        &fixture.cfg.binding_key,
-        fixture.cfg.cursor_key,
-    )
-    .unwrap();
+    let handles =
+        CloudflareHandles::open_read_only(&sel, &fixture.cfg.binding_key, fixture.cfg.cursor_key)
+            .unwrap();
     let storage = Storage::new(handles.storage.clone()).unwrap();
     let mut kept = KeptReads::new();
     let mut first_read_ms = None;
@@ -987,7 +1018,8 @@ fn run_workload_sample(
             let (lroot, lhash, llen) = fixture.large_file.unwrap();
             let reader = storage.reader().unwrap();
             let mut buf = Vec::with_capacity(llen);
-            let canonical_root = layerfs_content::AuthenticatedObjects::read_canonical(&reader, lroot).unwrap();
+            let canonical_root =
+                layerfs_content::AuthenticatedObjects::read_canonical(&reader, lroot).unwrap();
             first_read_ms.get_or_insert_with(|| t_start.elapsed().as_secs_f64() * 1e3);
             let _ = canonical_root;
             layerfs_telemetry::timer::Timing::disabled("bench", |scope| {
@@ -1044,29 +1076,127 @@ fn main() {
         .unwrap_or(3);
     let r2_delay = Duration::from_millis(rtt_ms);
 
-    println!("=== LayerFS Cloudflare Read/Prefetch Benchmark (RTT={rtt_ms}ms, samples={samples}) ===");
+    println!(
+        "=== LayerFS Cloudflare Read/Prefetch Benchmark (RTT={rtt_ms}ms, samples={samples}) ==="
+    );
 
     let f_1k = build_fixture("1k", 1_000, 1_024, Some(4 * 1024 * 1024), r2_delay);
     let f_10k = build_fixture("10k", 10_000, 1_024, None, r2_delay);
     let f_large = build_fixture("large", 8, 1_024, Some(8 * 1024 * 1024), r2_delay);
 
     let cases: Vec<(&str, &BuiltFixture, usize, CloudflareReadPolicy, &str)> = vec![
-        ("project_1k", &f_1k, 64, CloudflareReadPolicy::Legacy, "legacy_pf_on"),
-        ("project_1k", &f_1k, 0, CloudflareReadPolicy::Legacy, "legacy_pf_off"),
-        ("project_1k", &f_1k, 64, CloudflareReadPolicy::Coordinated, "coord_pf_on"),
-        ("project_1k", &f_1k, 0, CloudflareReadPolicy::Coordinated, "coord_pf_off"),
-        ("full_10k", &f_10k, 64, CloudflareReadPolicy::Legacy, "legacy_pf_on"),
-        ("full_10k", &f_10k, 0, CloudflareReadPolicy::Legacy, "legacy_pf_off"),
-        ("full_10k", &f_10k, 64, CloudflareReadPolicy::Coordinated, "coord_pf_on"),
-        ("full_10k", &f_10k, 0, CloudflareReadPolicy::Coordinated, "coord_pf_off"),
-        ("sparse_random", &f_10k, 64, CloudflareReadPolicy::Legacy, "legacy_pf_on"),
-        ("sparse_random", &f_10k, 0, CloudflareReadPolicy::Legacy, "legacy_pf_off"),
-        ("sparse_random", &f_10k, 64, CloudflareReadPolicy::Coordinated, "coord_pf_on"),
-        ("sparse_random", &f_10k, 0, CloudflareReadPolicy::Coordinated, "coord_pf_off"),
-        ("large_seq", &f_large, 64, CloudflareReadPolicy::Legacy, "legacy_pf_on"),
-        ("large_seq", &f_large, 0, CloudflareReadPolicy::Legacy, "legacy_pf_off"),
-        ("large_seq", &f_large, 64, CloudflareReadPolicy::Coordinated, "coord_pf_on"),
-        ("large_seq", &f_large, 0, CloudflareReadPolicy::Coordinated, "coord_pf_off"),
+        (
+            "project_1k",
+            &f_1k,
+            64,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_on",
+        ),
+        (
+            "project_1k",
+            &f_1k,
+            0,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_off",
+        ),
+        (
+            "project_1k",
+            &f_1k,
+            64,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_on",
+        ),
+        (
+            "project_1k",
+            &f_1k,
+            0,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_off",
+        ),
+        (
+            "full_10k",
+            &f_10k,
+            64,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_on",
+        ),
+        (
+            "full_10k",
+            &f_10k,
+            0,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_off",
+        ),
+        (
+            "full_10k",
+            &f_10k,
+            64,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_on",
+        ),
+        (
+            "full_10k",
+            &f_10k,
+            0,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_off",
+        ),
+        (
+            "sparse_random",
+            &f_10k,
+            64,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_on",
+        ),
+        (
+            "sparse_random",
+            &f_10k,
+            0,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_off",
+        ),
+        (
+            "sparse_random",
+            &f_10k,
+            64,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_on",
+        ),
+        (
+            "sparse_random",
+            &f_10k,
+            0,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_off",
+        ),
+        (
+            "large_seq",
+            &f_large,
+            64,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_on",
+        ),
+        (
+            "large_seq",
+            &f_large,
+            0,
+            CloudflareReadPolicy::Legacy,
+            "legacy_pf_off",
+        ),
+        (
+            "large_seq",
+            &f_large,
+            64,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_on",
+        ),
+        (
+            "large_seq",
+            &f_large,
+            0,
+            CloudflareReadPolicy::Coordinated,
+            "coord_pf_off",
+        ),
     ];
 
     for (workload, fixture, pf, policy, arm) in cases {

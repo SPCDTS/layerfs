@@ -336,7 +336,7 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${oldOrphanDigest}`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefix-beta/packs/${betaPackDigest}`)).not.toBeNull();
 
-    // Release lease so maxLeaseExp drops to 0, wait 30ms so oldOrphanDigest & pack2 exceed grace_ms=15,
+    // Release lease so maxLeaseExp drops to 0, wait 180ms so oldOrphanDigest & pack2 exceed grace_ms=120,
     // and upload freshOrphanDigest right before GC to prove grace guard preserves fresh R2 objects.
     const rel = await apiRequest(storeA, "/v1/lease/heartbeat", {
       body: {
@@ -347,13 +347,13 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     expect(rel.status).toBe(200);
     expect(rel.json.active).toBe(false);
 
-    await new Promise((resolve) => setTimeout(resolve, 35));
+    await new Promise((resolve) => setTimeout(resolve, 180));
     await env.PACKS_BUCKET.put(`prefix-alpha/packs/${freshOrphanDigest}`, new Uint8Array(64).fill(8));
 
-    // Run 2: oldOrphanDigest (> 15ms old) is swept; pack 2 gets grace_until_ms = now + 15ms;
-    // freshOrphanDigest (< 15ms old) is protected by orphan grace!
+    // Run 2: oldOrphanDigest (> 120ms old) is swept; pack 2 gets grace_until_ms = now + 120ms;
+    // freshOrphanDigest (< 120ms old) is protected by orphan grace!
     const gcRun2 = await apiRequest(storeA, "/v1/gc/run", {
-      body: { grace_ms: 15 },
+      body: { grace_ms: 120 },
     });
     expect(gcRun2.status).toBe(200);
     while (await runDurableObjectAlarm(doStub)) {
@@ -367,14 +367,14 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${freshOrphanDigest}`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${pack2Digest}`)).not.toBeNull();
 
-    // Wait 30ms past pack 2 & freshOrphanDigest grace windows, upload brandNewOrphan (0ms old),
+    // Wait 180ms past pack 2 & freshOrphanDigest grace windows, upload brandNewOrphan (0ms old),
     // and run Run 3 to sweep pack 2 + freshOrphanDigest while preserving brandNewOrphan, pack 1, and Store B.
     const brandNewOrphanDigest = makeIdHex(600);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await new Promise((resolve) => setTimeout(resolve, 180));
     await env.PACKS_BUCKET.put(`prefix-alpha/packs/${brandNewOrphanDigest}`, new Uint8Array(64).fill(7));
 
     const gcRun3 = await apiRequest(storeA, "/v1/gc/run", {
-      body: { grace_ms: 15 },
+      body: { grace_ms: 120 },
     });
     expect(gcRun3.status).toBe(200);
     while (await runDurableObjectAlarm(doStub)) {

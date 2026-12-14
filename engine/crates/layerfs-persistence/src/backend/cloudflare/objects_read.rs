@@ -63,7 +63,9 @@ pub(super) fn read_scoped_pack_impl(
         let pack = storage.fetch_whole_pack(info)?;
         let whole = pack.body();
         return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
-            let end = offset.checked_add(dst.len()).ok_or(PersistenceError::Malformed)?;
+            let end = offset
+                .checked_add(dst.len())
+                .ok_or(PersistenceError::Malformed)?;
             let slice = whole.get(offset..end).ok_or(PersistenceError::Malformed)?;
             dst.copy_from_slice(slice);
             Ok(())
@@ -103,9 +105,7 @@ pub(super) fn read_scoped_pack_impl(
         },
     )?;
     if let AcquiredPackRead::Whole(ref pack) = acquired {
-        storage
-            .cache
-            .put_pack(info.key.as_bytes(), pack.body());
+        storage.cache.put_pack(info.key.as_bytes(), pack.body());
     }
     Ok(acquired)
 }
@@ -230,10 +230,12 @@ enum JobOutput {
     Span(usize, usize, Result<Vec<u8>, PersistenceError>),
 }
 
+pub(super) type GroupReadBatchItem = (usize, Result<GroupReadAnswer, PersistenceError>);
+
 pub(super) fn fetch_group_reads_parallel(
     storage: &CloudflareStorage,
     tasks: &[(usize, GroupRead)],
-) -> Result<Vec<(usize, Result<GroupReadAnswer, PersistenceError>)>, PersistenceError> {
+) -> Result<Vec<GroupReadBatchItem>, PersistenceError> {
     let mut task_answers: Vec<Option<Result<GroupReadAnswer, PersistenceError>>> =
         (0..tasks.len()).map(|_| None).collect();
     let mut task_spans: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); tasks.len()];
@@ -285,11 +287,10 @@ pub(super) fn fetch_group_reads_parallel(
                             t.record_spans(*read.pack.key.as_bytes(), read.pack.length, &spans)
                         })
                         .unwrap_or((1, 0, span_bytes));
-                    let multi_range_dense =
-                        spans.len() > 2 && span_bytes >= read.pack.length / 2;
-                    let reuse_worth_caching =
-                        (access_count == 2 && covered_est >= read.pack.length / 4)
-                            || access_count >= 3;
+                    let multi_range_dense = spans.len() > 2 && span_bytes >= read.pack.length / 2;
+                    let reuse_worth_caching = (access_count == 2
+                        && covered_est >= read.pack.length / 4)
+                        || access_count >= 3;
                     let promote = read.pack.length <= PACK_LIMIT
                         && cache_ok
                         && (inflight || multi_range_dense || reuse_worth_caching);
@@ -344,16 +345,18 @@ pub(super) fn fetch_group_reads_parallel(
     for out in job_outputs {
         match out {
             JobOutput::Whole(task_pos, res) => {
-                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
-                    &res
+                if let Err(
+                    err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain),
+                ) = &res
                 {
                     return Err(err.clone());
                 }
                 task_answers[task_pos] = Some(res.map(GroupReadAnswer::Whole));
             }
             JobOutput::WholeForRanges(task_pos, res) => {
-                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
-                    &res
+                if let Err(
+                    err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain),
+                ) = &res
                 {
                     return Err(err.clone());
                 }
@@ -371,8 +374,9 @@ pub(super) fn fetch_group_reads_parallel(
                 }));
             }
             JobOutput::Span(task_pos, start, res) => {
-                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
-                    &res
+                if let Err(
+                    err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain),
+                ) = &res
                 {
                     return Err(err.clone());
                 }
@@ -562,7 +566,9 @@ fn download_whole_pack_direct_impl(
     let _fg_guard = coordinated.then(|| storage.coordinator.enter_fg());
     let key = pack_r2_key(&info);
     storage.r2_ops.fetch_add(1, Ordering::Relaxed);
-    storage.metrics.record_download_fingerprint(info.key.as_bytes());
+    storage
+        .metrics
+        .record_download_fingerprint(info.key.as_bytes());
     let mut bytes = Vec::with_capacity(info.length);
     let obs = StorageCancelObserver(&storage.closed);
     let dl_res = if coordinated {
@@ -605,7 +611,9 @@ fn download_whole_pack_direct_impl(
         }
     };
     let cached = storage.cache.put_pack(info.key.as_bytes(), pack.body());
-    storage.metrics.note_cache_bytes(storage.cache.cached_bytes());
+    storage
+        .metrics
+        .note_cache_bytes(storage.cache.cached_bytes());
     storage.metrics.record_fg_latency(started.elapsed());
     Ok((pack, cached))
 }
@@ -639,7 +647,8 @@ pub(super) fn fetch_pack_range_raw_impl(
         if let Some(slot) = storage.coordinator.find_active(&fkey) {
             match storage.coordinator.wait_slot(&slot, COALESCE_WAIT_TIMEOUT) {
                 WaitOutcome::Bytes(arc) => {
-                    if let Some(slice) = offset.checked_add(len).and_then(|end| arc.get(offset..end))
+                    if let Some(slice) =
+                        offset.checked_add(len).and_then(|end| arc.get(offset..end))
                     {
                         storage.metrics.note_coalesced_hit();
                         storage.metrics.record_fg_latency(started.elapsed());
@@ -648,9 +657,10 @@ pub(super) fn fetch_pack_range_raw_impl(
                     storage.metrics.note_coalesced_fallback();
                 }
                 WaitOutcome::OnDisk => {
-                    if let Some(bytes) = storage
-                        .cache
-                        .get_range(info.key.as_bytes(), info.length, offset, len)?
+                    if let Some(bytes) =
+                        storage
+                            .cache
+                            .get_range(info.key.as_bytes(), info.length, offset, len)?
                     {
                         storage.metrics.note_coalesced_hit();
                         if let Some(used_bytes) = storage.cache.mark_fg_use(info.key.as_bytes()) {

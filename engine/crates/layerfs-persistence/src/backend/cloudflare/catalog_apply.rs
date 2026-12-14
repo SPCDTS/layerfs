@@ -2,9 +2,12 @@
 //! inside `BEGIN IMMEDIATE` transactions.
 use super::client::ChangeEntry;
 use super::codec::{b64_decode, hex_decode, JsonValue};
+use super::local_catalog::OpenMetadata;
+use super::schema::SCHEMA_VERSION;
 use crate::backend::error::BackendError;
 use crate::backend::sqlite::session::rows;
 use rusqlite::{params, Transaction};
+use std::time::Instant;
 
 pub(super) fn err_integrity() -> BackendError {
     BackendError::Integrity
@@ -64,7 +67,10 @@ fn opt_b64(obj: &JsonValue, key: &str) -> Result<Option<Vec<u8>>, BackendError> 
 }
 
 fn opt_str_owned(obj: &JsonValue, key: &str) -> Result<Option<String>, BackendError> {
-    Ok(obj.opt_str(key).ok_or_else(err_integrity)?.map(str::to_owned))
+    Ok(obj
+        .opt_str(key)
+        .ok_or_else(err_integrity)?
+        .map(str::to_owned))
 }
 
 fn opt_i64(obj: &JsonValue, key: &str) -> Result<Option<i64>, BackendError> {
@@ -327,7 +333,10 @@ pub(crate) fn apply_snapshot_row(
     Ok(None)
 }
 
-pub(crate) fn apply_store_totals(tx: &Transaction<'_>, row: &JsonValue) -> Result<(), BackendError> {
+pub(crate) fn apply_store_totals(
+    tx: &Transaction<'_>,
+    row: &JsonValue,
+) -> Result<(), BackendError> {
     exec_cached(
         tx,
         "INSERT OR REPLACE INTO store_totals (
@@ -367,7 +376,10 @@ pub(crate) fn apply_change_entry(
         }
         "publish" => apply_publication(tx, p)?,
         "commit_fused" => {
-            if let Some(pub_val) = p.get("publication").filter(|v| !matches!(v, JsonValue::Null)) {
+            if let Some(pub_val) = p
+                .get("publication")
+                .filter(|v| !matches!(v, JsonValue::Null))
+            {
                 apply_publication(tx, pub_val)?;
             }
             if let Some(hints) = p.get("binding_hint_blocks").and_then(JsonValue::as_array) {
@@ -387,7 +399,10 @@ pub(crate) fn apply_change_entry(
             exec_cached(
                 tx,
                 "UPDATE branch SET head_commit_id = ?1 WHERE branch_id = ?2",
-                params![req_hex(adv, "head_commit_id", 33)?, req_hex(adv, "branch_id", 17)?],
+                params![
+                    req_hex(adv, "head_commit_id", 33)?,
+                    req_hex(adv, "branch_id", 17)?
+                ],
             )?;
         }
         "initialize_layerstack" => {
@@ -459,7 +474,10 @@ pub(crate) fn apply_change_entry(
             exec_cached(
                 tx,
                 "UPDATE branch SET head_commit_id = ?1 WHERE branch_id = ?2",
-                params![req_hex(adv, "head_commit_id", 33)?, req_hex(adv, "branch_id", 17)?],
+                params![
+                    req_hex(adv, "head_commit_id", 33)?,
+                    req_hex(adv, "branch_id", 17)?
+                ],
             )?;
         }
         "add_layer" => {
@@ -494,16 +512,27 @@ pub(crate) fn apply_change_entry(
             exec_cached(
                 tx,
                 "UPDATE layer_stack SET head_layer_id = ?1 WHERE layer_stack_id = ?2",
-                params![req_hex(adv, "head_layer_id", 33)?, req_hex(adv, "layer_stack_id", 17)?],
+                params![
+                    req_hex(adv, "head_layer_id", 33)?,
+                    req_hex(adv, "layer_stack_id", 17)?
+                ],
             )?;
-            super::catalog_apply_history::absorb_layer_local(tx, &stack_id, &source_commit, height)?;
+            super::catalog_apply_history::absorb_layer_local(
+                tx,
+                &stack_id,
+                &source_commit,
+                height,
+            )?;
         }
         "merge_branch" | "merge_into_branch" => {
             if let Some(c) = p.get("commit").filter(|v| !matches!(v, JsonValue::Null)) {
                 insert_commit_row(tx, c)?;
                 bump_serial(tx, req_i64(c, "history_serial")? + 1)?;
             }
-            if let Some(cl) = p.get("commit_lineage").filter(|v| !matches!(v, JsonValue::Null)) {
+            if let Some(cl) = p
+                .get("commit_lineage")
+                .filter(|v| !matches!(v, JsonValue::Null))
+            {
                 insert_commit_lineage(tx, cl)?;
             }
             let snap = p.get("snapshot").ok_or_else(err_integrity)?;
@@ -656,7 +685,10 @@ fn apply_publication(tx: &Transaction<'_>, p: &JsonValue) -> Result<(), BackendE
             )?;
         }
     }
-    if let Some(rel) = p.get("release_ordinals").filter(|v| !matches!(v, JsonValue::Null)) {
+    if let Some(rel) = p
+        .get("release_ordinals")
+        .filter(|v| !matches!(v, JsonValue::Null))
+    {
         let first = req_i64(rel, "first")?;
         let count = req_i64(rel, "count")?;
         if count > 0 {
@@ -761,3 +793,104 @@ pub(super) fn insert_gc_intent(tx: &Transaction<'_>, row: &JsonValue) -> Result<
     Ok(())
 }
 
+pub(crate) fn normalize_r2_prefix(raw: &str) -> String {
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_ndjson_line(
+    line: &str,
+    tx: &Transaction<'_>,
+    meta: &OpenMetadata,
+    snapshot_seq_seen: &mut u64,
+    totals_row: &mut Option<JsonValue>,
+    snapshot_err: &mut Option<BackendError>,
+    parse_ns: &mut u64,
+    apply_ns: &mut u64,
+    snap_bytes: &mut u64,
+    snap_rows: &mut u64,
+) {
+    *snap_bytes += line.len() as u64 + 1;
+    let t_p = Instant::now();
+    let val = match JsonValue::parse(line) {
+        Ok(v) => v,
+        Err(_) => {
+            *parse_ns += t_p.elapsed().as_nanos() as u64;
+            *snapshot_err = Some(BackendError::Integrity);
+            return;
+        }
+    };
+    *parse_ns += t_p.elapsed().as_nanos() as u64;
+    if snapshot_err.is_some() {
+        return;
+    }
+    match val.get_str("type") {
+        Some("header") => {
+            if let Some(s) = val.get_u64("snapshot_seq") {
+                *snapshot_seq_seen = s;
+            }
+            if let Some(sv) = val.get_i64("schema_version") {
+                if sv != SCHEMA_VERSION {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(cid_hex) = val.get_str("catalog_id") {
+                if hex_decode(cid_hex).as_deref() != Some(&meta.catalog_id) {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(inc) = val.get_i64("incarnation") {
+                if inc != meta.incarnation {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(prefix) = val.get_str("r2_prefix") {
+                if prefix != meta.r2_prefix
+                    && normalize_r2_prefix(prefix) != normalize_r2_prefix(&meta.r2_prefix)
+                {
+                    *snapshot_err = Some(BackendError::Integrity);
+                }
+            }
+        }
+        Some("row") => {
+            let Some(table) = val.get_str("table") else {
+                *snapshot_err = Some(BackendError::Integrity);
+                return;
+            };
+            let Some(row) = val.get("row") else {
+                *snapshot_err = Some(BackendError::Integrity);
+                return;
+            };
+            *snap_rows += 1;
+            let t_a = Instant::now();
+            match apply_snapshot_row(tx, table, row) {
+                Ok(Some(totals)) => *totals_row = Some(totals),
+                Ok(None) => {}
+                Err(err) => *snapshot_err = Some(err),
+            }
+            *apply_ns += t_a.elapsed().as_nanos() as u64;
+        }
+        Some("footer") => {
+            if let Some(s) = val.get_u64("snapshot_seq") {
+                if s != *snapshot_seq_seen {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(rc) = val.get_u64("row_count") {
+                if rc != *snap_rows {
+                    *snapshot_err = Some(BackendError::Integrity);
+                }
+            }
+        }
+        _ => *snapshot_err = Some(BackendError::Integrity),
+    }
+}

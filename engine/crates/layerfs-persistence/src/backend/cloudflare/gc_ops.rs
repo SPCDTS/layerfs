@@ -1,6 +1,6 @@
 //! Cloudflare GC admission operations over DO `/v1/history/op` with
 //! `PlaceView` uncertainty checks over local `catalog.sqlite`.
-use super::codec::{b64_encode, b64_decode, hex_encode, JsonValue};
+use super::codec::{b64_decode, b64_encode, hex_encode, JsonValue};
 use super::history::{decode_path_removal_outcome, CloudflareSession};
 use crate::gc::admission::intents::{classify, query, OwnerView, PlaceView};
 use crate::gc::admission::place::has_place_view;
@@ -41,14 +41,17 @@ pub(crate) fn gc_register_mount(
         session.storage.set_pinned_roots(vec![hex]);
         if let Some((_, n)) = node {
             if let Ok(Some(root_oid)) = session.read_tx(|tx| match n {
-                NodeId::Commit(c) => crate::history::graph::commit::commit(tx, c)
-                    .map(|r| r.map(|rec| rec.root)),
-                NodeId::Layer(l) => crate::history::graph::layerstack::layer(tx, l)
-                    .map(|r| r.map(|rec| rec.root)),
+                NodeId::Commit(c) => {
+                    crate::history::graph::commit::commit(tx, c).map(|r| r.map(|rec| rec.root))
+                }
+                NodeId::Layer(l) => {
+                    crate::history::graph::layerstack::layer(tx, l).map(|r| r.map(|rec| rec.root))
+                }
             }) {
                 let mut locs = Vec::new();
                 if session.storage.locate(&[root_oid], &mut locs).is_ok() {
-                    let digests: Vec<[u8; 32]> = locs.iter().map(|l| *l.pack.key.as_bytes()).collect();
+                    let digests: Vec<[u8; 32]> =
+                        locs.iter().map(|l| *l.pack.key.as_bytes()).collect();
                     session.storage.cache.pin_packs(&digests);
                 }
             }
@@ -73,7 +76,9 @@ pub(crate) fn gc_register_mount(
                 let frontier_serial = m
                     .get_u64("frontier_serial")
                     .ok_or(HistoryError::UnknownOutcome)?;
-                let removed_ms = m.get_i64("removed_ms").ok_or(HistoryError::UnknownOutcome)?;
+                let removed_ms = m
+                    .get_i64("removed_ms")
+                    .ok_or(HistoryError::UnknownOutcome)?;
                 decoded.push(PathRemovalRecord {
                     path,
                     frontier_serial,
@@ -181,7 +186,10 @@ pub(crate) fn gc_remove_path(
         .map(|n| JsonValue::Str(hex_encode(n.as_slice())))
         .collect();
     let req_json = JsonValue::object([
-        ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+        (
+            "stack",
+            JsonValue::Str(hex_encode(request.stack.as_slice())),
+        ),
         ("path_b64", JsonValue::Str(b64_encode(&request.path))),
         ("removed_ms", JsonValue::Int(request.removed_ms)),
     ]);
@@ -244,9 +252,9 @@ fn recheck_conflict(
 ) -> HistoryResult<JsonValue> {
     match res {
         Ok(v) => Ok(v),
-        Err(err @ (HistoryError::Busy | HistoryError::BusyOp(_) | HistoryError::MountsActive(_)))
-            if has_place_view() =>
-        {
+        Err(
+            err @ (HistoryError::Busy | HistoryError::BusyOp(_) | HistoryError::MountsActive(_)),
+        ) if has_place_view() => {
             if session.sync().is_ok() {
                 let scope_bytes = intent.scope_id.as_slice();
                 if let Ok(rows) = session.read_tx(|tx| {
@@ -254,7 +262,9 @@ fn recheck_conflict(
                         tx,
                         "gc_intent_list",
                         vec![
-                            crate::backend::seam::Param::Text(intent.scope_kind.as_str().to_owned()),
+                            crate::backend::seam::Param::Text(
+                                intent.scope_kind.as_str().to_owned(),
+                            ),
                             crate::backend::seam::Param::Bytes(scope_bytes.to_vec()),
                         ],
                     )
@@ -294,10 +304,7 @@ fn encode_intent(intent: &GcIntent) -> JsonValue {
             "scope_kind",
             JsonValue::Str(intent.scope_kind.as_str().to_owned()),
         ),
-        (
-            "scope_id",
-            JsonValue::Str(hex_encode(&intent.scope_id)),
-        ),
+        ("scope_id", JsonValue::Str(hex_encode(&intent.scope_id))),
         (
             "project_id",
             match &intent.project_id {

@@ -1,5 +1,14 @@
 import { compactChangeLog } from "./changelog";
 import { getCfStoreMeta, requireInitialized } from "./schema";
+import {
+  BIN_SNAPSHOT_CONTENT_TYPE,
+  BinBuf,
+  BinR2Uploader,
+  encodeBinHeader,
+  encodeBinRow,
+  MultipartPartBuffer,
+  SNAPSHOT_TABLE_IDS,
+} from "./snapshot_bin";
 import { bytesToB64, bytesToHex, StoreHttpError, toBytes, toOptBytes, toSqlBlob } from "./types";
 
 const TEXT_ENCODER = new TextEncoder();
@@ -350,19 +359,6 @@ const SNAPSHOT_TABLES: readonly TableDumpSpec[] = [
   },
 ];
 
-function concatChunks(chunks: readonly Uint8Array[], totalBytes: number): Uint8Array {
-  if (chunks.length === 1) {
-    return chunks[0];
-  }
-  const out = new Uint8Array(totalBytes);
-  let pos = 0;
-  for (const c of chunks) {
-    out.set(c, pos);
-    pos += c.length;
-  }
-  return out;
-}
-
 function readTablePage(
   sql: SqlStorage,
   spec: TableDumpSpec,
@@ -417,6 +413,8 @@ export async function createSnapshot(
 ): Promise<{
   snapshot_seq: number;
   snapshot_key: string;
+  bin_snapshot_key: string;
+  bin_bytes: number;
   row_count: number;
   compacted_rows: number;
   head_seq: number;
@@ -427,6 +425,7 @@ export async function createSnapshot(
   const snapshotSeq = cfMeta.head_seq;
   const incarnation = historyMeta.catalog_incarnation;
   const snapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.ndjson.gz`;
+  const binSnapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.lfsnap`;
 
   const r2PutOptions: R2PutOptions = {
     httpMetadata: {
@@ -438,33 +437,32 @@ export async function createSnapshot(
       incarnation: String(incarnation),
     },
   };
+  const binPutOptions: R2PutOptions = {
+    httpMetadata: {
+      contentType: BIN_SNAPSHOT_CONTENT_TYPE,
+    },
+    customMetadata: {
+      snapshot_seq: String(snapshotSeq),
+      incarnation: String(incarnation),
+    },
+  };
+  const binUploader = new BinR2Uploader(
+    bucket,
+    binSnapshotKey,
+    binPutOptions,
+    R2_MULTIPART_PART_BYTES,
+  );
 
   const cs = new CompressionStream("gzip");
   const writer = cs.writable.getWriter();
   const reader = cs.readable.getReader();
 
-  const uploadState: { multipart: R2MultipartUpload | null } = { multipart: null };
-  const uploadedParts: R2UploadedPart[] = [];
-  let partNumber = 1;
-  let buffered: Uint8Array[] = [];
-  let bufferedBytes = 0;
-
-  const flushMultipartPart = async (force: boolean): Promise<void> => {
-    if (bufferedBytes === 0) {
-      return;
-    }
-    if (!force && bufferedBytes < R2_MULTIPART_PART_BYTES) {
-      return;
-    }
-    if (!uploadState.multipart) {
-      uploadState.multipart = await bucket.createMultipartUpload(snapshotKey, r2PutOptions);
-    }
-    const payload = concatChunks(buffered, bufferedBytes);
-    buffered = [];
-    bufferedBytes = 0;
-    const part = await uploadState.multipart.uploadPart(partNumber++, payload);
-    uploadedParts.push(part);
-  };
+  const ndjsonUploader = new MultipartPartBuffer(
+    bucket,
+    snapshotKey,
+    r2PutOptions,
+    R2_MULTIPART_PART_BYTES,
+  );
 
   const consumeCompressed = (async () => {
     while (true) {
@@ -473,28 +471,27 @@ export async function createSnapshot(
         break;
       }
       if (value && value.byteLength > 0) {
-        buffered.push(value);
-        bufferedBytes += value.byteLength;
-        if (bufferedBytes >= R2_MULTIPART_PART_BYTES) {
-          await flushMultipartPart(false);
-        }
+        await ndjsonUploader.write(value);
       }
     }
-    if (uploadState.multipart) {
-      await flushMultipartPart(true);
-      await uploadState.multipart.complete(uploadedParts);
-    } else {
-      const single = concatChunks(buffered, bufferedBytes);
-      buffered = [];
-      bufferedBytes = 0;
-      await bucket.put(snapshotKey, single, r2PutOptions);
-    }
+    await ndjsonUploader.finish();
   })();
   // Prevent unhandled-rejection noise if producer throws before awaiting consumeCompressed
   consumeCompressed.catch(() => {});
 
   let rowCount = 0;
+  let binBytes = 0;
   try {
+    const binHeader = encodeBinHeader({
+      schemaVersion: cfMeta.schema_version,
+      catalogId: historyMeta.catalog_id,
+      incarnation,
+      snapshotSeq,
+      r2Prefix: cfMeta.r2_prefix,
+      bindingKey: historyMeta.binding_key,
+    });
+    await binUploader.writeHashed(binHeader);
+
     let chunkBuf = `${JSON.stringify({
       type: "header",
       schema_version: cfMeta.schema_version,
@@ -513,14 +510,41 @@ export async function createSnapshot(
       await writer.write(encoded);
     };
 
+    const BIN_BATCH_TARGET_BYTES = 1024 * 1024;
+    const flushBinBatch = async (tableId: number, batchRows: number): Promise<void> => {
+      if (batchRows === 0) {
+        return;
+      }
+      const batchHeader = new Uint8Array(10);
+      const dv = new DataView(batchHeader.buffer);
+      batchHeader[0] = 0x02;
+      batchHeader[1] = tableId;
+      dv.setUint32(2, batchRows, true);
+      dv.setUint32(6, binRowBuf.length(), true);
+      const frame = new Uint8Array(10 + binRowBuf.length());
+      frame.set(batchHeader, 0);
+      frame.set(binRowBuf.view(), 10);
+      binRowBuf.reset();
+      await binUploader.writeHashed(frame);
+    };
+    const binRowBuf = new BinBuf(64 * 1024);
     for (const spec of SNAPSHOT_TABLES) {
+      const tableId = SNAPSHOT_TABLE_IDS[spec.table];
       let lastKeys: SqlStorageValue[] | null = null;
       while (true) {
         const rows = readTablePage(sql, spec, lastKeys);
         if (rows.length === 0) {
           break;
         }
+        binRowBuf.reset();
+        let batchRows = 0;
         for (const row of rows) {
+          if (batchRows > 0 && binRowBuf.length() >= BIN_BATCH_TARGET_BYTES) {
+            await flushBinBatch(tableId, batchRows);
+            batchRows = 0;
+          }
+          encodeBinRow(spec.table, row, binRowBuf);
+          batchRows += 1;
           chunkBuf += `${JSON.stringify({
             type: "row",
             table: spec.table,
@@ -531,6 +555,7 @@ export async function createSnapshot(
             await flushChunk(true);
           }
         }
+        await flushBinBatch(tableId, batchRows);
         if (spec.orderCols.length === 0 || rows.length < SNAPSHOT_PAGE_ROWS) {
           break;
         }
@@ -546,20 +571,19 @@ export async function createSnapshot(
     })}\n`;
     await flushChunk(true);
     await writer.close();
-    await consumeCompressed;
+    const [, finishedBinBytes] = await Promise.all([
+      consumeCompressed,
+      binUploader.finish(snapshotSeq, rowCount),
+    ]);
+    binBytes = finishedBinBytes;
   } catch (err) {
     try {
       await writer.abort(err);
     } catch {
       // ignore stream abort failure
     }
-    if (uploadState.multipart) {
-      try {
-        await uploadState.multipart.abort();
-      } catch {
-        // ignore R2 multipart abort failure
-      }
-    }
+    await ndjsonUploader.abort();
+    await binUploader.abort();
     throw err;
   }
 
@@ -583,6 +607,8 @@ export async function createSnapshot(
   return {
     snapshot_seq: snapshotSeq,
     snapshot_key: snapshotKey,
+    bin_snapshot_key: binSnapshotKey,
+    bin_bytes: binBytes,
     row_count: rowCount,
     compacted_rows: metaUpdate.compactedRows,
     head_seq: metaUpdate.headSeq,
@@ -594,8 +620,10 @@ export async function fetchSnapshotStream(
   sql: SqlStorage,
   bucket: R2Bucket,
   seqParam: number | null,
+  format: "ndjson" | "bin" = "ndjson",
 ): Promise<{
   stream: ReadableStream<Uint8Array>;
+  contentType: string;
   snapshotSeq: number;
   snapshotKey: string;
   headSeq: number;
@@ -618,6 +646,21 @@ export async function fetchSnapshotStream(
     throw new StoreHttpError(404, "not_found", "no snapshot available");
   }
 
+  if (format === "bin") {
+    const binKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${targetSeq}.lfsnap`;
+    const binObj = await bucket.get(binKey);
+    if (binObj) {
+      return {
+        stream: binObj.body,
+        contentType: BIN_SNAPSHOT_CONTENT_TYPE,
+        snapshotSeq: targetSeq,
+        snapshotKey: binKey,
+        headSeq: cfMeta.head_seq,
+        incarnation,
+      };
+    }
+  }
+
   const obj = await bucket.get(targetKey);
   if (!obj) {
     throw new StoreHttpError(404, "not_found", "snapshot object missing from R2");
@@ -626,6 +669,7 @@ export async function fetchSnapshotStream(
   const decompressed = obj.body.pipeThrough(new DecompressionStream("gzip"));
   return {
     stream: decompressed,
+    contentType: "application/x-ndjson",
     snapshotSeq: targetSeq,
     snapshotKey: targetKey,
     headSeq: cfMeta.head_seq,

@@ -63,7 +63,7 @@ pub(crate) fn read_policy_tx(tx: &Transaction<'_>) -> Result<StoragePolicy, Back
                 ))
             },
         )
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     if row.0 != 1 || row.1 != 1 {
         return Err(BackendError::Integrity);
     }
@@ -94,7 +94,7 @@ pub(crate) fn read_pack_rows_tx(
             "SELECT pack_id, domain, digest, length, directory
              FROM pack WHERE pack_id IN ({placeholders}) ORDER BY pack_id"
         );
-        let mut stmt = tx.prepare(&sql).map_err(|e| rows::error(e))?;
+        let mut stmt = tx.prepare(&sql).map_err(rows::error)?;
         let params: Vec<&dyn rusqlite::ToSql> =
             page.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         let mapped = stmt
@@ -107,9 +107,9 @@ pub(crate) fn read_pack_rows_tx(
                     r.get::<_, Vec<u8>>(4)?,
                 ))
             })
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         for item in mapped {
-            let (pack_id, domain, digest, length, dir) = item.map_err(|e| rows::error(e))?;
+            let (pack_id, domain, digest, length, dir) = item.map_err(rows::error)?;
             out.push((pack_info(pack_id, domain, &digest, length)?, dir));
         }
     }
@@ -124,7 +124,12 @@ pub(crate) fn locate_tx(
     if ids.is_empty() {
         return Ok(());
     }
-    let unique: Vec<ObjectId> = ids.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let unique: Vec<ObjectId> = ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     for page in unique.chunks(500) {
         let placeholders = std::iter::repeat_n("?", page.len())
             .collect::<Vec<_>>()
@@ -136,7 +141,7 @@ pub(crate) fn locate_tx(
              JOIN pack p ON p.pack_id = o.pack_id
              WHERE o.object_id IN ({placeholders})"
         );
-        let mut stmt = tx.prepare(&sql).map_err(|e| rows::error(e))?;
+        let mut stmt = tx.prepare(&sql).map_err(rows::error)?;
         let slices: Vec<&[u8]> = page.iter().map(|id| id.as_bytes().as_slice()).collect();
         let params: Vec<&dyn rusqlite::ToSql> =
             slices.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
@@ -154,12 +159,13 @@ pub(crate) fn locate_tx(
                     r.get::<_, i64>(8)?,
                 ))
             })
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         for item in mapped {
-            let (oid, role, clen, grp, rec, pid, dom, dig, plen) = item.map_err(|e| rows::error(e))?;
+            let (oid, role, clen, grp, rec, pid, dom, dig, plen) = item.map_err(rows::error)?;
             let object_id = ObjectId::from_bytes(&oid).map_err(|_| BackendError::Integrity)?;
-            let role = ObjectRole::from_code(u8::try_from(role).map_err(|_| BackendError::Integrity)?)
-                .map_err(|_| BackendError::Integrity)?;
+            let role =
+                ObjectRole::from_code(u8::try_from(role).map_err(|_| BackendError::Integrity)?)
+                    .map_err(|_| BackendError::Integrity)?;
             let pack = pack_info(pid, dom, &dig, plen)?;
             out.push(LocatedObject {
                 location: ObjectLocation {
@@ -198,15 +204,19 @@ pub(crate) fn inode_values_tx(
              WHERE last_ordinal >= ?1 AND first_ordinal <= ?2
              ORDER BY first_ordinal",
         )
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     let mut blocks: Vec<(u32, u32, Vec<u8>)> = Vec::new();
     let mapped = stmt
         .query_map(params![min_ord, max_ord], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+            ))
         })
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     for item in mapped {
-        let (f, l, b) = item.map_err(|e| rows::error(e))?;
+        let (f, l, b) = item.map_err(rows::error)?;
         blocks.push((
             u32::try_from(f).map_err(|_| BackendError::Integrity)?,
             u32::try_from(l).map_err(|_| BackendError::Integrity)?,
@@ -230,7 +240,7 @@ pub(crate) fn signatures_tx(
             "SELECT slot, stamp, object_id, signature
              FROM content_signature ORDER BY rowid",
         )
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     let mapped = stmt
         .query_map([], |r| {
             Ok((
@@ -240,9 +250,9 @@ pub(crate) fn signatures_tx(
                 r.get::<_, Vec<u8>>(3)?,
             ))
         })
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     for item in mapped {
-        let (slot, stamp, oid, sig) = item.map_err(|e| rows::error(e))?;
+        let (slot, stamp, oid, sig) = item.map_err(rows::error)?;
         let object_id = ObjectId::from_bytes(&oid).map_err(|_| BackendError::Integrity)?;
         let signature: [u8; 32] = sig.try_into().map_err(|_| BackendError::Integrity)?;
         out.push(SignatureRow {
@@ -326,7 +336,12 @@ pub(crate) fn locate_chains_tx(
     chains: &mut LocatedChains,
     mut unpacked: Option<&mut Vec<ObjectId>>,
 ) -> Result<(), PersistenceError> {
-    let unique: Vec<ObjectId> = roots.iter().copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let unique: Vec<ObjectId> = roots
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let mut located: Vec<(ObjectLocation, Option<Vec<u8>>)> = Vec::new();
     let mut packs: BTreeMap<i64, (PackInfo, Vec<u8>)> = BTreeMap::new();
 
@@ -341,7 +356,9 @@ pub(crate) fn locate_chains_tx(
              LEFT JOIN pack p ON p.pack_id = o.pack_id
              WHERE o.object_id IN ({placeholders})"
         );
-        let mut stmt = tx.prepare(&sql).map_err(|e| PersistenceError::from(rows::error(e)))?;
+        let mut stmt = tx
+            .prepare(&sql)
+            .map_err(|e| PersistenceError::from(rows::error(e)))?;
         let slices: Vec<&[u8]> = page.iter().map(|id| id.as_bytes().as_slice()).collect();
         let params: Vec<&dyn rusqlite::ToSql> =
             slices.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
@@ -366,10 +383,9 @@ pub(crate) fn locate_chains_tx(
             let (oid, role, clen, grp, rec, pid, anc, dom, dig, plen, dir) =
                 item.map_err(|e| PersistenceError::from(rows::error(e)))?;
             let object_id = ObjectId::from_bytes(&oid).map_err(|_| PersistenceError::Malformed)?;
-            let role = ObjectRole::from_code(
-                u8::try_from(role).map_err(|_| PersistenceError::Malformed)?,
-            )
-            .map_err(|_| PersistenceError::Malformed)?;
+            let role =
+                ObjectRole::from_code(u8::try_from(role).map_err(|_| PersistenceError::Malformed)?)
+                    .map_err(|_| PersistenceError::Malformed)?;
             if let (Some(dom), Some(dig), Some(plen), Some(dir)) = (dom, dig, plen, dir) {
                 let info = pack_info(pid, dom, &dig, plen)?;
                 packs.insert(pid, (info, dir));
@@ -378,7 +394,8 @@ pub(crate) fn locate_chains_tx(
                 ObjectLocation {
                     object_id,
                     role,
-                    canonical_length: usize::try_from(clen).map_err(|_| PersistenceError::Malformed)?,
+                    canonical_length: usize::try_from(clen)
+                        .map_err(|_| PersistenceError::Malformed)?,
                     pack_id: pid,
                     group_number: usize::try_from(grp).map_err(|_| PersistenceError::Malformed)?,
                     record_number: usize::try_from(rec).map_err(|_| PersistenceError::Malformed)?,
@@ -399,7 +416,13 @@ pub(crate) fn locate_chains_tx(
             }
             (None, None) => return Err(PersistenceError::Missing),
         };
-        kept.push((LocatedObject { location: loc, pack }, anc));
+        kept.push((
+            LocatedObject {
+                location: loc,
+                pack,
+            },
+            anc,
+        ));
     }
 
     let mut decoded: Vec<Option<Vec<DecodedEntry>>> = Vec::with_capacity(kept.len());

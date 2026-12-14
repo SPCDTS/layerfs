@@ -160,7 +160,10 @@ impl Kept {
     /// The newest idle connection that is recent and quiet, with how long
     /// it was idle; every stale or noisy one met on the way is closed.
     pub(crate) fn take(&self) -> Option<(Connection, Duration)> {
-        let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         idle.retain(|(_, since)| since.elapsed() < KEPT_IDLE);
         while let Some((mut connection, since)) = idle.pop() {
             let quiet_for = since.elapsed();
@@ -177,7 +180,10 @@ impl Kept {
         if self.max_kept == 0 {
             return;
         }
-        let mut idle = self.idle.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut idle = self
+            .idle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         idle.retain(|(_, since)| since.elapsed() < KEPT_IDLE);
         if idle.len() < self.max_kept {
             idle.push((connection, Instant::now()));

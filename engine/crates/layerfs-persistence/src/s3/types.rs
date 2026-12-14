@@ -7,8 +7,7 @@ use std::path::Path;
 use std::time::Instant;
 
 /// Network-owner callback; must return by the absolute deadline and reap helpers.
-pub type DiagnosticResolver =
-    fn(&str, u16, Instant) -> std::io::Result<Vec<std::net::SocketAddr>>;
+pub type DiagnosticResolver = fn(&str, u16, Instant) -> std::io::Result<Vec<std::net::SocketAddr>>;
 
 /// A file's user metadata: lowercase `[a-z0-9-]` keys, printable ASCII values.
 pub type Metadata = BTreeMap<String, String>;

@@ -398,7 +398,7 @@ fn cloudflare_handles_create_open_discover_publish_read_and_history_e2e() {
         kind: 1,
         key: [0u8; 32],
     };
-    assert!(mr.contains(k0.clone()).unwrap());
+    assert!(mr.contains(k0).unwrap());
     assert_eq!(mr.get(k0).unwrap().as_deref(), Some(big_val.as_slice()));
     assert!(!mr.first_keys(1, None).unwrap().is_empty());
     let _ = mr.end();

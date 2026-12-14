@@ -179,12 +179,19 @@ fn json_u64_field(body: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockState>>) -> Option<Vec<u8>> {
+fn handle_req(
+    method: &str,
+    target: &str,
+    body: &[u8],
+    state: &Arc<Mutex<MockState>>,
+) -> Option<Vec<u8>> {
     let v1 = target.find("/v1/").map(|i| &target[i..]).unwrap_or(target);
     let path_only = v1.split('?').next().unwrap_or(v1);
     let body_str = std::str::from_utf8(body).unwrap_or("{}");
     let mut st = state.lock().unwrap();
-    *st.counts.entry(format!("{method} {path_only}")).or_insert(0) += 1;
+    *st.counts
+        .entry(format!("{method} {path_only}"))
+        .or_insert(0) += 1;
 
     let (status, ct, resp_body) = match (method, path_only) {
         ("POST", "/v1/init") => {
@@ -192,7 +199,8 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
             let b = hex_dec(&st.binding_hex);
             st.catalog_id_hex = hex_enc(&CatalogId::derive(&b).unwrap().to_bytes());
             st.r2_prefix = json_str_field(body_str, "r2_prefix").unwrap_or_default();
-            st.trace_salt_hex = json_str_field(body_str, "trace_salt").unwrap_or_else(|| "11".repeat(32));
+            st.trace_salt_hex =
+                json_str_field(body_str, "trace_salt").unwrap_or_else(|| "11".repeat(32));
             (
                 "200 OK",
                 "application/json",
@@ -213,7 +221,10 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
             let sync_field = match since_seq {
                 Some(since) if !st.omit_inline_sync => {
                     if st.force_inline_reset {
-                        format!(r#","sync":{{"reset_required":true,"min_seq":{},"entries":[],"has_more":false}}"#, st.head_seq + 1)
+                        format!(
+                            r#","sync":{{"reset_required":true,"min_seq":{},"entries":[],"has_more":false}}"#,
+                            st.head_seq + 1
+                        )
                     } else {
                         let matching: Vec<&(u64, String, String)> =
                             st.changes.iter().filter(|(s, _, _)| *s > since).collect();
@@ -265,7 +276,9 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
                 .changes
                 .iter()
                 .filter(|(s, _, _)| *s > after)
-                .map(|(s, k, p)| format!(r#"{{"seq":{s},"kind":"{k}","payload":{p},"created_ms":100}}"#))
+                .map(|(s, k, p)| {
+                    format!(r#"{{"seq":{s},"kind":"{k}","payload":{p},"created_ms":100}}"#)
+                })
                 .collect();
             (
                 "200 OK",
@@ -280,7 +293,10 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
             )
         }
         ("GET", "/v1/snapshot") => {
-            let mut out = format!("{{\"type\":\"header\",\"snapshot_seq\":{},\"schema_version\":1}}\n", st.snapshot_seq);
+            let mut out = format!(
+                "{{\"type\":\"header\",\"snapshot_seq\":{},\"schema_version\":1}}\n",
+                st.snapshot_seq
+            );
             out.push_str(&format!(
                 "{{\"type\":\"row\",\"table\":\"store_policy\",\"row\":{{\"schema_version\":1,\"format_profile\":1,\"small_file_threshold_bytes\":131072,\"whole_file_delta_max_depth\":16,\"chunk_delta_max_depth\":16,\"metadata_delta_max_depth\":8,\"next_pack_id\":1,\"next_ordinal\":1,\"trace_salt\":\"{}\"}}}}\n",
                 st.trace_salt_hex
@@ -293,7 +309,10 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
                 out.push_str(row);
                 out.push('\n');
             }
-            out.push_str(&format!("{{\"type\":\"footer\",\"snapshot_seq\":{}}}\n", st.snapshot_seq));
+            out.push_str(&format!(
+                "{{\"type\":\"footer\",\"snapshot_seq\":{}}}\n",
+                st.snapshot_seq
+            ));
             ("200 OK", "application/x-ndjson", out.into_bytes())
         }
         ("POST", "/v1/lease/heartbeat") => (
@@ -323,7 +342,8 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
                 let payload = format!(
                     r#"{{"layer_stack":{{"id":"{stack}","name":"{name}","scope":"{scope}","profile":"{profile}","head_layer":"{layer_hex}"}},"genesis_layer":{{"layer_id":"{layer_hex}","root_id":"{root}","logical":100,"history_serial":{serial}}}}}"#
                 );
-                st.changes.push((seq, "initialize_layerstack".to_owned(), payload.clone()));
+                st.changes
+                    .push((seq, "initialize_layerstack".to_owned(), payload.clone()));
                 (
                     "200 OK",
                     "application/json",
@@ -352,7 +372,11 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
                     .into_bytes(),
                 )
             } else {
-                ("400 Bad Request", "application/json", br#"{"error":{"code":"invalid_input","message":"unsupported op"}}"#.to_vec())
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":{"code":"invalid_input","message":"unsupported op"}}"#.to_vec(),
+                )
             }
         }
         ("POST", "/v1/commit/fused") => {
@@ -388,7 +412,8 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
             let payload = format!(
                 r#"{{"publication":null,"binding_hint_blocks":[],"commit":{{"commit_id":"{cid_hex}","layer_stack_id":"{stack}","root_id":"{root}","parent_commit_id":null,"base_layer_id":"{base_hex}","second_parent_id":null,"branch_id":"{branch}","via":1,"message":null,"merged_from_id":null,"created_ms":1000,"logical":0,"new_canonical":0,"new_stored":0,"new_metadata":0,"lww_b64":"","displaced_id":null,"attempt":"{attempt}","history_serial":{serial},"caller":null}},"commit_lineage":{{"commit_id":"{cid_hex}","run":"{cid_hex}","depth":1,"newest":{serial},"merged":null}},"branch_advance":{{"branch_id":"{branch}","head_commit_id":"{cid_hex}"}}}}"#
             );
-            st.changes.push((seq, "commit_fused".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "commit_fused".to_owned(), payload.clone()));
             (
                 "200 OK",
                 "application/json",
@@ -398,7 +423,11 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
                 .into_bytes(),
             )
         }
-        _ => ("404 Not Found", "application/json", br#"{"error":{"code":"not_found","message":"unknown"}}"#.to_vec()),
+        _ => (
+            "404 Not Found",
+            "application/json",
+            br#"{"error":{"code":"not_found","message":"unknown"}}"#.to_vec(),
+        ),
     };
 
     let mut hdr = format!(
@@ -411,7 +440,12 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<MockSta
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex_dec(s: &str) -> Vec<u8> {
@@ -454,28 +488,56 @@ fn do_round_trips_cold_warm_inline_sync_fork_and_commit() {
     };
 
     // 1. Cold create: reuses warm DoClient from /v1/init -> /v1/open -> /v1/lease/heartbeat (1 accept!), 0 /v1/sync!
-    let handles = CloudflareHandles::create(&selection(srv.port, dir_a.path()), StoragePolicy::default(), &cfg).unwrap();
+    let handles = CloudflareHandles::create(
+        &selection(srv.port, dir_a.path()),
+        StoragePolicy::default(),
+        &cfg,
+    )
+    .unwrap();
     {
         let st = srv.state.lock().unwrap();
-        assert_eq!(st.accepts, 1, "create must reuse warm socket across init->open->lease");
+        assert_eq!(
+            st.accepts, 1,
+            "create must reuse warm socket across init->open->lease"
+        );
         assert_eq!(st.count("POST /v1/init"), 1);
         assert_eq!(st.count("POST /v1/open"), 1);
-        assert_eq!(st.count("GET /v1/sync"), 0, "head_seq==0 must skip /v1/sync");
+        assert_eq!(
+            st.count("GET /v1/sync"),
+            0,
+            "head_seq==0 must skip /v1/sync"
+        );
         assert_eq!(st.count("POST /v1/lease/heartbeat"), 1);
     }
 
     // 2. Cold read-only open on fresh cache_dir when head_seq == 0: 1 RTT total!
     srv.state.lock().unwrap().reset_counts();
-    let ro_cold = CloudflareHandles::open_read_only(&selection(srv.port, dir_b.path()), &cfg.binding_key, cfg.cursor_key).unwrap();
+    let ro_cold = CloudflareHandles::open_read_only(
+        &selection(srv.port, dir_b.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
     {
         let st = srv.state.lock().unwrap();
         assert_eq!(st.count("POST /v1/open"), 1);
-        assert_eq!(st.count("GET /v1/sync"), 0, "cold open at head_seq==0 must skip /v1/sync");
-        assert_eq!(st.count("POST /v1/lease/heartbeat"), 0, "read-only open must not take lease");
+        assert_eq!(
+            st.count("GET /v1/sync"),
+            0,
+            "cold open at head_seq==0 must skip /v1/sync"
+        );
+        assert_eq!(
+            st.count("POST /v1/lease/heartbeat"),
+            0,
+            "read-only open must not take lease"
+        );
         assert_eq!(st.last_open_has_since_seq, None);
     }
     ro_cold.close();
-    assert_eq!(srv.state.lock().unwrap().count("POST /v1/lease/heartbeat"), 0);
+    assert_eq!(
+        srv.state.lock().unwrap().count("POST /v1/lease/heartbeat"),
+        0
+    );
 
     // 3. Initialize stack + fork + 1-RTT fused commit on writer (handles), while dir_b stays at seq=0.
     srv.state.lock().unwrap().reset_counts();
@@ -539,19 +601,33 @@ fn do_round_trips_cold_warm_inline_sync_fork_and_commit() {
 
     // 4. Warm open on dir_b (at seq 0, DO head_seq 3): 1 RTT via /v1/open since_seq + inline sync!
     srv.state.lock().unwrap().reset_counts();
-    let ro_warm = CloudflareHandles::open_read_only(&selection(srv.port, dir_b.path()), &cfg.binding_key, cfg.cursor_key).unwrap();
+    let ro_warm = CloudflareHandles::open_read_only(
+        &selection(srv.port, dir_b.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
     {
         let st = srv.state.lock().unwrap();
         assert_eq!(st.last_open_has_since_seq, Some(0));
         assert_eq!(st.count("POST /v1/open"), 1);
-        assert_eq!(st.count("GET /v1/sync"), 0, "inline sync from /v1/open must eliminate /v1/sync RTT");
+        assert_eq!(
+            st.count("GET /v1/sync"),
+            0,
+            "inline sync from /v1/open must eliminate /v1/sync RTT"
+        );
     }
     assert!(ro_warm.history.branch(br_id).unwrap().is_some());
     ro_warm.close();
 
     // 5. Warm open on dir_b when already up-to-date (seq == head_seq == 3): 1 RTT, 0 /v1/sync!
     srv.state.lock().unwrap().reset_counts();
-    let ro_current = CloudflareHandles::open_read_only(&selection(srv.port, dir_b.path()), &cfg.binding_key, cfg.cursor_key).unwrap();
+    let ro_current = CloudflareHandles::open_read_only(
+        &selection(srv.port, dir_b.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
     {
         let st = srv.state.lock().unwrap();
         assert_eq!(st.last_open_has_since_seq, Some(3));
@@ -594,7 +670,12 @@ fn do_round_trips_cold_warm_inline_sync_fork_and_commit() {
         st.reset_counts();
         st.force_inline_has_more = true;
     }
-    let ro_more = CloudflareHandles::open_read_only(&selection(srv.port, dir_b.path()), &cfg.binding_key, cfg.cursor_key).unwrap();
+    let ro_more = CloudflareHandles::open_read_only(
+        &selection(srv.port, dir_b.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
     assert_eq!(srv.state.lock().unwrap().count("POST /v1/open"), 1);
     assert_eq!(srv.state.lock().unwrap().count("GET /v1/sync"), 1);
     assert!(ro_more.history.branch(br3_id).unwrap().is_some());
@@ -618,7 +699,12 @@ fn do_round_trips_cold_warm_inline_sync_fork_and_commit() {
         st.reset_counts();
         st.omit_inline_sync = true;
     }
-    let ro_fallback = CloudflareHandles::open_read_only(&selection(srv.port, dir_b.path()), &cfg.binding_key, cfg.cursor_key).unwrap();
+    let ro_fallback = CloudflareHandles::open_read_only(
+        &selection(srv.port, dir_b.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
     assert_eq!(srv.state.lock().unwrap().count("POST /v1/open"), 1);
     assert_eq!(srv.state.lock().unwrap().count("GET /v1/sync"), 1);
     assert!(ro_fallback.history.branch(br4_id).unwrap().is_some());
@@ -633,11 +719,20 @@ fn do_round_trips_cold_warm_inline_sync_fork_and_commit() {
         st.head_seq += 1;
         st.snapshot_seq = st.head_seq;
     }
-    let ro_reset = CloudflareHandles::open_read_only(&selection(srv.port, dir_b.path()), &cfg.binding_key, cfg.cursor_key).unwrap();
+    let ro_reset = CloudflareHandles::open_read_only(
+        &selection(srv.port, dir_b.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
     {
         let st = srv.state.lock().unwrap();
         assert_eq!(st.count("POST /v1/open"), 1);
-        assert_eq!(st.count("GET /v1/sync"), 0, "inline reset_required must skip /v1/sync");
+        assert_eq!(
+            st.count("GET /v1/sync"),
+            0,
+            "inline reset_required must skip /v1/sync"
+        );
         assert_eq!(st.count("GET /v1/snapshot"), 1);
     }
     ro_reset.close();
@@ -649,9 +744,13 @@ fn do_round_trips_cold_warm_inline_sync_fork_and_commit() {
         st.reset_counts();
         st.drop_next_open = true;
     }
-    let err = CloudflareHandles::open_read_only(&selection(srv.port, dir_b.path()), &cfg.binding_key, cfg.cursor_key)
-        .err()
-        .expect("dropped /v1/open must fail");
+    let err = CloudflareHandles::open_read_only(
+        &selection(srv.port, dir_b.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .err()
+    .expect("dropped /v1/open must fail");
     assert_eq!(err, PersistenceError::Uncertain);
     assert_eq!(srv.state.lock().unwrap().count("POST /v1/open"), 1);
 
@@ -667,11 +766,22 @@ fn catalog_sqlite_query_plans_have_no_unexpected_scans_or_temp_sorts() {
         binding_key: b"plan-binding-key".to_vec(),
         cursor_key: [0x33; 32],
     };
-    let handles = CloudflareHandles::create(&selection(srv.port, dir.path()), StoragePolicy::default(), &cfg).unwrap();
-    let db_path = handles.acquisition.placement().unwrap().join("catalog.sqlite");
+    let handles = CloudflareHandles::create(
+        &selection(srv.port, dir.path()),
+        StoragePolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    let db_path = handles
+        .acquisition
+        .placement()
+        .unwrap()
+        .join("catalog.sqlite");
     handles.close();
 
-    let conn = rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let conn =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     let queries = [
         ("allocation_cursor", "SELECT next_pack_id, next_ordinal FROM store_policy WHERE id = 1", 0usize),
         ("read_policy", "SELECT schema_version, format_profile, small_file_threshold_bytes, whole_file_delta_max_depth, chunk_delta_max_depth, metadata_delta_max_depth FROM store_policy WHERE id = 1", 0),
@@ -693,7 +803,10 @@ fn catalog_sqlite_query_plans_have_no_unexpected_scans_or_temp_sorts() {
     for (name, sql, nparams) in queries {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let params_vec = vec![rusqlite::types::Value::Integer(1); nparams];
-        let refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let refs: Vec<&dyn rusqlite::ToSql> = params_vec
+            .iter()
+            .map(|v| v as &dyn rusqlite::ToSql)
+            .collect();
         let details: Vec<String> = stmt
             .query_map(refs.as_slice(), |r| r.get::<_, String>(3))
             .unwrap()
@@ -721,10 +834,17 @@ fn snapshot_rehydration_scales_linearly_at_100_vs_1000_objects() {
             binding_key: b"scale-binding-key".to_vec(),
             cursor_key: [0x44; 32],
         };
-        let init_h = CloudflareHandles::create(&selection(srv.port, dir.path()), StoragePolicy::default(), &cfg).unwrap();
+        let init_h = CloudflareHandles::create(
+            &selection(srv.port, dir.path()),
+            StoragePolicy::default(),
+            &cfg,
+        )
+        .unwrap();
         init_h.close();
 
-        let dir_b64 = b64_roundtrip(&vec![0x5a; 48]).map(|_| "Wlp".to_owned()).unwrap_or_else(|| "AAAA".to_owned());
+        let dir_b64 = b64_roundtrip(&[0x5a; 48])
+            .map(|_| "Wlp".to_owned())
+            .unwrap_or_else(|| "AAAA".to_owned());
         let _ = dir_b64;
         let pack_dir_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         {
@@ -748,7 +868,12 @@ fn snapshot_rehydration_scales_linearly_at_100_vs_1000_objects() {
 
         let cold_dir = TempDir::new(&format!("cold-{count}"));
         let t0 = Instant::now();
-        let ro = CloudflareHandles::open_read_only(&selection(srv.port, cold_dir.path()), &cfg.binding_key, cfg.cursor_key).unwrap();
+        let ro = CloudflareHandles::open_read_only(
+            &selection(srv.port, cold_dir.path()),
+            &cfg.binding_key,
+            cfg.cursor_key,
+        )
+        .unwrap();
         let mut all_ids = Vec::with_capacity(count);
         for i in 0..count {
             let mut id = [0u8; 32];
@@ -763,8 +888,16 @@ fn snapshot_rehydration_scales_linearly_at_100_vs_1000_objects() {
         times_ms.push(elapsed);
     }
     let ratio = times_ms[1] / times_ms[0].max(0.1);
-    eprintln!("snapshot rehydrate+locate 100={:.2}ms 1000={:.2}ms ratio={:.2}x", times_ms[0], times_ms[1], ratio);
-    assert!(ratio < 25.0, "expected linear scaling (~10x), got {ratio:.2}x (100={:.2}ms, 1000={:.2}ms)", times_ms[0], times_ms[1]);
+    eprintln!(
+        "snapshot rehydrate+locate 100={:.2}ms 1000={:.2}ms ratio={:.2}x",
+        times_ms[0], times_ms[1], ratio
+    );
+    assert!(
+        ratio < 25.0,
+        "expected linear scaling (~10x), got {ratio:.2}x (100={:.2}ms, 1000={:.2}ms)",
+        times_ms[0],
+        times_ms[1]
+    );
 }
 
 #[test]

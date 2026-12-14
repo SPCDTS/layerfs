@@ -240,7 +240,7 @@ struct Parser<'a> {
     pos: usize,
 }
 
-impl<'a> Parser<'a> {
+impl Parser<'_> {
     fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -269,7 +269,10 @@ impl<'a> Parser<'a> {
             return Err("JSON nesting depth exceeded".to_owned());
         }
         self.skip_ws();
-        match self.peek().ok_or_else(|| "unexpected end of JSON".to_owned())? {
+        match self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_owned())?
+        {
             b'n' => {
                 self.expect_bytes(b"null")?;
                 Ok(JsonValue::Null)
@@ -345,8 +348,8 @@ impl<'a> Parser<'a> {
                         if !(0xDC00..=0xDFFF).contains(&low) {
                             return Err("invalid low surrogate in JSON".to_owned());
                         }
-                        let cp =
-                            0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                        let cp = 0x10000
+                            + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
                         let ch = char::from_u32(cp)
                             .ok_or_else(|| "invalid Unicode scalar".to_owned())?;
                         out.push(ch);
@@ -538,8 +541,7 @@ pub(crate) fn b64_encode(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut chunks = bytes.chunks_exact(3);
     for chunk in &mut chunks {
-        let triple =
-            (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        let triple = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(B64_ALPHA[((triple >> 18) & 0x3f) as usize]);
         out.push(B64_ALPHA[((triple >> 12) & 0x3f) as usize]);
         out.push(B64_ALPHA[((triple >> 6) & 0x3f) as usize]);

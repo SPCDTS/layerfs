@@ -291,8 +291,7 @@ fn dispatch_do(
             let cid = layerfs_history::identity::CatalogId::derive(&b_bytes).unwrap();
             st.catalog_id_hex = hex_enc(&cid.to_bytes());
             st.r2_prefix = json_str(body_str, "r2_prefix").unwrap_or_default();
-            st.trace_salt_hex =
-                json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
+            st.trace_salt_hex = json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
             let resp = format!(
                 r#"{{"ok":true,"catalog_id":"{}","incarnation":{},"head_seq":0}}"#,
                 st.catalog_id_hex, st.incarnation
@@ -341,7 +340,9 @@ fn dispatch_do(
                 .iter()
                 .filter(|(seq, _, _)| *seq > after)
                 .map(|(seq, kind, payload)| {
-                    format!(r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#)
+                    format!(
+                        r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#
+                    )
                 })
                 .collect();
             let resp = format!(
@@ -352,7 +353,12 @@ fn dispatch_do(
             );
             (200, "application/json", Vec::new(), resp.into_bytes())
         }
-        "/v1/lease/heartbeat" => (200, "application/json", Vec::new(), br#"{"ok":true}"#.to_vec()),
+        "/v1/lease/heartbeat" => (
+            200,
+            "application/json",
+            Vec::new(),
+            br#"{"ok":true}"#.to_vec(),
+        ),
         "/v1/lease/release" => (
             200,
             "application/json",
@@ -425,7 +431,12 @@ fn json_int(src: &str, key: &str) -> Option<i64> {
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex_dec(hex: &str) -> Vec<u8> {
@@ -792,13 +803,27 @@ fn perf_cold_r2_singleton_and_multi_range_reads() {
         let GroupReadAnswer::Ranges(slices) = ans.unwrap() else {
             panic!("expected Ranges");
         };
-        assert_eq!(slices[0].as_slice(), &body[ranges[0].offset..ranges[0].offset + ranges[0].length]);
-        assert_eq!(slices[1].as_slice(), &body[ranges[3].offset..ranges[3].offset + ranges[3].length]);
+        assert_eq!(
+            slices[0].as_slice(),
+            &body[ranges[0].offset..ranges[0].offset + ranges[0].length]
+        );
+        assert_eq!(
+            slices[1].as_slice(),
+            &body[ranges[3].offset..ranges[3].offset + ranges[3].length]
+        );
     }
 
-    assert_eq!(g1 - g0, 1, "singleton > PACK_LIMIT must take 1 R2 GET using cached directory");
+    assert_eq!(
+        g1 - g0,
+        1,
+        "singleton > PACK_LIMIT must take 1 R2 GET using cached directory"
+    );
     assert_eq!(rg1 - rg0, 1, "singleton > PACK_LIMIT must take 1 range GET");
-    assert_eq!(g2 - g1, 0, "rewarm read of singleton > PACK_LIMIT must hit PackCache");
+    assert_eq!(
+        g2 - g1,
+        0,
+        "rewarm read of singleton > PACK_LIMIT must hit PackCache"
+    );
     eprintln!(
         "[perf cold 15ms RTT] singleton_gets={} (range_gets={}) singleton_ms={singleton_ms:?} singleton_rewarm_gets={} multi_range_gets={} multi_range_ms={multi_ms:?} 16pack_group_gets={} 16pack_group_ms={grp_ms:?}",
         g1 - g0,
@@ -932,7 +957,13 @@ fn perf_s3_client_32_way_keepalive_wave() {
     let a1 = srv.state.lock().unwrap().r2_accepts;
     run_wave();
     let a2 = srv.state.lock().unwrap().r2_accepts;
-    assert!(DEFAULT_MAX_KEPT >= 32, "DEFAULT_MAX_KEPT must cover MAX_PARALLEL_R2 (32)");
+    #[allow(clippy::assertions_on_constants)]
+    {
+        assert!(
+            DEFAULT_MAX_KEPT >= 32,
+            "DEFAULT_MAX_KEPT must cover MAX_PARALLEL_R2 (32)"
+        );
+    }
     assert_eq!(
         a2 - a1,
         0,

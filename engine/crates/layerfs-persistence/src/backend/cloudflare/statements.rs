@@ -1,8 +1,7 @@
 //! Read-only [`HistoryStatements`] and [`Mechanics`] over the local
 //! replicated `catalog.sqlite` paired with [`CloudflareStorage`] pack reads.
 use super::objects::{
-    inode_values_tx, locate_tx, read_pack_rows_tx, read_policy_tx, signatures_tx,
-    CloudflareStorage,
+    inode_values_tx, locate_tx, read_pack_rows_tx, read_policy_tx, signatures_tx, CloudflareStorage,
 };
 use crate::backend::error::BackendError;
 use crate::backend::seam::{Column, Param, Record, Value};
@@ -31,14 +30,18 @@ impl<'a> CloudflareCatalogTx<'a> {
     }
 
     fn query_sql(&self, sql: &str, params: &[Param]) -> Result<Vec<Record>, BackendError> {
-        let mut stmt = self.tx.prepare_cached(sql).map_err(|e| rows::error(e))?;
+        let mut stmt = self.tx.prepare_cached(sql).map_err(rows::error)?;
         let borrowed: Vec<BorrowedParam<'_>> = params.iter().map(BorrowedParam).collect();
         let refs: Vec<&dyn ToSql> = borrowed.iter().map(|v| v as &dyn ToSql).collect();
         run_mapped(&mut stmt, refs.as_slice())
     }
 
-    fn query_sql_uncached(&self, sql: &str, refs: &[&dyn ToSql]) -> Result<Vec<Record>, BackendError> {
-        let mut stmt = self.tx.prepare(sql).map_err(|e| rows::error(e))?;
+    fn query_sql_uncached(
+        &self,
+        sql: &str,
+        refs: &[&dyn ToSql],
+    ) -> Result<Vec<Record>, BackendError> {
+        let mut stmt = self.tx.prepare(sql).map_err(rows::error)?;
         run_mapped(&mut stmt, refs)
     }
 
@@ -55,7 +58,7 @@ impl<'a> CloudflareCatalogTx<'a> {
         for page in ids.chunks(500) {
             if page.len() == 1 {
                 let sql = format!("{prefix}(?){suffix}");
-                let mut stmt = self.tx.prepare_cached(&sql).map_err(|e| rows::error(e))?;
+                let mut stmt = self.tx.prepare_cached(&sql).map_err(rows::error)?;
                 let slice: &[u8] = page[0].as_slice();
                 out.extend(run_mapped(&mut stmt, &[&slice])?);
                 continue;
@@ -91,7 +94,7 @@ impl<'a> CloudflareCatalogTx<'a> {
         for page in values.chunks(500) {
             if page.len() == 1 {
                 let sql = format!("{prefix}(?){suffix}");
-                let mut stmt = self.tx.prepare_cached(&sql).map_err(|e| rows::error(e))?;
+                let mut stmt = self.tx.prepare_cached(&sql).map_err(rows::error)?;
                 out.extend(run_mapped(&mut stmt, &[&page[0]])?);
                 continue;
             }
@@ -148,10 +151,10 @@ fn run_mapped(
             }
             Ok(Record { cells })
         })
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     let mut out = Vec::new();
     for item in mapped {
-        out.push(item.map_err(|e| rows::error(e))?);
+        out.push(item.map_err(rows::error)?);
     }
     Ok(out)
 }
@@ -201,9 +204,9 @@ impl Mechanics for CloudflareCatalogTx<'_> {
         let mut stmt = self
             .tx
             .prepare_cached("SELECT next_pack_id, next_ordinal FROM store_policy WHERE id = 1")
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(|e| rows::error(e))
+            .map_err(rows::error)
     }
 
     fn advance_allocation(&self, _pack: i64, _ordinal: i64) -> Result<(), BackendError> {
@@ -258,10 +261,9 @@ impl Mechanics for CloudflareCatalogTx<'_> {
             let (oid, role, clen, grp, rec, pid) =
                 item.map_err(|e| PersistenceError::from(rows::error(e)))?;
             let object_id = ObjectId::from_bytes(&oid).map_err(|_| PersistenceError::Malformed)?;
-            let role = ObjectRole::from_code(
-                u8::try_from(role).map_err(|_| PersistenceError::Malformed)?,
-            )
-            .map_err(|_| PersistenceError::Malformed)?;
+            let role =
+                ObjectRole::from_code(u8::try_from(role).map_err(|_| PersistenceError::Malformed)?)
+                    .map_err(|_| PersistenceError::Malformed)?;
             out.push(ObjectLocation {
                 object_id,
                 role,
@@ -303,7 +305,11 @@ impl Mechanics for CloudflareCatalogTx<'_> {
         self.storage.read_packs(ids, out)
     }
 
-    fn pack_prefix(&self, id: i64, limit: usize) -> Result<Option<(usize, Vec<u8>)>, PersistenceError> {
+    fn pack_prefix(
+        &self,
+        id: i64,
+        limit: usize,
+    ) -> Result<Option<(usize, Vec<u8>)>, PersistenceError> {
         let rows = read_pack_rows_tx(self.tx, &[id]).map_err(PersistenceError::from)?;
         let Some((info, dir)) = rows.into_iter().next() else {
             return Ok(None);

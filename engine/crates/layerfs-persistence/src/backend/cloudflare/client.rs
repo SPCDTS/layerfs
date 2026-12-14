@@ -4,11 +4,11 @@
 mod client_wire;
 
 use super::codec::JsonValue;
+use crate::backend::error::BackendError;
 use client_wire::{
     has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
     read_head, response_framing, FramedStream, Framing,
 };
-use crate::backend::error::BackendError;
 use layerfs_history::error::{
     GcHolder, HistoryError, HolderKind, HolderState, Missing, MountHolders, MovedState, NameHolder,
     NameSource, NameTakenState, OpConflict,
@@ -53,7 +53,6 @@ pub(crate) enum DoError {
 }
 
 impl DoError {
-
     pub(crate) fn into_persistence(self) -> PersistenceError {
         match self {
             Self::Invalid(msg) => PersistenceError::Refused {
@@ -367,6 +366,11 @@ pub(crate) struct HttpReply {
     pub(crate) body: Vec<u8>,
 }
 
+pub(crate) enum SnapshotItem<'a> {
+    Binary(&'a mut dyn Read),
+    NdjsonLine(&'a str),
+}
+
 const COALESCE_BODY_LIMIT: usize = 16 * 1024;
 
 /// Keep-alive HTTP/1.1 + TLS client for one Cloudflare DO Store.
@@ -537,22 +541,23 @@ impl DoClient {
             req_buf.extend_from_slice(payload);
         }
 
-        let uncertain = |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
+        let uncertain =
+            |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
         conn.write_all(&req_buf)
             .map_err(|e| uncertain(format!("send head: {e}")))?;
         if !coalesce && !payload.is_empty() {
             conn.write_all(payload)
                 .map_err(|e| uncertain(format!("send body: {e}")))?;
         }
-        conn.flush()
-            .map_err(|e| uncertain(format!("flush: {e}")))?;
+        conn.flush().map_err(|e| uncertain(format!("flush: {e}")))?;
 
         let mut reader = BufReader::with_capacity(IO_BUF_SIZE, &mut conn);
         let (version, status, headers) = read_head(&mut reader).map_err(uncertain)?;
         let framing = response_framing(method, status, &headers).map_err(uncertain)?;
         let until_close = matches!(framing, Framing::Close);
         let mut resp_body = Vec::new();
-        read_body_into(&mut reader, framing, &mut resp_body, SMALL_BODY_LIMIT).map_err(uncertain)?;
+        read_body_into(&mut reader, framing, &mut resp_body, SMALL_BODY_LIMIT)
+            .map_err(uncertain)?;
         let reusable = is_reusable(version, until_close, &reader, &headers);
         drop(reader);
         if reusable {
@@ -572,7 +577,11 @@ impl DoClient {
         body: Option<&JsonValue>,
     ) -> Result<(u16, BTreeMap<String, String>, JsonValue), DoError> {
         let encoded = body.map(|b| b.to_json_string());
-        let reply = self.send_raw(method, v1_path_and_query, encoded.as_deref().map(str::as_bytes))?;
+        let reply = self.send_raw(
+            method,
+            v1_path_and_query,
+            encoded.as_deref().map(str::as_bytes),
+        )?;
         let text = std::str::from_utf8(&reply.body).map_err(|_| {
             DoError::Unknown(format!("{method} {v1_path_and_query}: non-UTF-8 reply"))
         })?;
@@ -619,17 +628,46 @@ impl DoClient {
             Some(s) => format!("/v1/snapshot?seq={s}"),
             None => "/v1/snapshot".to_owned(),
         };
+        self.stream_snapshot_path(&path, |item| match item {
+            SnapshotItem::Binary(_) => Err(DoError::Local(
+                "unexpected binary snapshot on ndjson request".to_owned(),
+            )),
+            SnapshotItem::NdjsonLine(line) => {
+                on_line(line).map_err(|e| DoError::Local(format!("{e:?}")))
+            }
+        })
+    }
+
+    /// Requests compact binary snapshot (`?format=bin`) and dispatches either
+    /// binary stream (`application/vnd.layerfs.snapshot`) or NDJSON lines
+    /// (`application/x-ndjson`) in a single RTT.
+    pub(crate) fn stream_snapshot_auto(
+        &self,
+        seq: Option<u64>,
+        on_item: impl FnMut(SnapshotItem<'_>) -> Result<(), DoError>,
+    ) -> Result<(), DoError> {
+        let path = match seq {
+            Some(s) => format!("/v1/snapshot?seq={s}&format=bin"),
+            None => "/v1/snapshot?format=bin".to_owned(),
+        };
+        self.stream_snapshot_path(&path, on_item)
+    }
+
+    fn stream_snapshot_path(
+        &self,
+        path: &str,
+        mut on_item: impl FnMut(SnapshotItem<'_>) -> Result<(), DoError>,
+    ) -> Result<(), DoError> {
         let mut conn = match self.kept.take() {
             Some(c) => c,
             None => self.connect()?,
         };
         self.round_trips.fetch_add(1, Ordering::Relaxed);
-        let head = self.write_head_buf("GET", &path, false, 0, 0);
+        let head = self.write_head_buf("GET", path, false, 0, 0);
         let uncertain = |why: String| DoError::Unknown(format!("GET {path}: {why}"));
         conn.write_all(&head)
             .map_err(|e| uncertain(format!("send: {e}")))?;
-        conn.flush()
-            .map_err(|e| uncertain(format!("flush: {e}")))?;
+        conn.flush().map_err(|e| uncertain(format!("flush: {e}")))?;
 
         let mut reader = BufReader::with_capacity(IO_BUF_SIZE, &mut conn);
         let (version, status, headers) = read_head(&mut reader).map_err(uncertain)?;
@@ -651,7 +689,11 @@ impl DoClient {
             return Err(http_error_from_json(status, json));
         }
 
-        let mut line_reader = BufReader::with_capacity(
+        let is_bin = headers.get("content-type").is_some_and(|ct| {
+            ct.to_ascii_lowercase()
+                .starts_with("application/vnd.layerfs.snapshot")
+        });
+        let mut framed = BufReader::with_capacity(
             IO_BUF_SIZE,
             FramedStream {
                 reader: &mut reader,
@@ -660,21 +702,25 @@ impl DoClient {
                 done: false,
             },
         );
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = line_reader
-                .read_line(&mut line)
-                .map_err(|e| uncertain(format!("snapshot stream: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                on_line(trimmed).map_err(|e| DoError::Local(format!("{e:?}")))?;
+        if is_bin {
+            on_item(SnapshotItem::Binary(&mut framed))?;
+        } else {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = framed
+                    .read_line(&mut line)
+                    .map_err(|e| uncertain(format!("snapshot stream: {e}")))?;
+                if n == 0 {
+                    break;
+                }
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    on_item(SnapshotItem::NdjsonLine(trimmed))?;
+                }
             }
         }
-        let inner = line_reader.into_inner();
+        let inner = framed.into_inner();
         let fully_consumed = inner.done;
         let reusable = fully_consumed && is_reusable(version, until_close, &reader, &headers);
         drop(reader);
@@ -720,11 +766,7 @@ pub(crate) fn parse_change_entries(val: &JsonValue) -> Result<Vec<ChangeEntry>, 
             .get("payload")
             .cloned()
             .ok_or_else(|| DoError::Unknown("change entry missing payload".to_owned()))?;
-        out.push(ChangeEntry {
-            seq,
-            kind,
-            payload,
-        });
+        out.push(ChangeEntry { seq, kind, payload });
     }
     Ok(out)
 }

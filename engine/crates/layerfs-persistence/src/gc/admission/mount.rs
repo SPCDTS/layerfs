@@ -314,6 +314,8 @@ pub(crate) fn register_separately(
             }
             result
         }
-        Engine::Cloudflare(session) => crate::backend::cloudflare::gc_ops::gc_register(session, intent),
+        Engine::Cloudflare(session) => {
+            crate::backend::cloudflare::gc_ops::gc_register(session, intent)
+        }
     }
 }

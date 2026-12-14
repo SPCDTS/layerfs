@@ -40,6 +40,7 @@ enum UploadSource<'a> {
 }
 
 impl UploadSource<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn send_part(
         &mut self,
         client: &S3Client,
@@ -163,9 +164,8 @@ fn upload_source(
             check_stop(observer)?;
             let length = size.min(total_length - offset);
             let number = etags.len() as u64 + 1;
-            etags.push(source.send_part(
-                client, object, &upload, number, offset, length, observer,
-            )?);
+            etags
+                .push(source.send_part(client, object, &upload, number, offset, length, observer)?);
             offset += length;
         }
         check_stop(observer)?;

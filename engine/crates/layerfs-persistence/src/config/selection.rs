@@ -8,6 +8,7 @@ use std::path::Path;
 /// The one Store selection: a SQLite Store file (the spec's `SqliteSelection`
 /// is the existing `PersistenceConfig`) or a PostgreSQL schema (#506).
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum StoreSelection {
     /// A SQLite Store file, described by its complete config.
     Sqlite(PersistenceConfig),

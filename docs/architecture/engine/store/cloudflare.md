@@ -17,13 +17,16 @@ CloudflareSelection --open--> CloudflareHandles
    |                              |
    +-- DoClient (HTTP/1.1+TLS) ---+---> Durable Object (/stores/<key>/v1/...)
    |     POST /v1/open, /v1/init  |       * transactional history + pack index
-   |     GET  /v1/sync            |       * monotonic change_log & gzip snapshots
+   |     (cold_inline_sync)       |       * monotonic change_log
+   |     GET  /v1/sync            |       * .ndjson.gz + .lfsnap snapshots
    |     GET/POST /v1/snapshot    |       * mount leases + alarm-driven R2 GC
+   |       (?format=bin|ndjson)   |
    |     POST /v1/lane/{hold,pass}|
    |     POST /v1/commit/fused    |
    |                              |
-   +-- LocalCatalog (SQLite WAL) -+---> <cache_dir>/cloudflare/<hash>/catalog.sqlite
-   |                              |       * incremental /v1/sync & /v1/snapshot
+   +-- LocalCatalog (SQLite WAL) -+-> <cache>/cloudflare/<hash>/catalog.sqlite
+   |     * exclusive MEMORY/OFF   |       * LFSNAP01 binary + NDJSON fallback
+   |       staging -> atomic WAL  |       * /v1/sync & inline open sync
    |                              |
    +-- InFlightCoordinator -------+---> R2 Packs (<prefix>/packs/<pack_hex>)
    |     + PackAccessTracker      |       * singleflight + fg-priority gate
@@ -44,10 +47,10 @@ default, or `Legacy` rollback) and `enable_read_metrics: bool` for per-mount
 
 ## Key Invariants
 
-1. **Zero speculative retry on uncertain outcomes:** One HTTP/1.1 attempt per DO RPC and per R2 object operation; HTTP 5xx / truncated reply / timeout maps to `Uncertain` / `UnknownOutcome` (`attempt` idempotency keys guard `/v1/commit/fused`).
-2. **Local NVMe catalog & pack cache:** All read metadata queries (`locate`, `locate_chains`, `inode_values`, `signatures`, `branch`, `commit`) run locally against `catalog.sqlite` synchronized incrementally via `/v1/sync` (or full `/v1/snapshot` on cold start / compacted lag).
+1. **Zero speculative retry on uncertain outcomes:** One HTTP/1.1 attempt per DO RPC and per R2 object operation; HTTP 5xx / truncated reply / timeout maps to `Uncertain` / `UnknownOutcome` (`attempt` idempotency keys guard `/v1/commit/fused`). Network drops during binary snapshot streaming (including post-footer EOF probes) fail in one attempt without silent fallback; only binary format/integrity/identity mismatch or `400`/`404`/`501` falls back once to canonical NDJSON.
+2. **Local NVMe catalog & pack cache:** All read metadata queries (`locate`, `locate_chains`, `inode_values`, `signatures`, `branch`, `commit`) run locally against `catalog.sqlite` synchronized incrementally via `/v1/sync` (or cold-open `cold_inline_sync` / `/v1/snapshot?format=bin` `LFSNAP01` streaming). Cold rehydration writes a private staging DB (`journal_mode=MEMORY`, `synchronous=OFF`, `locking_mode=EXCLUSIVE`, `foreign_keys=OFF`) with deferred index/trigger creation, runs `PRAGMA foreign_key_check`, seals into Normal/WAL before atomic rename, and opens WAL/reader connections with `busy_timeout=0`.
 3. **Kernel guard & ext4 placement:** `StoreService::open_cloudflare`, `open_cloudflare_read_only`, and daemon startup check `kernel_guard::check(&cache_dir.join("catalog.sqlite"))` so `catalog.sqlite` always resides on a private `0700` WAL-safe local filesystem (`ext4`/`xfs`/`btrfs` on Linux, `apfs`/`hfs` on macOS — never `tmpfs`).
 4. **Scoped open options & reader derivation:** `CloudflareOpenOptions::metadata_only` (`open_cloudflare_metadata_write`) skips registering/heartbeating a GC mount lease and R2 prefetch for short-lived metadata mutations (`branch.fork`, `branch.remove`, `branch.publish`, `project.hide_path`), whereas `project.init` opens writable with `prefetch_max_packs = 0` while retaining a mount lease. `CloudflareHandles::open_read_only_from_open_json` (used by `store.connect`) and `CloudflareHandles::derive_read_only` (used by `StoreService::open_cloudflare`) reuse a verified `/v1/open` payload or open write session without a redundant `/v1/open` RPC.
 5. **Atomic `fork_or_ensure`:** `/v1/history/op` `"fork"` accepts `ensure: true`; DO validates `source` (layer/commit/ancestry) and retired-branch constraints, returning `{ existing: true, snapshot }` without inserting a duplicate row (`ForkOutcome::Existing`) and syncing stale held catalogs when the remote branch advanced.
-6. **Mount leases & cold-start rehydration:** `LeaseHandle` heartbeats `/v1/lease/heartbeat` while mounted and releases on `close()` / drop (`CloudflareStorage::drop`). A cold container with an empty `<cache_dir>` reconnects and rehydrates from `/v1/snapshot` + `/v1/sync` automatically.
+6. **Mount leases & cold-start rehydration:** `LeaseHandle` heartbeats `/v1/lease/heartbeat` while mounted and releases on `close()` / drop (`CloudflareStorage::drop`). A cold container with an empty `<cache_dir>` reconnects and rehydrates from `/v1/snapshot?format=bin` (`.lfsnap`, BLAKE3- and binding-verified) or `/v1/snapshot` (`.ndjson.gz`) + `/v1/sync` automatically.
 7. **Cloudflare Containers (`HostProcess` / `--host`):** Non-root `agent` user mounts via `KernelRoute::FuseUser` (`Mounting::User` -> setuid `fusermount3`) against `chmod 0666 /dev/fuse`.

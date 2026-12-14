@@ -76,6 +76,7 @@ impl std::fmt::Debug for CloudflareStorage {
 }
 
 impl CloudflareStorage {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         client: Arc<DoClient>,
         catalog: Arc<LocalCatalog>,
@@ -183,7 +184,8 @@ impl CloudflareStorage {
         self.catalog.sync(&self.client).map_err(Into::into)
     }
 
-    /// Cancels background prefetch, aborts in-flight read waiters, and releases the active DO mount lease.
+    /// Cancels background prefetch, aborts in-flight read waiters, releases the active DO mount lease,
+    /// and closes local catalog SQLite handles.
     pub fn close(&self) {
         if !self.is_derived_reader {
             self.coordinator.signal_close();
@@ -197,6 +199,9 @@ impl CloudflareStorage {
             if let Some(mut handle) = guard.take() {
                 handle.stop_and_release();
             }
+        }
+        if !self.is_derived_reader {
+            self.catalog.close_connections();
         }
     }
 
@@ -525,7 +530,7 @@ impl PackPersistence for CloudflareStorage {
                         [],
                         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
                     )
-                    .map_err(|e| rows::error(e))
+                    .map_err(rows::error)
                 })
                 .map_err(PersistenceError::from)?;
             return Ok(Reserved {
@@ -677,8 +682,7 @@ pub(crate) fn upload_packs_parallel(
             storage
                 .cache
                 .put_pack(pack.info().key.as_bytes(), pack.body());
-            let res = spawned.join().map_err(|_| PersistenceError::Uncertain)?;
-            res
+            spawned.join().map_err(|_| PersistenceError::Uncertain)?
         });
     }
     for chunk in packs.chunks(MAX_PARALLEL_R2) {

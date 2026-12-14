@@ -86,7 +86,10 @@ pub(super) fn response_framing(
     if method == "HEAD" || status == 204 || status == 304 {
         return Ok(Framing::None);
     }
-    match (headers.get("content-length"), headers.get("transfer-encoding")) {
+    match (
+        headers.get("content-length"),
+        headers.get("transfer-encoding"),
+    ) {
         (Some(len), None) => Ok(Framing::Length(
             len.parse::<u64>()
                 .map_err(|_| format!("bad content-length {len:?}"))?,
@@ -106,10 +109,9 @@ pub(super) fn is_reusable(
     version == "HTTP/1.1"
         && !until_close
         && reader.buffer().is_empty()
-        && !headers.get("connection").is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("close"))
-        })
+        && !headers
+            .get("connection")
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
 }
 
 pub(super) fn read_head(
@@ -237,7 +239,7 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                 let n = self.reader.read(&mut out[..want])?;
                 if n == 0 {
                     return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
+                        io::ErrorKind::ConnectionAborted,
                         "truncated content-length body",
                     ));
                 }
@@ -253,7 +255,7 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                     let mut line_buf = Vec::with_capacity(32);
                     let size = {
                         let line = read_http_line_into(self.reader, &mut rem, &mut line_buf)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
                         let size_hex = line.split(';').next().unwrap_or("");
                         u64::from_str_radix(size_hex.trim(), 16)
                             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size"))?
@@ -261,7 +263,7 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                     if size == 0 {
                         let mut rem = HEADER_LIMIT;
                         while !read_http_line_into(self.reader, &mut rem, &mut line_buf)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?
                             .is_empty()
                         {}
                         self.done = true;
@@ -273,14 +275,20 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                 let n = self.reader.read(&mut out[..want])?;
                 if n == 0 {
                     return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
+                        io::ErrorKind::ConnectionAborted,
                         "truncated chunk",
                     ));
                 }
                 self.chunk_left -= n as u64;
                 if self.chunk_left == 0 {
                     let mut crlf = [0u8; 2];
-                    self.reader.read_exact(&mut crlf)?;
+                    self.reader.read_exact(&mut crlf).map_err(|e| {
+                        if e.kind() == io::ErrorKind::UnexpectedEof {
+                            io::Error::new(io::ErrorKind::ConnectionAborted, "truncated chunk CRLF")
+                        } else {
+                            e
+                        }
+                    })?;
                     if crlf != *b"\r\n" {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
