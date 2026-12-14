@@ -330,11 +330,16 @@ impl Application {
                         layerfs_telemetry::timer::TimingNode::new(name, elapsed),
                     ));
                 }
+                let cloudflare = self
+                    .observed_store(|opened| opened.cloudflare_metrics())
+                    .flatten()
+                    .filter(|cf| cf.enabled)
+                    .map(|cf| crate::telemetry::cloudflare(&cf));
                 let telemetry = crate::telemetry::value(
                     reports,
                     &outcome,
                     diagnostic.as_ref(),
-                    [sql, delta, fuse],
+                    [sql, delta, fuse, cloudflare],
                 );
                 (outcome, None, Some(telemetry))
             }

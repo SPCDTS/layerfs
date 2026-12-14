@@ -90,10 +90,12 @@ impl Custody {
             return Err(Box::new(OverlayError::Invalid("kernel read window")));
         }
         let (mount, serial, handle) = self.target();
+        let visit_started = std::time::Instant::now();
         let visit = self
             .services
             .read_visit(mount, serial, handle, offset, length)
             .await;
+        crate::requests::phase::charge(crate::requests::phase::Phase::ReadVisit, visit_started);
         drop(guard);
         let visit = visit?;
         if visit.get().whole(link).is_some() {
@@ -112,7 +114,9 @@ impl Custody {
         // provider wait.
         let window = KernelWindow::clone(visit.get());
         drop(visit);
-        let base = if window.inherits(offset, link) {
+        let supply_started = std::time::Instant::now();
+        let inherited = window.inherits(offset, link);
+        let base = if inherited {
             // Provider reads never run on the loop that received the request.
             Some(self.services.base().await?)
         } else {
@@ -120,6 +124,12 @@ impl Custody {
         };
         let answer = window.finish_with_len(base.as_ref(), serial, offset, length, link);
         drop(base); // Return the actual reader before the reply.
+        if inherited {
+            crate::requests::phase::charge(
+                crate::requests::phase::Phase::ReadSupply,
+                supply_started,
+            );
+        }
         match answer {
             Ok(answer) => Ok(answer.map(|(data, logical_len)| KernelData {
                 bytes: Bytes::Owned(data),

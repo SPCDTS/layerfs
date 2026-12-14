@@ -142,16 +142,45 @@ impl CloudflareStorage {
     /// Enables or disables detailed bounded read/prefetch diagnostics.
     pub fn set_read_metrics_enabled(&self, enabled: bool) {
         self.metrics.set_enabled(enabled);
+        self.r2.set_metrics_enabled(enabled);
+        self.cache.set_metrics_enabled(enabled);
     }
 
-    /// Returns a snapshot of bounded read/prefetch diagnostics.
+    /// Returns whether read diagnostics collection is currently enabled.
+    pub fn read_metrics_enabled(&self) -> bool {
+        self.metrics.is_enabled()
+    }
+
+    /// Returns a snapshot of bounded read/prefetch/cache/S3 diagnostics.
     pub fn read_metrics(&self) -> CloudflareReadMetrics {
-        self.metrics.snapshot()
+        self.metrics
+            .snapshot_with(self.cache.metrics_snapshot(), self.r2.metrics_snapshot())
     }
 
-    /// Resets bounded read/prefetch diagnostic counters.
+    /// Resets bounded read/prefetch/cache/S3 diagnostic counters.
     pub fn reset_read_metrics(&self) {
         self.metrics.reset();
+        self.cache.reset_metrics();
+        self.r2.reset_metrics();
+    }
+
+    /// Returns whether this handle is a derived read-only session sharing its owner's metrics.
+    pub fn is_derived_reader(&self) -> bool {
+        self.is_derived_reader
+    }
+
+    fn timed_catalog<T>(
+        &self,
+        op: impl FnOnce() -> Result<T, PersistenceError>,
+    ) -> Result<T, PersistenceError> {
+        self.local_reads.fetch_add(1, Ordering::Relaxed);
+        if !self.metrics.is_enabled() {
+            return op();
+        }
+        let started = std::time::Instant::now();
+        let res = op();
+        self.metrics.note_local_catalog_read(started.elapsed());
+        res
     }
 
     /// Merge build records over local temporary SQLite scratch; writable sessions only.
@@ -217,10 +246,11 @@ impl CloudflareStorage {
         &self,
         ids: &[i64],
     ) -> Result<Vec<(PackInfo, Vec<u8>)>, PersistenceError> {
-        self.local_reads.fetch_add(1, Ordering::Relaxed);
-        self.catalog
-            .with_read_tx(|tx| read_pack_rows_tx(tx, ids))
-            .map_err(Into::into)
+        self.timed_catalog(|| {
+            self.catalog
+                .with_read_tx(|tx| read_pack_rows_tx(tx, ids))
+                .map_err(Into::into)
+        })
     }
 
     pub(crate) fn fetch_whole_pack(
@@ -248,10 +278,11 @@ impl Drop for CloudflareStorage {
 
 impl PackPersistence for CloudflareStorage {
     fn policy(&self) -> Result<StoragePolicy, PersistenceError> {
-        self.local_reads.fetch_add(1, Ordering::Relaxed);
-        self.catalog
-            .with_read_tx(read_policy_tx)
-            .map_err(Into::into)
+        self.timed_catalog(|| {
+            self.catalog
+                .with_read_tx(read_policy_tx)
+                .map_err(Into::into)
+        })
     }
 
     fn locate(
@@ -263,10 +294,11 @@ impl PackPersistence for CloudflareStorage {
         if ids.len() > READ_OBJECT_LIMIT {
             return Err(PersistenceError::Malformed);
         }
-        self.local_reads.fetch_add(1, Ordering::Relaxed);
-        self.catalog
-            .with_read_tx(|tx| locate_tx(tx, ids, out))
-            .map_err(Into::into)
+        self.timed_catalog(|| {
+            self.catalog
+                .with_read_tx(|tx| locate_tx(tx, ids, out))
+                .map_err(Into::into)
+        })
     }
 
     fn locate_chains(
@@ -506,18 +538,20 @@ impl PackPersistence for CloudflareStorage {
         if ordinals.len() > READ_OBJECT_LIMIT {
             return Err(PersistenceError::Malformed);
         }
-        self.local_reads.fetch_add(1, Ordering::Relaxed);
-        self.catalog
-            .with_read_tx(|tx| inode_values_tx(tx, ordinals, out))
-            .map_err(Into::into)
+        self.timed_catalog(|| {
+            self.catalog
+                .with_read_tx(|tx| inode_values_tx(tx, ordinals, out))
+                .map_err(Into::into)
+        })
     }
 
     fn signatures(&self, out: &mut Vec<SignatureRow>) -> Result<(), PersistenceError> {
         out.clear();
-        self.local_reads.fetch_add(1, Ordering::Relaxed);
-        self.catalog
-            .with_read_tx(|tx| signatures_tx(tx, out))
-            .map_err(Into::into)
+        self.timed_catalog(|| {
+            self.catalog
+                .with_read_tx(|tx| signatures_tx(tx, out))
+                .map_err(Into::into)
+        })
     }
 
     fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError> {
@@ -632,29 +666,30 @@ impl CloudflareStorage {
         if roots.is_empty() {
             return Ok(());
         }
-        self.local_reads.fetch_add(1, Ordering::Relaxed);
-        let policy = self.policy()?;
-        self.catalog
-            .with_read_tx(|tx| {
-                locate_chains_tx(
-                    tx,
-                    &policy,
-                    &self.chain_packs,
-                    self.incarnation,
-                    roots,
-                    rows_out,
-                    chains,
-                    unpacked,
-                )
-                .map_err(|e| match e {
-                    PersistenceError::Missing => BackendError::Integrity,
-                    PersistenceError::Malformed => BackendError::Integrity,
-                    PersistenceError::Busy => BackendError::Busy,
-                    PersistenceError::Uncertain => BackendError::Unknown,
-                    _ => BackendError::Integrity,
+        self.timed_catalog(|| {
+            let policy = self.policy()?;
+            self.catalog
+                .with_read_tx(|tx| {
+                    locate_chains_tx(
+                        tx,
+                        &policy,
+                        &self.chain_packs,
+                        self.incarnation,
+                        roots,
+                        rows_out,
+                        chains,
+                        unpacked,
+                    )
+                    .map_err(|e| match e {
+                        PersistenceError::Missing => BackendError::Integrity,
+                        PersistenceError::Malformed => BackendError::Integrity,
+                        PersistenceError::Busy => BackendError::Busy,
+                        PersistenceError::Uncertain => BackendError::Unknown,
+                        _ => BackendError::Integrity,
+                    })
                 })
-            })
-            .map_err(Into::into)
+                .map_err(Into::into)
+        })
     }
 }
 
@@ -671,12 +706,18 @@ pub(crate) fn upload_packs_parallel(
         let body = pack.body().as_slice();
         let r2 = &storage.r2;
         let r2_ops = &storage.r2_ops;
+        let metrics = &storage.metrics;
         return std::thread::scope(|scope| {
             let spawned = std::thread::Builder::new()
                 .name("layerfs-cf-r2".to_owned())
                 .spawn_scoped(scope, move || {
                     r2_ops.fetch_add(1, Ordering::Relaxed);
-                    r2.put_bytes(&key, body).map_err(s3_to_persistence)
+                    let started = metrics.is_enabled().then(std::time::Instant::now);
+                    let res = r2.put_bytes(&key, body).map_err(s3_to_persistence);
+                    if let Some(t0) = started {
+                        metrics.note_fg_put(body.len() as u64, t0.elapsed(), res.is_err());
+                    }
+                    res
                 })
                 .map_err(|_| PersistenceError::BackendUnavailable)?;
             storage
@@ -695,11 +736,17 @@ pub(crate) fn upload_packs_parallel(
                 let r2 = &storage.r2;
                 let cache = &storage.cache;
                 let r2_ops = &storage.r2_ops;
+                let metrics = &storage.metrics;
                 let spawned = std::thread::Builder::new()
                     .name("layerfs-cf-r2".to_owned())
                     .spawn_scoped(scope, move || {
                         r2_ops.fetch_add(1, Ordering::Relaxed);
-                        r2.put_bytes(&key, body).map_err(s3_to_persistence)?;
+                        let started = metrics.is_enabled().then(std::time::Instant::now);
+                        let res = r2.put_bytes(&key, body).map_err(s3_to_persistence);
+                        if let Some(t0) = started {
+                            metrics.note_fg_put(body.len() as u64, t0.elapsed(), res.is_err());
+                        }
+                        res?;
                         cache.put_pack(&digest, body);
                         Ok::<(), PersistenceError>(())
                     })

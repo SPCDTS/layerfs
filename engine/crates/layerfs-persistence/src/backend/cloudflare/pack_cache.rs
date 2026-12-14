@@ -1,4 +1,5 @@
 //! Local NVMe/disk pack cache at `<cache_dir>/cloudflare/<store_hash>/packs/<digest[0..2]>/<digest>.pack`.
+use super::pack_attribution::{PackCacheMetricsSnapshot, PackCacheStats, PackOrigin};
 use layerfs_storage::port::{PackRange, PersistenceError};
 use nix::sys::statvfs::statvfs;
 use sha2::{Digest, Sha256};
@@ -275,7 +276,7 @@ impl CacheIndex {
         }
     }
 
-    fn pop_evictable(&mut self) -> Option<[u8; 32]> {
+    fn pop_evictable(&mut self) -> Option<([u8; 32], u64)> {
         let mut cursor = self.head;
         while let Some(slot) = cursor {
             let Some(node) = self.slots[slot].as_ref() else {
@@ -284,8 +285,9 @@ impl CacheIndex {
             let digest = node.digest;
             let next = node.next;
             if !self.pinned.contains_key(&digest) {
+                let size = self.entries.get(&digest).map_or(0, |e| e.size);
                 self.remove_entry(&digest);
-                return Some(digest);
+                return Some((digest, size));
             }
             cursor = next;
         }
@@ -298,6 +300,7 @@ pub(crate) struct PackCache {
     packs_dir: PathBuf,
     configured_max_bytes: u64,
     index: Mutex<CacheIndex>,
+    stats: PackCacheStats,
 }
 
 impl PackCache {
@@ -305,15 +308,53 @@ impl PackCache {
         store_dir: &Path,
         configured_max_bytes: u64,
     ) -> Result<Self, PersistenceError> {
+        Self::open_with_metrics(store_dir, configured_max_bytes, false)
+    }
+
+    pub(crate) fn open_with_metrics(
+        store_dir: &Path,
+        configured_max_bytes: u64,
+        metrics_enabled: bool,
+    ) -> Result<Self, PersistenceError> {
         let packs_dir = store_dir.join("packs");
         fs::create_dir_all(&packs_dir).map_err(|_| PersistenceError::BackendUnavailable)?;
         let cache = Self {
             packs_dir,
             configured_max_bytes,
             index: Mutex::new(CacheIndex::new()),
+            stats: PackCacheStats::new(metrics_enabled),
         };
         cache.scan_existing();
         Ok(cache)
+    }
+
+    pub(crate) fn set_metrics_enabled(&self, enabled: bool) {
+        self.stats.set_enabled(enabled);
+    }
+
+    pub(crate) fn reset_metrics(&self) {
+        self.stats.reset();
+    }
+
+    pub(crate) fn metrics_snapshot(&self) -> PackCacheMetricsSnapshot {
+        if !self.stats.enabled() {
+            return PackCacheMetricsSnapshot::default();
+        }
+        let (resident_bytes, resident_packs) = self
+            .index
+            .lock()
+            .map_or((0, 0), |i| (i.total_bytes, i.entries.len() as u64));
+        self.stats.snapshot(resident_bytes, resident_packs)
+    }
+
+    pub(crate) fn mark_fg_read_range(
+        &self,
+        digest: &[u8; 32],
+        pack_len: usize,
+        offset: usize,
+        len: usize,
+    ) {
+        self.stats.record_handle_read(digest, pack_len, offset, len);
     }
 
     fn pack_path(&self, digest: &[u8; 32]) -> PathBuf {
@@ -369,9 +410,13 @@ impl PackCache {
         }
         found.sort_by_key(|(m, _, _)| *m);
         if let Ok(mut idx) = self.index.lock() {
-            for (_, digest, size) in found {
-                idx.record_insert(digest, size);
+            for (_, digest, size) in &found {
+                idx.record_insert(*digest, *size);
             }
+        }
+        for (_, digest, size) in found {
+            self.stats
+                .record_insert(digest, PackOrigin::PreExisting, size);
         }
     }
 
@@ -440,6 +485,7 @@ impl PackCache {
                 }
                 idx.remove_entry(digest);
                 drop(idx);
+                self.stats.record_removal(digest);
                 let _ = fs::remove_file(self.pack_path(digest));
                 return None;
             }
@@ -452,6 +498,7 @@ impl PackCache {
                 if let Ok(mut idx) = self.index.lock() {
                     idx.remove_entry(digest);
                 }
+                self.stats.record_removal(digest);
                 return None;
             }
             Err(_) => return None,
@@ -467,6 +514,7 @@ impl PackCache {
             if let Ok(mut idx) = self.index.lock() {
                 idx.remove_entry(digest);
             }
+            self.stats.record_removal(digest);
             return None;
         }
         let cached = Arc::new(CachedFile {
@@ -486,7 +534,13 @@ impl PackCache {
         digest: &[u8; 32],
         expected_pack_len: usize,
     ) -> Result<Option<Arc<CachedFile>>, PersistenceError> {
-        Ok(self.get_cached_file(digest, None, Some(expected_pack_len)))
+        let found = self.get_cached_file(digest, None, Some(expected_pack_len));
+        if found.is_some() {
+            self.stats.record_handle_hit();
+        } else {
+            self.stats.record_handle_miss();
+        }
+        Ok(found)
     }
 
     pub(crate) fn get_whole(
@@ -495,13 +549,16 @@ impl PackCache {
         expected_len: usize,
     ) -> Result<Option<Vec<u8>>, PersistenceError> {
         let Some(cached) = self.get_cached_file(digest, None, Some(expected_len)) else {
+            self.stats.record_whole_miss();
             return Ok(None);
         };
         let mut buf = vec![0u8; expected_len];
         if cached.read_exact_at(&mut buf, 0).is_err() {
             self.invalidate_open_fd(digest);
+            self.stats.record_whole_miss();
             return Ok(None);
         }
+        self.stats.record_whole_hit(digest, expected_len);
         Ok(Some(buf))
     }
 
@@ -516,13 +573,17 @@ impl PackCache {
             return Err(PersistenceError::Malformed);
         };
         let Some(cached) = self.get_cached_file(digest, Some(end), None) else {
+            self.stats.record_range_miss();
             return Ok(None);
         };
         let mut buf = vec![0u8; len];
         if cached.read_exact_at(&mut buf, offset as u64).is_err() {
             self.invalidate_open_fd(digest);
+            self.stats.record_range_miss();
             return Ok(None);
         }
+        self.stats
+            .record_range_hit(digest, expected_pack_len, offset, len);
         Ok(Some(buf))
     }
 
@@ -542,17 +603,23 @@ impl PackCache {
             max_end = max_end.max(end);
         }
         let Some(cached) = self.get_cached_file(digest, Some(max_end), None) else {
+            self.stats.record_range_miss();
             return Ok(None);
         };
         let mut out = Vec::with_capacity(ranges.len());
+        let mut spans = Vec::with_capacity(ranges.len());
         for r in ranges {
             let mut buf = vec![0u8; r.length];
             if cached.read_exact_at(&mut buf, r.offset as u64).is_err() {
                 self.invalidate_open_fd(digest);
+                self.stats.record_range_miss();
                 return Ok(None);
             }
+            spans.push((r.offset, r.length));
             out.push(buf);
         }
+        self.stats
+            .record_ranges_hit(digest, expected_pack_len, &spans);
         Ok(Some(out))
     }
 
@@ -581,6 +648,8 @@ impl PackCache {
         }
 
         let mut to_unlink: Vec<PathBuf> = Vec::new();
+        let mut evicted_stats: Vec<([u8; 32], u64)> = Vec::new();
+        let mut stale_removed = false;
         {
             let Ok(mut idx) = self.index.lock() else {
                 return PrepareSlot::SkippedBudget;
@@ -588,18 +657,26 @@ impl PackCache {
             if already_indexed {
                 // External unlink detected outside lock; drop stale metadata/FD.
                 idx.remove_entry(digest);
+                stale_removed = true;
             }
             if idx.total_bytes.saturating_add(len) > high_water {
                 let target = low_water.saturating_sub(len);
                 while idx.total_bytes > target {
-                    let Some(candidate) = idx.pop_evictable() else {
+                    let Some((candidate, evicted_len)) = idx.pop_evictable() else {
                         break;
                     };
+                    evicted_stats.push((candidate, evicted_len));
                     to_unlink.push(self.pack_path(&candidate));
                 }
             }
             if idx.total_bytes.saturating_add(len) > budget {
                 drop(idx);
+                if stale_removed {
+                    self.stats.record_removal(digest);
+                }
+                for (d, sz) in evicted_stats {
+                    self.stats.record_eviction(&d, sz);
+                }
                 for path in to_unlink {
                     let _ = fs::remove_file(path);
                 }
@@ -607,6 +684,12 @@ impl PackCache {
             }
         }
 
+        if stale_removed {
+            self.stats.record_removal(digest);
+        }
+        for (d, sz) in evicted_stats {
+            self.stats.record_eviction(&d, sz);
+        }
         for path in to_unlink {
             let _ = fs::remove_file(path);
         }
@@ -633,7 +716,10 @@ impl PackCache {
         let (temp, dest) = match self.prepare_write_slot(digest, bytes.len() as u64) {
             PrepareSlot::Ready(t, d) => (t, d),
             PrepareSlot::AlreadyCached => return true,
-            PrepareSlot::SkippedBudget => return false,
+            PrepareSlot::SkippedBudget => {
+                self.stats.record_put_skipped();
+                return false;
+            }
         };
         let Ok(mut f) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
             return false;
@@ -652,6 +738,8 @@ impl PackCache {
             idx.remove_open_fd(digest);
             idx.record_insert(*digest, bytes.len() as u64);
         }
+        self.stats
+            .record_insert(*digest, PackOrigin::Foreground, bytes.len() as u64);
         true
     }
 
@@ -670,7 +758,10 @@ impl PackCache {
         let (temp, dest) = match self.prepare_write_slot(digest, expected_len as u64) {
             PrepareSlot::Ready(t, d) => (t, d),
             PrepareSlot::AlreadyCached => return Ok(StreamPutOutcome::AlreadyCached),
-            PrepareSlot::SkippedBudget => return Ok(StreamPutOutcome::SkippedBudget),
+            PrepareSlot::SkippedBudget => {
+                self.stats.record_put_skipped();
+                return Ok(StreamPutOutcome::SkippedBudget);
+            }
         };
         let Ok(file) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
             return Ok(StreamPutOutcome::IoFailed);
@@ -716,6 +807,13 @@ impl PackCache {
             idx.remove_open_fd(digest);
             idx.record_insert_with_origin(*digest, expected_len as u64, prefetched);
         }
+        let origin = if prefetched {
+            PackOrigin::Prefetched
+        } else {
+            PackOrigin::Foreground
+        };
+        self.stats
+            .record_insert(*digest, origin, expected_len as u64);
         Ok(StreamPutOutcome::Admitted)
     }
 

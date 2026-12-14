@@ -41,7 +41,7 @@ pub(crate) enum Body<'a> {
 }
 
 impl Body<'_> {
-    fn length(&self) -> u64 {
+    pub(crate) fn length(&self) -> u64 {
         match self {
             Self::Empty => 0,
             Self::Bytes(bytes) => bytes.len() as u64,

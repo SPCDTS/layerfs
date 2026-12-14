@@ -1,6 +1,7 @@
 //! Per-mount opcode and disposal counts; one frame can carry several units.
+use layerfs_vfs::histogram::{AtomicLatencyHistogram, LatencySnapshot};
 use layerfs_vfs::requests::phase::{Phases, PHASES};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -110,6 +111,49 @@ pub enum Disposal {
 }
 const DISPOSALS: usize = Disposal::Terminal as usize + 1;
 
+/// Read-path FUSE opcodes carrying bounded latency histograms when diagnostics are on.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum ReadOpKind {
+    Lookup = 0,
+    Getattr = 1,
+    Open = 2,
+    Read = 3,
+}
+pub const READ_OP_KINDS: usize = 4;
+impl ReadOpKind {
+    pub const NAMES: [&'static str; READ_OP_KINDS] = ["lookup", "getattr", "open", "read"];
+    pub const fn from_opcode(opcode: Opcode) -> Option<Self> {
+        match opcode {
+            Opcode::Lookup => Some(Self::Lookup),
+            Opcode::Getattr => Some(Self::Getattr),
+            Opcode::Open => Some(Self::Open),
+            Opcode::Read => Some(Self::Read),
+            _ => None,
+        }
+    }
+}
+
+/// Bounded latency distributions and byte/error counts for FUSE read opcodes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FuseReadMetrics {
+    pub latencies: [LatencySnapshot; READ_OP_KINDS],
+    pub errors: [u64; READ_OP_KINDS],
+    pub read_requested_bytes: u64,
+    pub read_returned_bytes: u64,
+}
+
+pub fn env_metrics_enabled() -> bool {
+    std::env::var("LAYERFS_CLOUDFLARE_METRICS")
+        .ok()
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
 pub struct Accounting {
     opcodes: [AtomicU64; OPCODES],
     disposals: [AtomicU64; DISPOSALS],
@@ -121,6 +165,11 @@ pub struct Accounting {
     served_ns: AtomicU64,
     nanos: [AtomicU64; OPCODES],
     phases: Arc<Phases>,
+    metrics_enabled: AtomicBool,
+    read_latencies: [AtomicLatencyHistogram; READ_OP_KINDS],
+    read_errors: [AtomicU64; READ_OP_KINDS],
+    read_requested_bytes: AtomicU64,
+    read_returned_bytes: AtomicU64,
 }
 /// Monotonic counters copied without a lock; fields are individually exact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,6 +204,8 @@ pub struct OpcodeWork {
     /// Count and nanoseconds of each [`Phase`] inside the callbacks.
     pub phase_counts: [u64; PHASES],
     pub phase_nanos: [u64; PHASES],
+    /// Bounded latency distributions and read byte counts when diagnostics are enabled.
+    pub read_metrics: Option<FuseReadMetrics>,
 }
 impl OpcodeWork {
     pub fn count(&self, opcode: Opcode) -> u64 {
@@ -166,18 +217,7 @@ impl OpcodeWork {
 }
 impl Default for Accounting {
     fn default() -> Self {
-        Self {
-            opcodes: std::array::from_fn(|_| AtomicU64::new(0)),
-            disposals: std::array::from_fn(|_| AtomicU64::new(0)),
-            forget_units: AtomicU64::new(0),
-            store_units: AtomicU64::new(0),
-            largest_read: AtomicU64::new(0),
-            largest_write: AtomicU64::new(0),
-            lookup_missing: AtomicU64::new(0),
-            served_ns: AtomicU64::new(0),
-            nanos: std::array::from_fn(|_| AtomicU64::new(0)),
-            phases: Arc::new(Phases::default()),
-        }
+        Self::with_metrics_enabled(env_metrics_enabled())
     }
 }
 
@@ -193,10 +233,40 @@ impl Drop for Timed {
     fn drop(&mut self) {
         let elapsed = u64::try_from(self.started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.accounting.nanos[self.opcode as usize].fetch_add(elapsed, Ordering::Relaxed);
+        if self.accounting.metrics_enabled() {
+            if let Some(kind) = ReadOpKind::from_opcode(self.opcode) {
+                self.accounting.read_latencies[kind as usize].record_ns(elapsed);
+            }
+        }
         layerfs_vfs::requests::phase::restore(self.previous.take());
     }
 }
 impl Accounting {
+    pub fn with_metrics_enabled(enabled: bool) -> Self {
+        Self {
+            opcodes: std::array::from_fn(|_| AtomicU64::new(0)),
+            disposals: std::array::from_fn(|_| AtomicU64::new(0)),
+            forget_units: AtomicU64::new(0),
+            store_units: AtomicU64::new(0),
+            largest_read: AtomicU64::new(0),
+            largest_write: AtomicU64::new(0),
+            lookup_missing: AtomicU64::new(0),
+            served_ns: AtomicU64::new(0),
+            nanos: std::array::from_fn(|_| AtomicU64::new(0)),
+            phases: Arc::new(Phases::default()),
+            metrics_enabled: AtomicBool::new(enabled),
+            read_latencies: std::array::from_fn(|_| AtomicLatencyHistogram::new()),
+            read_errors: std::array::from_fn(|_| AtomicU64::new(0)),
+            read_requested_bytes: AtomicU64::new(0),
+            read_returned_bytes: AtomicU64::new(0),
+        }
+    }
+    pub fn metrics_enabled(&self) -> bool {
+        self.metrics_enabled.load(Ordering::Relaxed)
+    }
+    pub fn set_metrics_enabled(&self, enabled: bool) {
+        self.metrics_enabled.store(enabled, Ordering::Relaxed);
+    }
     pub(super) fn opcode(&self, opcode: Opcode) {
         self.opcodes[opcode as usize].fetch_add(1, Ordering::Relaxed);
     }
@@ -223,6 +293,25 @@ impl Accounting {
         self.largest_read
             .fetch_max(u64::from(size), Ordering::Relaxed);
     }
+    pub(super) fn read_requested(&self, size: u32) {
+        if self.metrics_enabled() {
+            self.read_requested_bytes
+                .fetch_add(u64::from(size), Ordering::Relaxed);
+        }
+    }
+    pub(super) fn read_returned(&self, bytes: usize) {
+        if self.metrics_enabled() {
+            self.read_returned_bytes
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+    }
+    pub(super) fn read_error(&self, opcode: Opcode) {
+        if self.metrics_enabled() {
+            if let Some(kind) = ReadOpKind::from_opcode(opcode) {
+                self.read_errors[kind as usize].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     pub(super) fn write_size(&self, length: usize) {
         self.largest_write
             .fetch_max(length as u64, Ordering::Relaxed);
@@ -238,6 +327,12 @@ impl Accounting {
     }
     pub fn observe(&self) -> OpcodeWork {
         let disposal = |value: Disposal| self.disposals[value as usize].load(Ordering::Relaxed);
+        let read_metrics = self.metrics_enabled().then(|| FuseReadMetrics {
+            latencies: std::array::from_fn(|index| self.read_latencies[index].snapshot()),
+            errors: std::array::from_fn(|index| self.read_errors[index].load(Ordering::Relaxed)),
+            read_requested_bytes: self.read_requested_bytes.load(Ordering::Relaxed),
+            read_returned_bytes: self.read_returned_bytes.load(Ordering::Relaxed),
+        });
         OpcodeWork {
             opcodes: std::array::from_fn(|index| self.opcodes[index].load(Ordering::Relaxed)),
             served: disposal(Disposal::Served),
@@ -253,6 +348,7 @@ impl Accounting {
             nanos: std::array::from_fn(|index| self.nanos[index].load(Ordering::Relaxed)),
             phase_counts: self.phases.counts(),
             phase_nanos: self.phases.nanos(),
+            read_metrics,
         }
     }
 }

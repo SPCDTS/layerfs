@@ -86,13 +86,21 @@ impl Application {
         let mut state = self.state.lock();
         match result {
             Ok(installed) => {
-                state.startup.service = Some(super::serving::service(
+                let metrics_enabled = self
+                    .cloudflare_metrics_enabled
+                    .load(std::sync::atomic::Ordering::Acquire);
+                installed
+                    .opened
+                    .set_cloudflare_metrics_enabled(metrics_enabled);
+                let svc = super::serving::service(
                     installed.opened.store.clone(),
                     &self.owner,
                     self.kernel.as_ref(),
                     self.export.as_ref(),
                     l.serial_low_water,
-                ));
+                );
+                svc.set_read_metrics_enabled(metrics_enabled);
+                state.startup.service = Some(svc);
                 state.startup.installed = Some(installed);
                 state.startup.phase = DaemonPhase::ControlReady;
                 self.changed.notify_all();
@@ -110,13 +118,19 @@ impl Application {
                     && failure.opened.is_some();
                 if ready {
                     let opened = failure.opened.as_ref().expect("validated original Store");
-                    state.startup.service = Some(super::serving::service(
+                    let metrics_enabled = self
+                        .cloudflare_metrics_enabled
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    opened.set_cloudflare_metrics_enabled(metrics_enabled);
+                    let svc = super::serving::service(
                         opened.store.clone(),
                         &self.owner,
                         self.kernel.as_ref(),
                         self.export.as_ref(),
                         l.serial_low_water,
-                    ));
+                    );
+                    svc.set_read_metrics_enabled(metrics_enabled);
+                    state.startup.service = Some(svc);
                     state.startup.phase = DaemonPhase::ControlReady;
                 } else {
                     state.startup.phase = DaemonPhase::Retained;

@@ -78,3 +78,4 @@ pub use serials::{InodeSerials, SERIAL_REFILL};
 pub use view::{SourceView, ViewStat};
 
 pub use binding::Route;
+pub use layerfs_telemetry::histogram;

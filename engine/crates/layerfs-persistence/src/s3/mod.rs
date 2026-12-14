@@ -13,7 +13,7 @@ mod sign;
 pub mod time;
 mod types;
 
-pub use client::S3Client;
+pub use client::{S3Client, S3Metrics, S3MetricsSnapshot};
 pub use config::{S3Config, DEFAULT_MAX_KEPT};
 pub use deadline::within as diagnostic_within;
 pub use diagnostic::{DiagnosticObject, DIAGNOSTIC_PREFIX};

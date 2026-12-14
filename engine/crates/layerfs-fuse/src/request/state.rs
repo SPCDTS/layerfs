@@ -38,6 +38,7 @@ impl KernelFilesystem {
         services: Arc<dyn MountServices>,
         identity: Identity,
         writeback: bool,
+        read_metrics_enabled: bool,
     ) -> Result<Self, DispatchError> {
         if identity.root != queue.identity().root_serial() {
             return Err(DispatchError::Stale);
@@ -48,7 +49,7 @@ impl KernelFilesystem {
             services,
             identity,
             negotiation: Arc::new(OnceLock::new()),
-            accounting: Arc::new(Accounting::default()),
+            accounting: Arc::new(Accounting::with_metrics_enabled(read_metrics_enabled)),
             deferred: Deferred::default(),
             writeback,
             writeouts: Writeouts::default(),
@@ -72,7 +73,11 @@ impl KernelFilesystem {
         reply: ReadReply,
         bytes: usize,
     ) -> Option<(RequestOwner, ReadReply)> {
-        self.receive_reply(opcode, bytes, reply, ReadReply::error)
+        let received = self.receive_reply(opcode, bytes, reply, ReadReply::error);
+        if received.is_none() {
+            self.accounting.read_error(opcode);
+        }
+        received
     }
     /// Receiving never waits: a receive worker runs its request itself. A
     /// refusal makes exactly one error attempt on the still-borrowed reply.
@@ -112,6 +117,22 @@ impl KernelFilesystem {
         let started = Instant::now();
         let _ = permit.serve(future);
         self.accounting.served_ns(started.elapsed());
+    }
+    /// A received read unit decided on the loop before any request runs.
+    pub(super) fn read_serial(
+        &self,
+        opcode: Opcode,
+        inode: INodeNo,
+        reply: ReadReply,
+    ) -> Option<(u64, ReadReply)> {
+        match self.identity.serial(inode) {
+            Ok(serial) => Some((serial, reply)),
+            Err(errno) => {
+                self.accounting.read_error(opcode);
+                self.refused(reply, ReadReply::error, errno);
+                None
+            }
+        }
     }
     /// A received unit decided on the loop before any request runs.
     pub(super) fn serial<R>(
@@ -187,6 +208,9 @@ impl KernelFilesystem {
                 let services = match services.request(&fence) {
                     Ok(services) => services,
                     Err(error) => {
+                        if let Some(op) = reply.read_opcode() {
+                            accounting.read_error(op);
+                        }
                         let data = reply.data_input();
                         reply.error(Errno::EIO);
                         return failed(

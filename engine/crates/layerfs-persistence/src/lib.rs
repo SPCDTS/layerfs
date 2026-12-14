@@ -16,6 +16,7 @@ pub mod internals;
 pub mod s3;
 mod storage;
 pub mod upgrade;
+pub use backend::cloudflare::read_metrics::{cloudflare_metrics_env, PackCacheMetricsSnapshot};
 pub use backend::error::{outdated_store, upgradable_store};
 pub use backend::postgresql::compact::PostgresCompactError;
 pub use backend::postgresql::server::access::{

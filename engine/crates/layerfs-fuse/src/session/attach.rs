@@ -42,18 +42,23 @@ impl KernelSession {
                 },
             })
         };
-        let filesystem =
-            match KernelFilesystem::new(queue.clone(), services, identity, config.writeback) {
-                Ok(filesystem) => filesystem,
-                Err(error) => {
-                    return Err(unmounted(
-                        AttachPhase::Filesystem,
-                        io::Error::other(error),
-                        false,
-                        &queue,
-                    ))
-                }
-            };
+        let filesystem = match KernelFilesystem::new(
+            queue.clone(),
+            services,
+            identity,
+            config.writeback,
+            config.read_metrics_enabled,
+        ) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                return Err(unmounted(
+                    AttachPhase::Filesystem,
+                    io::Error::other(error),
+                    false,
+                    &queue,
+                ))
+            }
+        };
         if owned {
             if let Err(cause) = mount::create_directory(&config.directory) {
                 return Err(unmounted(AttachPhase::Directory, cause, false, &queue));

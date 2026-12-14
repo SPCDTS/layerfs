@@ -218,11 +218,19 @@ fn prefetch_one_pack(
 
     let key = format!("packs/{}", super::codec::hex_encode(&digest));
     let mut downloaded_bytes = 0u64;
+    let mut dl_elapsed = Duration::ZERO;
     let mut fetched = false;
     let res = cache.put_pack_streaming_origin(&digest, expected, true, |out| {
+        let _active_guard = (policy == CloudflareReadPolicy::Legacy)
+            .then(|| coordinator.track_uncoalesced_download(digest, true));
         fetched = true;
         metrics.record_download_fingerprint(&digest);
-        match r2.download_file_observed(&key, None, out, Some(observer)) {
+        let dl_started = metrics.is_enabled().then(std::time::Instant::now);
+        let res = r2.download_file_observed(&key, None, out, Some(observer));
+        if let Some(t0) = dl_started {
+            dl_elapsed = t0.elapsed();
+        }
+        match res {
             Ok(n) => {
                 downloaded_bytes = n;
                 Ok(n)
@@ -235,6 +243,7 @@ fn prefetch_one_pack(
     });
     if fetched {
         metrics.note_bg_prefetch_request(downloaded_bytes);
+        metrics.note_bg_prefetch_latency(dl_elapsed);
     }
     match res {
         Ok(StreamPutOutcome::Admitted) => {
