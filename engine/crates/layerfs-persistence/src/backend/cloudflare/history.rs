@@ -13,7 +13,7 @@ use layerfs_history::identity::{
     BranchId, CommitAttempt, CommitId, LayerId, LayerStackId,
 };
 use layerfs_history::records::{
-    AddLayerOutcome, AddLayerRequest, BindingHint, BranchMergeRequest, BranchSnapshot, CommitOutcome, CommitRecord, CommitRequest, ForkRequest, ForkSource, LayerStackRecord,
+    AddLayerOutcome, AddLayerRequest, BindingHint, BranchMergeRequest, BranchSnapshot, CommitOutcome, CommitRecord, CommitRequest, ForkOutcome, ForkRequest, ForkSource, LayerStackRecord,
     MergeHead, MergeSide, PathRemovalKind, PathRemovalOutcome, PathRemovalRequest, Reservation,
     ReserveRequest, StackInitialization,
 };
@@ -405,6 +405,21 @@ pub(crate) fn fork(
     session: &Arc<CloudflareSession>,
     request: &ForkRequest,
 ) -> HistoryResult<BranchSnapshot> {
+    fork_or_ensure(session, request, false).map(ForkOutcome::into_snapshot)
+}
+
+pub(crate) fn fork_or_ensure(
+    session: &Arc<CloudflareSession>,
+    request: &ForkRequest,
+    ensure: bool,
+) -> HistoryResult<ForkOutcome> {
+    if ensure {
+        if let Some(existing) = session.read_tx(|tx| branch::branch_snapshot(tx, request.branch))? {
+            if existing.branch.stack == request.stack && existing.branch.name == request.name {
+                return Ok(ForkOutcome::Existing(existing));
+            }
+        }
+    }
     let source = match request.source {
         ForkSource::Layer(layer) => JsonValue::object([
             ("kind", JsonValue::Str("layer".to_owned())),
@@ -416,18 +431,30 @@ pub(crate) fn fork(
             ("commit", JsonValue::Str(hex_encode(commit.as_slice()))),
         ]),
     };
-    session.post_history_op(
-        "fork",
-        vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
-            ("name", JsonValue::Str(request.name.as_str().to_owned())),
-            ("source", source),
-        ],
-    )?;
-    session
+    let mut fields = vec![
+        ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+        ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+        ("name", JsonValue::Str(request.name.as_str().to_owned())),
+        ("source", source),
+    ];
+    if ensure {
+        fields.push(("ensure", JsonValue::Bool(true)));
+    }
+    let result = session.post_history_op("fork", fields)?;
+    if ensure && result.get_bool("existing") == Some(true) {
+        if let Some(existing) = session.read_tx(|tx| branch::branch_snapshot(tx, request.branch))? {
+            return Ok(ForkOutcome::Existing(existing));
+        }
+        session.sync()?;
+        let existing = session
+            .read_tx(|tx| branch::branch_snapshot(tx, request.branch))?
+            .ok_or(HistoryError::Integrity("missing existing Branch"))?;
+        return Ok(ForkOutcome::Existing(existing));
+    }
+    let snapshot = session
         .read_tx(|tx| branch::branch_snapshot(tx, request.branch))?
-        .ok_or(HistoryError::Integrity("missing forked Branch"))
+        .ok_or(HistoryError::Integrity("missing forked Branch"))?;
+    Ok(ForkOutcome::Forked(snapshot))
 }
 
 pub(crate) fn remove_layerstack(

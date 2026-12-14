@@ -401,4 +401,155 @@ describe("LayerfsStoreDO auth, routing, init/open, publish & fused commit", () =
     // Verify bytesToHex sanity
     expect(bytesToHex(new Uint8Array([0x0a, 0xff]))).toBe("0aff");
   });
+
+  it("supports atomic fork ensure, concurrent first init, and strict conflict classification", async () => {
+    const storeKey = "store-fork-ensure";
+    await initStore(storeKey, makeHex(0x33, 16));
+
+    const stackId = makeTaggedHex(0x31, 1, 17);
+    const branchId = makeTaggedHex(0x11, 2, 17);
+    const otherBranchId = makeTaggedHex(0x11, 3, 17);
+    const retiredBranchId = makeTaggedHex(0x11, 4, 17);
+    const genesisRoot = makeIdHex(10);
+
+    const initStack = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "initialize_layerstack",
+        stack: stackId,
+        name: "proj-ensure",
+        scope: makeIdHex(20),
+        profile: makeIdHex(30),
+        genesis_root: genesisRoot,
+        logical: 0,
+      },
+    });
+    expect(initStack.status).toBe(200);
+    const baseLayerId = (initStack.json.result as { stack: { head_layer: string } }).stack
+      .head_layer;
+
+    // Concurrent first init with ensure=true: both succeed with consistent snapshot,
+    // exactly one creates (existing=false) and the other observes existing=true.
+    const [r1, r2] = await Promise.all([
+      apiRequest(storeKey, "/v1/history/op", {
+        body: {
+          op: "fork",
+          stack: stackId,
+          branch: branchId,
+          name: "main",
+          source: { kind: "layer", layer: baseLayerId },
+          ensure: true,
+        },
+      }),
+      apiRequest(storeKey, "/v1/history/op", {
+        body: {
+          op: "fork",
+          stack: stackId,
+          branch: branchId,
+          name: "main",
+          source: { kind: "layer", layer: baseLayerId },
+          ensure: true,
+        },
+      }),
+    ]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const res1 = r1.json.result as { existing: boolean; snapshot: { branch: { id: string } } };
+    const res2 = r2.json.result as { existing: boolean; snapshot: { branch: { id: string } } };
+    const existingFlags = [res1.existing, res2.existing].sort();
+    expect(existingFlags).toEqual([false, true]);
+    expect(res1.snapshot.branch.id).toBe(branchId);
+    expect(res2.snapshot.branch.id).toBe(branchId);
+    const seqAfterFirst = (r2.json.seq as number) || (r1.json.seq as number);
+
+    // Subsequent ensure call MUST NOT emit a new change_log seq or create anything.
+    const repeat = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "fork",
+        stack: stackId,
+        branch: branchId,
+        name: "main",
+        source: { kind: "layer", layer: baseLayerId },
+        ensure: true,
+      },
+    });
+    expect(repeat.status).toBe(200);
+    expect((repeat.json.result as { existing: boolean }).existing).toBe(true);
+    expect(repeat.json.seq).toBe(seqAfterFirst);
+
+    // Non-ensure fork MUST still refuse 409 name_taken.
+    const dupNoEnsure = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "fork",
+        stack: stackId,
+        branch: otherBranchId,
+        name: "main",
+        source: { kind: "layer", layer: baseLayerId },
+      },
+    });
+    expect(dupNoEnsure.status).toBe(409);
+
+    // Mismatched branch_id with ensure=true MUST refuse 409 integrity (never misclassified as existing).
+    const mismatchId = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "fork",
+        stack: stackId,
+        branch: otherBranchId,
+        name: "main",
+        source: { kind: "layer", layer: baseLayerId },
+        ensure: true,
+      },
+    });
+    expect(mismatchId.status).toBe(409);
+    expect((mismatchId.json.error as { code: string }).code).toBe("integrity");
+
+    // Bad source with ensure=true MUST refuse 404 (never misclassified as existing).
+    const badSource = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "fork",
+        stack: stackId,
+        branch: branchId,
+        name: "main",
+        source: { kind: "layer", layer: makeTaggedHex(0x99, 0, 33) },
+        ensure: true,
+      },
+    });
+    expect(badSource.status).toBe(404);
+
+    // Create and retire a branch, then fork --ensure on the retired name:
+    // MUST refuse 409 name_taken with state: "retired" (never resurrected or returned existing).
+    const forkRetired = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "fork",
+        stack: stackId,
+        branch: retiredBranchId,
+        name: "ephemeral",
+        source: { kind: "layer", layer: baseLayerId },
+        ensure: true,
+      },
+    });
+    expect(forkRetired.status).toBe(200);
+    const retire = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "mark_branch_removed",
+        branch: retiredBranchId,
+        removed_ms: Date.now(),
+      },
+    });
+    expect(retire.status).toBe(200);
+
+    const ensureRetired = await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "fork",
+        stack: stackId,
+        branch: retiredBranchId,
+        name: "ephemeral",
+        source: { kind: "layer", layer: baseLayerId },
+        ensure: true,
+      },
+    });
+    expect(ensureRetired.status).toBe(409);
+    const retiredErr = ensureRetired.json.error as { code: string; state?: string };
+    expect(retiredErr.code).toBe("name_taken");
+    expect(retiredErr.state).toBe("retired");
+  });
 });

@@ -233,7 +233,7 @@ fn reach_check_cloudflare(
 ) -> Result<()> {
     let mut bounded = selection.clone();
     bounded.cache_dir = layerfs_store::backend::cloudflare::open::cache_dir(Some(home))?;
-    layerfs_store::backend::cloudflare::check::check(record, &bounded)
+    layerfs_store::backend::cloudflare::check::check_cached(record, &bounded)
         .map(|_| ())
         .map_err(|refusal| {
             let name = record.name();

@@ -324,6 +324,7 @@ fn branch_fork(
             name: name.to_owned(),
             from: Some(from.to_owned()),
             at: None,
+            ensure: false,
         },
     )
 }

@@ -397,6 +397,7 @@
           "outcome",
           "projects",
           "projects_count",
+          "branches",
           "here",
           "machines"
         ]
@@ -405,6 +406,7 @@
         "ok",
         "projects",
         "projects_count",
+        "branches",
         "outcome",
         "store",
         "engine",

@@ -1,6 +1,6 @@
 //! `branch.fork`: a new Branch from another Branch's head, or from a Commit.
 use crate::dispatch::guard::scope::Rule;
-use crate::dispatch::table::Kind::{Name, Project};
+use crate::dispatch::table::Kind::{Bool, Name, Project};
 use crate::dispatch::table::{a, call, opt, Call};
 use crate::dispatch::{Context, Form, Policy};
 use layerfs_home::reply::outcome::Outcome;
@@ -10,9 +10,10 @@ use layerfs_store::data::branch::{fork, BranchFork};
 /// `commit` is the Commit the new Branch starts at.
 const FORM: Form = Form::of(
     &["commit"],
-    &[],
+    &["outcome"],
     &["commit", "outcome", "branch", "base", "root"],
-);
+)
+.usual(&[("outcome", "forked")]);
 
 /// Its table entry.
 pub(crate) const CALL: Call = call(
@@ -23,7 +24,7 @@ pub(crate) const CALL: Call = call(
         a("name", Name),
         opt("from", Name).commit_id(),
     ],
-    &[opt("at", Name).commit_id()],
+    &[opt("at", Name).commit_id(), opt("ensure", Bool)],
     "a new Branch from another Branch's head, or from a Commit",
     run,
 )
@@ -41,6 +42,7 @@ fn run(context: &mut Context<'_>, args: &SdkValue) -> Outcome {
         name: text("name").unwrap_or_default(),
         from: text("from"),
         at: text("at"),
+        ensure: args.get_bool("ensure"),
     };
     let (home, events) = context.parts();
     fork(home, events, &request)

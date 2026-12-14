@@ -224,6 +224,11 @@ const ARGS: &[(&str, &str, &str)] = &[
         "at",
         "fork at this Commit instead of the head of <from>",
     ),
+    (
+        "branch.fork",
+        "ensure",
+        "return outcome \"existing\" if a live Branch with this name already exists",
+    ),
     ("branch.merge", "branch", "the Branch merged into"),
     ("branch.merge", "from", "the Branch merged from"),
     (

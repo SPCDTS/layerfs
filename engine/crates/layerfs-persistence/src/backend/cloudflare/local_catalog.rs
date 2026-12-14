@@ -134,29 +134,41 @@ impl LocalCatalog {
         raw_r2_prefix: &str,
         expected_catalog_id: Option<[u8; 32]>,
     ) -> Option<u64> {
+        let (seq, cid, _inc, prefix) = Self::probe_catalog_state(cache_dir, store_key)?;
+        if prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix) {
+            return None;
+        }
+        if let Some(expected_cid) = expected_catalog_id {
+            if cid != expected_cid {
+                return None;
+            }
+        }
+        Some(seq)
+    }
+
+    pub(crate) fn probe_catalog_state(
+        cache_dir: &Path,
+        store_key: &str,
+    ) -> Option<(u64, [u8; 32], i64, String)> {
         let db_path = store_cache_dir(cache_dir, store_key).join("catalog.sqlite");
         if !db_path.exists() {
             return None;
         }
         let conn = open_readonly_probe(&db_path).ok()?;
-        let row: Option<(i64, Vec<u8>, String)> = conn
+        let row: Option<(i64, Vec<u8>, i64, String)> = conn
             .query_row(
-                "SELECT applied_seq, catalog_id, r2_prefix FROM cf_sync_state WHERE id = 1",
+                "SELECT applied_seq, catalog_id, catalog_incarnation, r2_prefix FROM cf_sync_state WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()?;
-        let (seq_i64, cid, prefix) = row?;
-        if seq_i64 < 0 || (prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix)) {
+        let (seq_i64, cid, inc, prefix) = row?;
+        if seq_i64 < 0 {
             return None;
         }
-        if let Some(expected_cid) = expected_catalog_id {
-            if cid.as_slice() != expected_cid {
-                return None;
-            }
-        }
-        Some(seq_i64 as u64)
+        let cid: [u8; 32] = cid.try_into().ok()?;
+        Some((seq_i64 as u64, cid, inc, prefix))
     }
 
     pub(crate) fn store_dir(&self) -> &Path {

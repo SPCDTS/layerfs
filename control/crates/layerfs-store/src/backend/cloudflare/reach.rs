@@ -163,6 +163,30 @@ pub fn check_from(
     nameless_fix: &dyn Fn(&Path, &str, SdkRefusal) -> SdkRefusal,
     deadline: Option<Instant>,
 ) -> (Option<String>, std::result::Result<SdkValue, SdkRefusal>) {
+    check_from_with_cache(
+        home,
+        events,
+        record,
+        machine,
+        override_selection,
+        nameless_fix,
+        deadline,
+        false,
+    )
+}
+
+/// Checks reachability of a Cloudflare Store from `machine`, optionally reusing
+/// a valid short-lived local probe cache for local execution when `allow_cache` is true.
+pub fn check_from_with_cache(
+    home: &Path,
+    events: &mut Events<'_>,
+    record: &StoreRecord,
+    machine: &str,
+    override_selection: Option<&CloudflareSelection>,
+    nameless_fix: &dyn Fn(&Path, &str, SdkRefusal) -> SdkRefusal,
+    deadline: Option<Instant>,
+    allow_cache: bool,
+) -> (Option<String>, std::result::Result<SdkValue, SdkRefusal>) {
     let configuration = |refusal| check::at_step(refusal, ConnectionStep::Configuration);
     let (selection, hint) = match dialled_with(home, machine, record, override_selection) {
         Ok(Ok(reached)) => reached,
@@ -193,10 +217,16 @@ pub fn check_from(
         Err(refusal) => return (Some(host), Err(refusal)),
     };
     let checked = match executor {
-        Executor::Local => match deadline {
-            Some(d) => check::check_before(record, &selection, d),
-            None => check::check(record, &selection),
-        },
+        Executor::Local => {
+            let effective_deadline =
+                deadline.unwrap_or_else(|| Instant::now() + selection.io_timeout);
+            check::check_before_with_options(
+                record,
+                &selection,
+                effective_deadline,
+                allow_cache && override_selection.is_none(),
+            )
+        }
         Executor::Worker(mut worker) => {
             let request = SdkValue::map([
                 ("store", SdkValue::text(record.name())),

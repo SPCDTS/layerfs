@@ -176,6 +176,7 @@ pub fn answer(record: &StoreRecord, outcome: &str, projects: Option<&[String]>) 
         ("ok", SdkValue::Bool(true)),
         ("projects", names),
         ("projects_count", count),
+        ("branches", SdkValue::Null),
         ("outcome", SdkValue::text(outcome)),
         ("store", SdkValue::text(record.name())),
         ("engine", SdkValue::text("postgresql")),

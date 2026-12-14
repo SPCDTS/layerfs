@@ -47,10 +47,12 @@ pub struct CloudflareStorage {
     pub(crate) r2: Arc<S3Client>,
     pub(crate) scratch: Arc<CloudflareScratch>,
     pub(crate) incarnation: i64,
+    pub(crate) binding: Vec<u8>,
     chain_packs: Mutex<ChainPacks>,
     pub(crate) lane_token: Mutex<Option<String>>,
     lease: Mutex<Option<LeaseHandle>>,
     prefetch: Mutex<Option<PrefetchHandle>>,
+    is_derived_reader: bool,
     local_reads: AtomicU64,
     r2_ops: AtomicU64,
 }
@@ -73,7 +75,7 @@ impl CloudflareStorage {
         r2: Arc<S3Client>,
         scratch: Arc<CloudflareScratch>,
         incarnation: i64,
-        _binding: Vec<u8>,
+        binding: Vec<u8>,
         lease: Option<LeaseHandle>,
         prefetch: Option<PrefetchHandle>,
     ) -> Self {
@@ -84,10 +86,31 @@ impl CloudflareStorage {
             r2,
             scratch,
             incarnation,
+            binding,
             chain_packs: Mutex::new(ChainPacks::default()),
             lane_token: Mutex::new(None),
             lease: Mutex::new(lease),
             prefetch: Mutex::new(prefetch),
+            is_derived_reader: false,
+            local_reads: AtomicU64::new(0),
+            r2_ops: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn derive_read_only(&self) -> Self {
+        Self {
+            client: Arc::clone(&self.client),
+            catalog: Arc::clone(&self.catalog),
+            cache: Arc::clone(&self.cache),
+            r2: Arc::clone(&self.r2),
+            scratch: Arc::clone(&self.scratch),
+            incarnation: self.incarnation,
+            binding: self.binding.clone(),
+            chain_packs: Mutex::new(ChainPacks::default()),
+            lane_token: Mutex::new(None),
+            lease: Mutex::new(None),
+            prefetch: Mutex::new(None),
+            is_derived_reader: true,
             local_reads: AtomicU64::new(0),
             r2_ops: AtomicU64::new(0),
         }
@@ -103,8 +126,17 @@ impl CloudflareStorage {
     /// Counters of this session's attempted work, read without a query.
     pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
         let mut work = SqlWork::default();
-        work.round_trips = self.client.round_trips() + self.r2_ops.load(Ordering::Relaxed);
-        work.connect_ns = self.client.connect_ns();
+        let do_trips = if self.is_derived_reader {
+            0
+        } else {
+            self.client.round_trips()
+        };
+        work.round_trips = do_trips + self.r2_ops.load(Ordering::Relaxed);
+        work.connect_ns = if self.is_derived_reader {
+            0
+        } else {
+            self.client.connect_ns()
+        };
         work.read_snapshots = self.local_reads.load(Ordering::Relaxed);
         Ok(work)
     }

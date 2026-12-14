@@ -39,7 +39,7 @@ pub struct BranchGet {
     pub branch: String,
 }
 
-/// `branch.fork(project, name, [from], { at })`.
+/// `branch.fork(project, name, [from], { at, ensure })`.
 #[derive(Clone, Debug, Default)]
 pub struct BranchFork {
     /// The project.
@@ -51,6 +51,8 @@ pub struct BranchFork {
     pub from: Option<String>,
     /// The Commit of `from`'s history it forks at, instead of its head.
     pub at: Option<String>,
+    /// Return `"existing"` instead of `NameTaken` when a live Branch with this name already exists.
+    pub ensure: bool,
 }
 
 /// `branch.merge(project, branch, from, { into, units, expected, message })`.
@@ -221,10 +223,14 @@ pub fn fork(home: &Path, events: &mut Events<'_>, request: &BranchFork) -> Outco
     );
     let value = on_project(home, events, &request.project, StoreOp::Fork(request))
         .map_err(|refusal| taken(next_fields(refusal), again))?;
+    let outcome = match value.get_text("kind") {
+        Some("Existing") => "existing",
+        _ => "forked",
+    };
     let take = |key: &str| value.get(key).cloned().unwrap_or_default();
     Ok(SdkValue::map([
         ("commit", take("commit")),
-        ("outcome", SdkValue::text("forked")),
+        ("outcome", SdkValue::text(outcome)),
         ("branch", take("branch")),
         ("base", take("base")),
         ("root", take("root")),

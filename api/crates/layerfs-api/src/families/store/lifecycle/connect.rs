@@ -21,6 +21,7 @@ const FORM: Form = Form::of(
         "outcome",
         "projects",
         "projects_count",
+        "branches",
         "here",
         "machines",
     ],
@@ -28,6 +29,7 @@ const FORM: Form = Form::of(
         "ok",
         "projects",
         "projects_count",
+        "branches",
         "outcome",
         "store",
         "engine",
@@ -42,7 +44,12 @@ const FORM: Form = Form::of(
     ("machines", crate::dispatch::Part::Scalars("machine")),
     ("here", crate::dispatch::Part::Rows(&TESTED)),
 ])
-.short_when(&[("outcome", tested), ("here", tested), ("machines", tested)]);
+.short_when(&[
+    ("outcome", tested),
+    ("here", tested),
+    ("machines", tested),
+    ("branches", has_branches),
+]);
 
 /// One check of a dry run: `ok` (false kept in the short form), what it
 /// measured, or the step it stopped at, the refusal's code and why.
@@ -70,6 +77,11 @@ const TESTED: Form = Form::of(
 /// Whether the answer is a dry run's.
 fn tested(fields: &[(String, SdkValue)], _asked: &[&str]) -> bool {
     (fields.iter()).any(|(key, value)| key == "outcome" && *value == SdkValue::text("tested"))
+}
+
+/// Whether `branches` carries discovered live branch names.
+fn has_branches(fields: &[(String, SdkValue)], _asked: &[&str]) -> bool {
+    (fields.iter()).any(|(key, value)| key == "branches" && matches!(value, SdkValue::Map(_)))
 }
 
 /// Its table entry: the password is a secret the shell reads from stdin.

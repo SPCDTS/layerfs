@@ -213,6 +213,7 @@ export interface BranchListOptions extends CallOptions {
 /** Options of `branch.fork`; an unknown option is refused. */
 export interface BranchForkOptions extends CallOptions {
   at?: string;
+  ensure?: boolean;
 }
 
 /** Options of `branch.merge`; an unknown option is refused. */

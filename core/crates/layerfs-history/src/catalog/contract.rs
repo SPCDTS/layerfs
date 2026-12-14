@@ -536,6 +536,12 @@ pub trait HistoryCatalog: Send + Sync {
     /// Creates one Branch sharing the selected ancestry.
     fn fork(&self, request: &ForkRequest) -> HistoryResult<BranchSnapshot>;
 
+    /// Creates one Branch or returns an existing live Branch when `ensure` is true.
+    fn fork_or_ensure(&self, request: &ForkRequest, ensure: bool) -> HistoryResult<crate::records::ForkOutcome> {
+        let _ = ensure;
+        self.fork(request).map(crate::records::ForkOutcome::Forked)
+    }
+
     /// Removes one LayerStack (a project) in one write transaction: its
     /// Layers, Branches, Commits and their lineage, and their logical bytes
     /// from the Store totals. Store-wide packs, objects and file digests stay,

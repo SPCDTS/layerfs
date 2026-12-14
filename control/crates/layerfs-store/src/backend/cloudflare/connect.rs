@@ -1,13 +1,13 @@
 //! Cloudflare Store connect, update, disconnect, and status views.
 use super::address::{self, ParsedAddress};
-use super::{check, login, open, reach};
+use super::{check, login, open, probe_cache, reach};
 use crate::admin::open::args::OpenArgs;
 use crate::admin::record::identity::Identity;
 use crate::admin::record::store::{StoreKind, StoreRecord};
 use crate::data::project::record::project::ProjectRecord;
 use crate::data::project::status::listing;
 use crate::Related;
-use layerfs_history::HistoryCatalogConfig;
+use layerfs_history::{CatalogId, HistoryCatalog, HistoryCatalogConfig, Page};
 use layerfs_home::disk::{self, paths, with_field};
 use layerfs_home::names::StoreName;
 use layerfs_home::reply::outcome::{failed, refused, shell_word, with_fix, Outcome};
@@ -17,6 +17,7 @@ use layerfs_persistence::{CloudflareHandles, CloudflareSelection};
 use layerfs_protocol::sdk::{hex, SdkRefusal, SdkValue};
 use layerfs_storage::port::PersistenceError;
 use layerfs_storage::StoragePolicy;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
@@ -126,15 +127,39 @@ pub fn password_changed(record: &StoreRecord) -> (bool, SdkValue) {
 
 /// `store.connect` answer shape matching `calls.json` `store.connect` form.
 pub fn answer(record: &StoreRecord, outcome: &str, projects: Option<&[String]>) -> SdkValue {
+    answer_with_branches(record, outcome, projects, None)
+}
+
+/// `store.connect` answer shape including per-project live branch names.
+pub fn answer_with_branches(
+    record: &StoreRecord,
+    outcome: &str,
+    projects: Option<&[String]>,
+    branches: Option<&BTreeMap<String, Vec<String>>>,
+) -> SdkValue {
     let (names, count) = match projects {
         Some(found) => layerfs_home::reply::values::shown_names(found),
         None => (SdkValue::Null, SdkValue::Null),
+    };
+    let branches_value = match branches {
+        Some(map) => SdkValue::Map(
+            map.iter()
+                .map(|(project, list)| {
+                    (
+                        project.clone(),
+                        SdkValue::List(list.iter().map(SdkValue::text).collect()),
+                    )
+                })
+                .collect(),
+        ),
+        None => SdkValue::Null,
     };
     let text = |key: &str| record.text(key).map_or(SdkValue::Null, SdkValue::text);
     SdkValue::map([
         ("ok", SdkValue::Bool(true)),
         ("projects", names),
         ("projects_count", count),
+        ("branches", branches_value),
         ("outcome", SdkValue::text(outcome)),
         ("store", SdkValue::text(record.name())),
         ("engine", SdkValue::text("cloudflare")),
@@ -254,8 +279,13 @@ impl Update {
                 format!("Store {name} changed while its connection was checked; connect it again"),
             ));
         };
+        let old_store_key = current.text("store_key").map(str::to_owned);
         current.unblocked()?;
         crate::admin::open::close::close(&current.cloudflare_key(home_dir, name))?;
+        probe_cache::invalidate(&self.probe.cache_dir, &self.probe.store_key);
+        if let Some(old_key) = old_store_key.as_deref() {
+            probe_cache::invalidate(&self.probe.cache_dir, old_key);
+        }
         let current = current
             .with("url", SdkValue::text(&request.url))
             .with("user", SdkValue::text(&self.user))
@@ -439,11 +469,11 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         cache,
         DEFAULT_CONNECT_TIMEOUT,
     );
-    let checked = check::first(&probe);
+    let checked = check::first_with_open(&probe);
     if request.dry_run {
         let here = match checked {
-            Ok((answer, Some(binding))) => {
-                unclaimed_by_others(home_dir, name, &binding)?;
+            Ok((answer, Some(discovered))) => {
+                unclaimed_by_others(home_dir, name, &discovered.binding)?;
                 check::tested(&Ok(answer))
             }
             Ok((answer, None)) => {
@@ -454,15 +484,36 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         return Ok(tested(name, given_url, here, Vec::new()));
     }
 
-    let (checked_reach, found_binding) = checked?;
+    let (checked_reach, found_store) = checked?;
     let fresh = Identity {
         kind: crate::admin::record::identity::Kind::Cloudflare,
         binding: layerfs_home::record::token::random()?.to_vec(),
         cursor_key: layerfs_home::record::token::random()?,
     };
-    let (binding, prelisted) = match found_binding {
-        Some(binding) => (binding, None),
-        None => init_do(&probe, &fresh)?,
+    let server_version = checked_reach
+        .get_text("server_version")
+        .unwrap_or("cloudflare/1")
+        .to_owned();
+    let probe_latency_ms = checked_reach.get_int("latency_ms").unwrap_or(0);
+    let (binding, open_reply_json, catalog_version, prelisted) = match found_store {
+        Some(discovered) => (
+            discovered.binding,
+            discovered.open_reply_json,
+            discovered.catalog,
+            None,
+        ),
+        None => {
+            let (binding, prelisted) = init_do(&probe, &fresh)?;
+            let cid = CatalogId::derive(&binding)
+                .map_err(|e| refused("Failed", format!("invalid catalog id: {e}")))?;
+            let catalog = probe_cache::ProbeCatalogVersion {
+                catalog_id: hex(&cid.to_bytes()),
+                incarnation: 1,
+                schema_version: 1,
+                r2_prefix: probe.r2.prefix.trim_matches('/').to_owned(),
+            };
+            (binding, None, catalog, prelisted)
+        }
     };
 
     let reach = crate::admin::status::observed::Reach::of(&Ok(checked_reach));
@@ -474,9 +525,15 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
         .with("cursor", SdkValue::Bytes(fresh.cursor_key.to_vec()))
         .with_new_login_revision()?;
 
-    let listed = match prelisted {
+    let (listed, branches) = match prelisted {
         Some(items) => items,
-        None => list_remote_projects(home_dir, name, &record, &probe)?,
+        None => list_remote_projects(
+            home_dir,
+            name,
+            &record,
+            &probe,
+            open_reply_json.as_deref(),
+        )?,
     };
     let _lock = layerfs_home::lock::home::take(home_dir)?;
     if paths::store_record(home_dir, name).exists() {
@@ -503,14 +560,56 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
 
     let names = record_projects(home_dir, name, &listed)?;
     record = StoreRecord::of(home_dir, name)?;
+    probe_cache::store(
+        &record,
+        &probe,
+        &binding,
+        &catalog_version,
+        &server_version,
+        probe_latency_ms,
+    );
     crate::admin::status::observed::record(home_dir, name, None, &reach);
-    Ok(answer(&record, "connected", Some(&names)))
+    Ok(answer_with_branches(
+        &record,
+        "connected",
+        Some(&names),
+        Some(&branches),
+    ))
 }
+
+fn collect_live_branches(
+    history: &dyn HistoryCatalog,
+    projects: &[crate::data::project::frame::ListedProject],
+) -> layerfs_history::HistoryResult<BTreeMap<String, Vec<String>>> {
+    let mut map = BTreeMap::new();
+    for project in projects {
+        let mut names = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = history.branches(project.stack, &Page { cursor, limit: 128 })?;
+            for branch in page.records {
+                names.push(branch.name.as_str().to_owned());
+            }
+            match page.continuation {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        names.sort();
+        map.insert(project.name.clone(), names);
+    }
+    Ok(map)
+}
+
+type ListedProjectsWithBranches = (
+    Vec<crate::data::project::frame::ListedProject>,
+    BTreeMap<String, Vec<String>>,
+);
 
 fn init_do(
     probe: &CloudflareSelection,
     identity: &Identity,
-) -> Result<(Vec<u8>, Option<Vec<crate::data::project::frame::ListedProject>>)> {
+) -> Result<(Vec<u8>, Option<ListedProjectsWithBranches>)> {
     let mut init_probe = probe.clone();
     init_probe.prefetch_max_packs = 0;
     let handles = CloudflareHandles::create(
@@ -536,9 +635,23 @@ fn init_do(
                             )),
                             size: None,
                         })
-                        .collect()
+                        .collect::<Vec<_>>()
                 })
-                .map_err(|err| refused("Failed", format!("failed listing Cloudflare projects: {err}")));
+                .map_err(|err| {
+                    refused(
+                        "Failed",
+                        format!("failed listing Cloudflare projects: {err}"),
+                    )
+                })
+                .and_then(|projects| {
+                    let branches = collect_live_branches(&h.history, &projects).map_err(|err| {
+                        refused(
+                            "Failed",
+                            format!("failed listing Cloudflare branches: {err}"),
+                        )
+                    })?;
+                    Ok((projects, branches))
+                });
             h.close();
             Ok((identity.binding.clone(), Some(listed?)))
         }
@@ -565,15 +678,23 @@ fn list_remote_projects(
     name: &str,
     record: &StoreRecord,
     probe: &CloudflareSelection,
-) -> Result<Vec<crate::data::project::frame::ListedProject>> {
+    open_reply_json: Option<&str>,
+) -> Result<ListedProjectsWithBranches> {
     let mut read_probe = probe.clone();
     read_probe.prefetch_max_packs = 0;
     let identity = crate::admin::record::identity::identity_in(record)?;
     let open_args = OpenArgs::cloudflare_dialled(home_dir, name, record, &read_probe);
-    let service = open::open_cloudflare_read_args(&open_args, &identity)?;
-    let listed = listing::listed(&service, false);
+    let service = match open_reply_json {
+        Some(json) => open::open_cloudflare_read_from_open_json(&open_args, &identity, json)?,
+        None => open::open_cloudflare_read_args(&open_args, &identity)?,
+    };
+    let listed = listing::listed(&service, false)?;
+    let branches = service
+        .store
+        .published(|history| collect_live_branches(history, &listed))
+        .map_err(layerfs_store_service::lookup::published)?;
     drop(service);
-    listed
+    Ok((listed, branches))
 }
 
 fn record_projects(
@@ -609,6 +730,9 @@ pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcom
     }
     (related.store_idle)(home_dir, name)?;
     crate::admin::open::close::close(&record.cloudflare_key(home_dir, name))?;
+    if let (Ok(cache_dir), Some(store_key)) = (open::cache_dir(Some(home_dir)), record.text("store_key")) {
+        probe_cache::invalidate(&cache_dir, store_key);
+    }
     crate::data::project::export::sweep_dead_staging(home_dir, name, record.binding());
     std::fs::remove_dir_all(paths::store_dir(home_dir, name)).map_err(failed)?;
     login::forget(home_dir, name)?;

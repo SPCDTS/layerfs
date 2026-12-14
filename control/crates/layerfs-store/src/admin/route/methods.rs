@@ -202,7 +202,8 @@ impl StoreOp<'_> {
             Self::Fork(r) => args
                 .text("name", &r.name)
                 .opt("from", r.from.as_deref())
-                .opt("at", r.at.as_deref()),
+                .opt("at", r.at.as_deref())
+                .boolean("ensure", r.ensure.then_some(true)),
             Self::Merge(r) => args
                 .text("branch", &r.branch)
                 .text("with", &r.from)

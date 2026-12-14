@@ -43,7 +43,7 @@ pub use identity::{
 pub use records::{
     AddLayerOutcome, AddLayerRequest, BindingHint, BranchMergeRequest, BranchRecord,
     BranchSnapshot, CommitHistoryRequest, CommitMeta, CommitOutcome, CommitRecord, CommitRequest,
-    CommitStatistics, CommitVia, FileDigest, ForkRequest, ForkSource, GcAuditAfter, GcAuditPage,
+    CommitStatistics, CommitVia, FileDigest, ForkOutcome, ForkRequest, ForkSource, GcAuditAfter, GcAuditPage,
     GcBranchAuditPage, GcDeletion, GcIntent, GcIntentDone, GcIntentKind, GcReconcile, GcScopeKind,
     InitStatistics, LayerHistoryRequest, LayerRecord, LayerStackRecord, MergeCommit, MergeHead,
     MergeSide, Page, PageResult, PathRemovalKind, PathRemovalOutcome, PathRemovalRecord,

@@ -85,6 +85,15 @@ pub(super) struct WorkerProbe<'a> {
     conn: Option<WorkerConn>,
 }
 
+#[derive(Clone)]
+pub(super) struct OpenProbeReply {
+    pub(super) binding_key: Vec<u8>,
+    pub(super) raw_json: String,
+    pub(super) has_full_open: bool,
+    pub(super) r2_prefix: Option<String>,
+    pub(super) catalog: super::probe_cache::ProbeCatalogVersion,
+}
+
 impl<'a> WorkerProbe<'a> {
     pub(super) fn new(selection: &'a CloudflareSelection) -> Self {
         Self {
@@ -245,10 +254,11 @@ impl<'a> WorkerProbe<'a> {
         parse_health_status(reply.status, &reply.body)
     }
 
-    pub(super) fn discover_binding(
+    pub(super) fn discover_binding_reply(
         &mut self,
         deadline: Instant,
-    ) -> std::result::Result<Vec<u8>, PersistenceError> {
+        default_r2_prefix: &str,
+    ) -> std::result::Result<OpenProbeReply, PersistenceError> {
         let (mut conn, ep) = self.take_or_dial(deadline).map_err(|err| {
             PersistenceError::Refused {
                 status: format!("cloudflare unavailable: {}", err.message),
@@ -276,7 +286,7 @@ impl<'a> WorkerProbe<'a> {
         if reply.reusable {
             self.conn = Some(conn);
         }
-        parse_discover_reply(reply.status, &reply.body)
+        parse_discover_reply(reply.status, &reply.body, default_r2_prefix)
     }
 }
 
@@ -451,7 +461,11 @@ fn parse_health_status(status: u16, body: &[u8]) -> Result<String> {
     Ok("cloudflare/1".to_owned())
 }
 
-fn parse_discover_reply(status: u16, body: &[u8]) -> std::result::Result<Vec<u8>, PersistenceError> {
+fn parse_discover_reply(
+    status: u16,
+    body: &[u8],
+    default_r2_prefix: &str,
+) -> std::result::Result<OpenProbeReply, PersistenceError> {
     let text = std::str::from_utf8(body).map_err(|_| PersistenceError::Uncertain)?;
     let val = if text.trim().is_empty() {
         SdkValue::Map(Vec::new())
@@ -482,7 +496,41 @@ fn parse_discover_reply(status: u16, body: &[u8]) -> std::result::Result<Vec<u8>
     let hex = val
         .get_text("binding_key")
         .ok_or(PersistenceError::Malformed)?;
-    hex_decode(hex).ok_or(PersistenceError::Malformed)
+    let binding_key = hex_decode(hex).ok_or(PersistenceError::Malformed)?;
+    let catalog_id = match val.get_text("catalog_id") {
+        Some(cid) => cid.to_owned(),
+        None => {
+            let derived = layerfs_history::CatalogId::derive(&binding_key)
+                .map_err(|_| PersistenceError::Malformed)?;
+            layerfs_protocol::sdk::hex(&derived.to_bytes())
+        }
+    };
+    let incarnation = val
+        .get_int("incarnation")
+        .or_else(|| {
+            val.get("history_meta")
+                .and_then(|m| m.get_int("catalog_incarnation"))
+        })
+        .unwrap_or(1);
+    let schema_version = val.get_int("schema_version").unwrap_or(1);
+    let r2_prefix = val
+        .get_text("r2_prefix")
+        .map(|p| p.trim_matches('/').to_owned());
+    let has_full_open = val.get("history_meta").is_some() && val.get("store_policy").is_some();
+    Ok(OpenProbeReply {
+        binding_key,
+        raw_json: text.to_owned(),
+        has_full_open,
+        catalog: super::probe_cache::ProbeCatalogVersion {
+            catalog_id,
+            incarnation,
+            schema_version,
+            r2_prefix: r2_prefix
+                .clone()
+                .unwrap_or_else(|| default_r2_prefix.trim_matches('/').to_owned()),
+        },
+        r2_prefix,
+    })
 }
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {

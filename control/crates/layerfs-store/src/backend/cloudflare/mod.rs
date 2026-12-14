@@ -5,4 +5,5 @@ pub mod check;
 pub mod connect;
 pub mod login;
 pub mod open;
+pub mod probe_cache;
 pub mod reach;

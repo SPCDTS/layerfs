@@ -434,7 +434,7 @@ pub fn attach(
     let record = crate::admin::record::settle::settle_dead(home, name)?.unwrap_or(record);
     runs_remote_sandboxes(home, name, &record, machine)?;
     let attached = record.is_attached(machine);
-    let checked = check_from(home, events, &record, machine, users).1;
+    let checked = check_from_on(home, events, &record, machine, users, None, !dry_run).1;
     if dry_run {
         return Ok(attach_answer("tested", name, machine, &checked?));
     }
@@ -605,7 +605,7 @@ pub fn check_from(
     machine: &str,
     users: &dyn StoreUsers,
 ) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
-    check_from_on(home, events, record, machine, users, None)
+    check_from_on(home, events, record, machine, users, None, false)
 }
 
 /// Checks Store reachability with an absolute deadline for a worker route.
@@ -617,7 +617,7 @@ pub fn check_from_before(
     users: &dyn StoreUsers,
     deadline: std::time::Instant,
 ) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
-    check_from_on(home, events, record, machine, users, Some(deadline))
+    check_from_on(home, events, record, machine, users, Some(deadline), false)
 }
 
 fn check_from_on(
@@ -627,9 +627,10 @@ fn check_from_on(
     machine: &str,
     users: &dyn StoreUsers,
     deadline: Option<std::time::Instant>,
+    allow_cache: bool,
 ) -> (Option<String>, Result<SdkValue, SdkRefusal>) {
     if record.kind().ok() == Some(StoreKind::Cloudflare) {
-        return crate::backend::cloudflare::reach::check_from(
+        return crate::backend::cloudflare::reach::check_from_with_cache(
             home,
             events,
             record,
@@ -637,6 +638,7 @@ fn check_from_on(
             None,
             &|h, m, r| users.nameless_fix(h, m, r),
             deadline,
+            allow_cache,
         );
     }
     match crate::admin::record::store::url(record) {

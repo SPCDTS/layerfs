@@ -69,6 +69,7 @@ pub fn fork(
     name: &str,
     from: Option<&str>,
     at: Option<&str>,
+    ensure: bool,
 ) -> Answer {
     if name == MAIN {
         return Err(refuse(
@@ -107,17 +108,19 @@ pub fn fork(
     let name = args::name(name)?;
     // A live, retired or deleted holder reaches the typed `NameTaken` from
     // the catalog's collision query instead of a Null detail pre-check.
-    let snapshot = store
-        .history()
-        .fork(&ForkRequest {
-            stack: stack.id,
-            branch: BranchId::named(stack.id, &name),
-            name,
-            source,
-        })
-        .map_err(history)?;
+    let req = ForkRequest {
+        stack: stack.id,
+        branch: BranchId::named(stack.id, &name),
+        name,
+        source,
+    };
+    let outcome = store.history().fork_or_ensure(&req, ensure).map_err(history)?;
+    let (kind, snapshot) = match outcome {
+        layerfs_history::ForkOutcome::Forked(s) => ("Forked", s),
+        layerfs_history::ForkOutcome::Existing(s) => ("Existing", s),
+    };
     Ok(SdkValue::map([
-        ("kind", SdkValue::text("Forked")),
+        ("kind", SdkValue::text(kind)),
         ("branch", SdkValue::text(snapshot.branch.name.as_str())),
         (
             "base",

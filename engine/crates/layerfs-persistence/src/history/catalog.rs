@@ -423,6 +423,17 @@ impl HistoryCatalog for HistoryProvider {
         self.write(|tx| branch::fork(tx, request))
     }
 
+    fn fork_or_ensure(
+        &self,
+        request: &ForkRequest,
+        ensure: bool,
+    ) -> HistoryResult<layerfs_history::ForkOutcome> {
+        if let crate::backend::Engine::Cloudflare(session) = &self.engine {
+            return crate::backend::cloudflare::history::fork_or_ensure(session, request, ensure);
+        }
+        self.write(|tx| branch::fork_or_ensure(tx, request, ensure))
+    }
+
     fn remove_layerstack(&self, stack: LayerStackId) -> HistoryResult<()> {
         if let crate::backend::Engine::Cloudflare(session) = &self.engine {
             return crate::backend::cloudflare::history::remove_layerstack(session, stack);

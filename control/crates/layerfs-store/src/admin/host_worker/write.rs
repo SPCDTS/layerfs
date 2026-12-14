@@ -437,7 +437,7 @@ fn take(method: &str) -> Option<Input> {
 fn valid_answer_for(method: &str, value: &SdkValue) -> bool {
     match method {
         "branch.fork" => {
-            value.get_text("kind") == Some("Forked")
+            matches!(value.get_text("kind"), Some("Forked" | "Existing"))
                 && value.get_text("branch").is_some()
                 && value.get_text("commit").is_some()
         }
@@ -528,9 +528,11 @@ pub fn header(request: &SdkValue) -> Result<(&str, &str, &str, &str, &SdkValue),
         )
     };
     let field = |(name, value): &(String, SdkValue)| match method {
-        "branch.fork" => {
-            matches!(name.as_str(), "name" | "from" | "at") && matches!(value, SdkValue::Text(_))
-        }
+        "branch.fork" => match name.as_str() {
+            "name" | "from" | "at" => matches!(value, SdkValue::Text(_)),
+            "ensure" => matches!(value, SdkValue::Bool(_)),
+            _ => false,
+        },
         "branch.remove" => name == "branch" && matches!(value, SdkValue::Text(_)),
         "branch.merge" => match name.as_str() {
             "branch" | "with" | "name" | "expected" | "message" | "caller" => {
