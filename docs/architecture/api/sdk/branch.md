@@ -151,18 +151,19 @@ Node    await layerfs.branch.fork(project, name, from?, { at, ensure })
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit`; with `ensure`, also `outcome` (`"forked"` or `"existing"`) |
-| long | `commit, outcome, branch, base, root` |
+| short | `commit`; when `outcome` is `"existing"` (with `ensure`), also `outcome` (omits `"forked"`) |
+| long | `commit, outcome, branch, base, root` (`outcome` is `"forked"` or `"existing"`) |
 | call | writes one call-log line; MCP `work` |
 
 Forks from the head of `from` (`main` when it is left off), or with `--at`
 from one Commit of `from`'s history. The new Branch records no file: it is
 one short write through the Store's single writer and reads no tree.
-`commit` is the Commit the new Branch stands on (`outcome` is `"forked"`). With
-`--ensure`, if a live Branch named `name` already exists in `project`, the
-call validates `from` / `--at` and returns that existing Branch's current
-snapshot (`outcome: "existing"`, `commit` = its current head commit or
-base layer); a retired Branch still refuses `Exists` (`NameTaken`).
+`commit` is the Commit the new Branch stands on (`outcome: "forked"` in
+`long`, omitted from `short`). With `--ensure`, if a live Branch named
+`name` already exists in `project`, the call validates `from` / `--at` and
+returns that existing Branch's current snapshot (`outcome: "existing"` in
+both `short` and `long`, `commit` = its current head commit or base layer);
+a retired Branch still refuses `Exists` (`NameTaken`).
 
 | Refusal | When | Next |
 | --- | --- | --- |
