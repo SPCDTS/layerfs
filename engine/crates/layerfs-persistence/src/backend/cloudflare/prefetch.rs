@@ -1,21 +1,26 @@
 //! Background closure prefetcher (`layerfs-cf-prefetch`) warming local pack
 //! cache from R2 without blocking mount or read calls.
+use super::coordination::{InFlightCoordinator, JoinResult, FlightKey};
 use super::local_catalog::LocalCatalog;
 use super::objects::s3_to_persistence;
 use super::pack_cache::PackCache;
+use super::read_metrics::ReadMetricsRecorder;
 use crate::backend::sqlite::session::rows;
-use crate::s3::{S3Client, TransferObserver};
+use crate::config::cloudflare::CloudflareReadPolicy;
+use crate::s3::{RemoteError, S3Client, TransferObserver};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-const MAX_PREFETCH_PARALLEL: usize = 16;
+const MAX_PREFETCH_PARALLEL_LEGACY: usize = 16;
+const MAX_PREFETCH_PARALLEL_COORDINATED: usize = 4;
 
-struct CancelObserver<'a>(&'a AtomicBool);
+struct CancelObserver<'a>(&'a AtomicBool, Option<&'a InFlightCoordinator>);
 
 impl TransferObserver for CancelObserver<'_> {
     fn stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) || self.1.is_some_and(InFlightCoordinator::is_closed)
     }
 }
 
@@ -31,13 +36,25 @@ impl PrefetchHandle {
         cache: Arc<PackCache>,
         r2: Arc<S3Client>,
         max_packs: usize,
+        metrics: Arc<ReadMetricsRecorder>,
+        coordinator: Arc<InFlightCoordinator>,
+        policy: CloudflareReadPolicy,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let bg_cancel = Arc::clone(&cancel);
         let thread = std::thread::Builder::new()
             .name("layerfs-cf-prefetch".to_owned())
             .spawn(move || {
-                run_prefetch(&catalog, &cache, &r2, &bg_cancel, max_packs);
+                run_prefetch(
+                    &catalog,
+                    &cache,
+                    &r2,
+                    &bg_cancel,
+                    max_packs,
+                    &metrics,
+                    &coordinator,
+                    policy,
+                );
             })
             .ok();
         Self { cancel, thread }
@@ -57,20 +74,24 @@ impl Drop for PrefetchHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_prefetch(
     catalog: &LocalCatalog,
     cache: &PackCache,
     r2: &S3Client,
     cancel: &AtomicBool,
     max_packs: usize,
+    metrics: &ReadMetricsRecorder,
+    coordinator: &Arc<InFlightCoordinator>,
+    policy: CloudflareReadPolicy,
 ) {
-    if cancel.load(Ordering::Acquire) || max_packs == 0 {
+    if cancel.load(Ordering::Acquire) || coordinator.is_closed() || max_packs == 0 {
         return;
     }
     let candidates = collect_head_packs(catalog, max_packs);
     let mut missing: Vec<([u8; 32], usize)> = Vec::new();
     for (digest, len) in candidates {
-        if cancel.load(Ordering::Acquire) {
+        if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
             return;
         }
         if !cache.has_pack(&digest) {
@@ -81,47 +102,169 @@ fn run_prefetch(
         return;
     }
 
+    let parallel = match policy {
+        CloudflareReadPolicy::Coordinated => MAX_PREFETCH_PARALLEL_COORDINATED,
+        CloudflareReadPolicy::Legacy => MAX_PREFETCH_PARALLEL_LEGACY,
+    };
+
     // Fetch missing packs in parallel waves while streaming straight into PackCache temp files.
-    for chunk in missing.chunks(MAX_PREFETCH_PARALLEL) {
-        if cancel.load(Ordering::Acquire) {
+    for chunk in missing.chunks(parallel) {
+        if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
             return;
+        }
+        if policy == CloudflareReadPolicy::Coordinated {
+            while coordinator.should_bg_yield() {
+                if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
         let (budget, avail) = cache.effective_budget_bytes();
         if avail < 128 * 1024 * 1024 || cache.cached_bytes() >= budget {
             return;
         }
-        let observer = CancelObserver(cancel);
+        let observer = CancelObserver(
+            cancel,
+            (policy == CloudflareReadPolicy::Coordinated).then_some(coordinator.as_ref()),
+        );
         if chunk.len() == 1 {
             let (digest, expected) = chunk[0];
-            let key = format!("packs/{}", super::codec::hex_encode(&digest));
-            let _ = cache.put_pack_streaming(&digest, expected, |out| {
-                r2.download_file_observed(&key, None, out, Some(&observer))
-                    .map_err(s3_to_persistence)
-            });
+            prefetch_one_pack(
+                cache,
+                r2,
+                &observer,
+                cancel,
+                digest,
+                expected,
+                metrics,
+                coordinator,
+                policy,
+            );
             continue;
         }
         std::thread::scope(|scope| {
             for (digest, len) in chunk {
-                if cancel.load(Ordering::Acquire) {
+                if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
                     return;
                 }
-                let key = format!("packs/{}", super::codec::hex_encode(digest));
                 let expected = *len;
                 let d = *digest;
                 let obs = &observer;
                 let _ = std::thread::Builder::new()
                     .name("layerfs-cf-prefetch-w".to_owned())
                     .spawn_scoped(scope, move || {
-                        if cancel.load(Ordering::Acquire) {
+                        if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
                             return;
                         }
-                        let _ = cache.put_pack_streaming(&d, expected, |out| {
-                            r2.download_file_observed(&key, None, out, Some(obs))
-                                .map_err(s3_to_persistence)
-                        });
+                        prefetch_one_pack(
+                            cache,
+                            r2,
+                            obs,
+                            cancel,
+                            d,
+                            expected,
+                            metrics,
+                            coordinator,
+                            policy,
+                        );
                     });
             }
         });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefetch_one_pack(
+    cache: &PackCache,
+    r2: &S3Client,
+    observer: &CancelObserver<'_>,
+    cancel: &AtomicBool,
+    digest: [u8; 32],
+    expected: usize,
+    metrics: &ReadMetricsRecorder,
+    coordinator: &Arc<InFlightCoordinator>,
+    policy: CloudflareReadPolicy,
+) {
+    if observer.stopped() {
+        return;
+    }
+    if policy == CloudflareReadPolicy::Coordinated {
+        while coordinator.should_bg_yield() {
+            if observer.stopped() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if cache.has_pack(&digest) {
+            metrics.note_bg_skipped_active();
+            return;
+        }
+    }
+    let leader_guard = if policy == CloudflareReadPolicy::Coordinated {
+        match coordinator.join_or_start(FlightKey {
+            digest,
+            expected_len: expected,
+        }) {
+            JoinResult::Leader(guard) => Some(guard),
+            JoinResult::Wait(_) | JoinResult::Bypass => {
+                metrics.note_bg_skipped_active();
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let key = format!("packs/{}", super::codec::hex_encode(&digest));
+    metrics.record_download_fingerprint(&digest);
+    let mut downloaded_bytes = 0u64;
+    let res = cache.put_pack_streaming_origin(&digest, expected, true, |out| {
+        match r2.download_file_observed(&key, None, out, Some(observer)) {
+            Ok(n) => {
+                downloaded_bytes = n;
+                Ok(n)
+            }
+            Err(RemoteError::Cancelled | RemoteError::Stopped) => {
+                Err(layerfs_storage::port::PersistenceError::BackendUnavailable)
+            }
+            Err(e) => Err(s3_to_persistence(e)),
+        }
+    });
+    if downloaded_bytes > 0 || res.is_err() {
+        metrics.note_bg_prefetch_request(downloaded_bytes);
+    }
+    match res {
+        Ok(true) => {
+            if let Some(guard) = leader_guard {
+                guard.complete_disk();
+            }
+            metrics.note_bg_completed();
+            metrics.note_cache_bytes(cache.cached_bytes());
+        }
+        Ok(false) => {
+            if let Some(guard) = leader_guard {
+                guard.fail();
+            }
+            if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
+                metrics.note_bg_cancelled();
+            } else if cache.has_pack(&digest) {
+                metrics.note_bg_skipped_active();
+            } else {
+                metrics.note_integrity_rejection();
+                metrics.note_bg_failed();
+            }
+        }
+        Err(_) => {
+            if let Some(guard) = leader_guard {
+                guard.fail();
+            }
+            if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
+                metrics.note_bg_cancelled();
+            } else {
+                metrics.note_bg_failed();
+            }
+        }
     }
 }
 

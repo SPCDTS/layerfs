@@ -5,6 +5,7 @@ use crate::backend::{
         acquisition::CloudflareAcquisition,
         client::{DoClient, DoError},
         codec::{hex_decode, hex_encode, JsonValue},
+        coordination::InFlightCoordinator,
         history::CloudflareSession,
         lease::LeaseHandle,
         local_catalog::{store_cache_dir, LocalCatalog, OpenMetadata},
@@ -12,6 +13,7 @@ use crate::backend::{
         objects::CloudflareStorage,
         pack_cache::PackCache,
         prefetch::PrefetchHandle,
+        read_metrics::ReadMetricsRecorder,
     },
     Engine,
 };
@@ -28,6 +30,18 @@ use std::time::Duration;
 pub use crate::backend::cloudflare::acquisition::CloudflareAcquisition as Acquisition;
 pub use crate::backend::cloudflare::history::CloudflareLaneHold;
 pub use crate::backend::cloudflare::objects::CloudflareStorage as Storage;
+pub use crate::backend::cloudflare::read_metrics::CloudflareReadMetrics;
+
+/// Read & prefetch coordination strategy for [`CloudflareStorage`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CloudflareReadPolicy {
+    /// Coordinated in-flight coalescing, foreground-priority prefetch, and
+    /// adaptive range-to-whole promotion based on short-term coverage, reuse, and cache budget.
+    #[default]
+    Coordinated,
+    /// Legacy uncoordinated read and eager 16-way prefetch behavior.
+    Legacy,
+}
 
 const DEFAULT_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const DEFAULT_PREFETCH_PACKS: usize = 64;
@@ -94,6 +108,10 @@ pub struct CloudflareSelection {
     pub machine: String,
     /// Holder label recorded in DO mount leases.
     pub holder: String,
+    /// Enables bounded, privacy-safe read/prefetch diagnostics on [`CloudflareStorage`].
+    pub enable_read_metrics: bool,
+    /// Read and prefetch coordination strategy.
+    pub read_policy: CloudflareReadPolicy,
 }
 
 impl fmt::Debug for CloudflareSelection {
@@ -110,6 +128,8 @@ impl fmt::Debug for CloudflareSelection {
             .field("io_timeout", &self.io_timeout)
             .field("machine", &self.machine)
             .field("holder", &self.holder)
+            .field("enable_read_metrics", &self.enable_read_metrics)
+            .field("read_policy", &self.read_policy)
             .finish()
     }
 }
@@ -135,6 +155,8 @@ impl CloudflareSelection {
             io_timeout: Duration::from_secs(30),
             machine: "host".to_owned(),
             holder: format!("pid-{}", std::process::id()),
+            enable_read_metrics: false,
+            read_policy: CloudflareReadPolicy::Coordinated,
         }
     }
 
@@ -394,6 +416,12 @@ impl CloudflareHandles {
             .try_into()
             .map_err(|_| PersistenceError::Malformed)?;
 
+        let metrics = Arc::new(ReadMetricsRecorder::new(selection.enable_read_metrics));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let coordinator = Arc::new(InFlightCoordinator::new(
+            Arc::clone(&closed),
+            Arc::clone(&metrics),
+        ));
         let lease = writable.then(|| {
             LeaseHandle::start(
                 Arc::clone(&client),
@@ -407,6 +435,9 @@ impl CloudflareHandles {
                 Arc::clone(&cache),
                 Arc::clone(&r2),
                 selection.prefetch_max_packs,
+                Arc::clone(&metrics),
+                Arc::clone(&coordinator),
+                selection.read_policy,
             ))
         } else {
             None
@@ -422,6 +453,10 @@ impl CloudflareHandles {
             resolved_binding.clone(),
             lease,
             prefetch,
+            metrics,
+            coordinator,
+            closed,
+            selection.read_policy,
         ));
         let session = Arc::new(CloudflareSession::new(
             Arc::clone(&storage),

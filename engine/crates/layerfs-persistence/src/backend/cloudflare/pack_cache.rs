@@ -46,6 +46,8 @@ struct LruNode {
 struct CacheEntry {
     size: u64,
     slot: usize,
+    prefetched: bool,
+    used_by_fg: bool,
 }
 
 #[derive(Debug)]
@@ -156,10 +158,17 @@ impl CacheIndex {
     }
 
     fn record_insert(&mut self, digest: [u8; 32], size: u64) {
+        self.record_insert_with_origin(digest, size, false);
+    }
+
+    fn record_insert_with_origin(&mut self, digest: [u8; 32], size: u64, prefetched: bool) {
         if let Some(existing) = self.entries.get_mut(&digest) {
             let prev_size = existing.size;
             let slot = existing.slot;
             existing.size = size;
+            if !prefetched {
+                existing.prefetched = false;
+            }
             self.total_bytes = self.total_bytes.saturating_sub(prev_size).saturating_add(size);
             if self.tail != Some(slot) {
                 self.unlink_slot(slot);
@@ -169,8 +178,25 @@ impl CacheIndex {
         }
         let slot = self.alloc_slot(digest);
         self.push_back_slot(slot);
-        self.entries.insert(digest, CacheEntry { size, slot });
+        self.entries.insert(
+            digest,
+            CacheEntry {
+                size,
+                slot,
+                prefetched,
+                used_by_fg: false,
+            },
+        );
         self.total_bytes = self.total_bytes.saturating_add(size);
+    }
+
+    fn mark_fg_use(&mut self, digest: &[u8; 32]) -> Option<u64> {
+        let entry = self.entries.get_mut(digest)?;
+        if entry.prefetched && !entry.used_by_fg {
+            entry.used_by_fg = true;
+            return Some(entry.size);
+        }
+        None
     }
 
     fn remove_open_fd(&mut self, digest: &[u8; 32]) {
@@ -326,6 +352,14 @@ impl PackCache {
         (cap, avail)
     }
 
+    pub(crate) fn can_cache_len(&self, len: usize) -> bool {
+        if self.configured_max_bytes == 0 || len == 0 {
+            return false;
+        }
+        let (budget, avail) = self.effective_budget_bytes();
+        avail >= WAL_HEADROOM_BYTES && budget >= len as u64
+    }
+
     pub(crate) fn has_pack(&self, digest: &[u8; 32]) -> bool {
         if let Ok(idx) = self.index.lock() {
             if idx.entries.contains_key(digest) {
@@ -404,7 +438,8 @@ impl PackCache {
         }
         let cached = Arc::new(CachedFile { file, len: file_len });
         if let Ok(mut idx) = self.index.lock() {
-            idx.record_insert(*digest, file_len);
+            let keep_prefetched = idx.entries.get(digest).is_some_and(|e| e.prefetched);
+            idx.record_insert_with_origin(*digest, file_len, keep_prefetched);
             idx.insert_open_fd(*digest, Arc::clone(&cached));
         }
         Some(cached)
@@ -585,10 +620,11 @@ impl PackCache {
 
     /// Streams an immutable pack into a temp `.part` file while hashing SHA-256,
     /// then syncs and atomically promotes it into `PackCache`.
-    pub(crate) fn put_pack_streaming<F>(
+    pub(crate) fn put_pack_streaming_origin<F>(
         &self,
         digest: &[u8; 32],
         expected_len: usize,
+        prefetched: bool,
         fetch: F,
     ) -> Result<bool, PersistenceError>
     where
@@ -636,9 +672,13 @@ impl PackCache {
         }
         if let Ok(mut idx) = self.index.lock() {
             idx.remove_open_fd(digest);
-            idx.record_insert(*digest, expected_len as u64);
+            idx.record_insert_with_origin(*digest, expected_len as u64, prefetched);
         }
         Ok(true)
+    }
+
+    pub(crate) fn mark_fg_use(&self, digest: &[u8; 32]) -> Option<u64> {
+        self.index.lock().ok()?.mark_fg_use(digest)
     }
 
     pub(crate) fn cached_bytes(&self) -> u64 {

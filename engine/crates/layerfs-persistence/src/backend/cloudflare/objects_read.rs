@@ -1,5 +1,7 @@
 //! Parallel R2 pack/range read execution and `read_scoped_pack` helpers for [`CloudflareStorage`].
+use super::super::coordination::{check_not_closed, FlightKey};
 use super::{CloudflareStorage, MAX_PARALLEL_R2, SPAN_FILL};
+use crate::config::cloudflare::CloudflareReadPolicy;
 use layerfs_storage::location::PackInfo;
 use layerfs_storage::policy::PACK_LIMIT;
 use layerfs_storage::port::{
@@ -16,9 +18,16 @@ pub(super) fn read_scoped_pack_impl(
     if id <= 0 {
         return Err(PersistenceError::Malformed);
     }
+    if storage.read_policy == CloudflareReadPolicy::Coordinated {
+        check_not_closed(&storage.closed)?;
+    }
     let infos = storage.read_pack_infos(&[id])?;
     let (info, directory) = infos.into_iter().next().ok_or(PersistenceError::Missing)?;
     if let Some(handle) = storage.cache.get_handle(info.key.as_bytes(), info.length)? {
+        storage.metrics.note_fg_cache_hit_whole();
+        if let Some(used_bytes) = storage.cache.mark_fg_use(info.key.as_bytes()) {
+            storage.metrics.note_prefetched_pack_used(used_bytes);
+        }
         return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
             if let Some(end) = offset.checked_add(dst.len()) {
                 if end <= directory.len() {
@@ -232,10 +241,47 @@ pub(super) fn fetch_group_reads_parallel(
             }
         };
         let span_bytes: usize = spans.iter().map(|(s, e)| e - s).sum();
-        let whole_efficient = (spans.len() == 1 && spans[0] == (0, read.pack.length))
-            || (read.pack.length <= PACK_LIMIT
-                && spans.len() > 2
-                && span_bytes >= read.pack.length / 2);
+        let whole_efficient = match storage.read_policy {
+            CloudflareReadPolicy::Legacy => {
+                (spans.len() == 1 && spans[0] == (0, read.pack.length))
+                    || (read.pack.length <= PACK_LIMIT
+                        && spans.len() > 2
+                        && span_bytes >= read.pack.length / 2)
+            }
+            CloudflareReadPolicy::Coordinated => {
+                if spans.len() == 1 && spans[0] == (0, read.pack.length) {
+                    true
+                } else {
+                    let fkey = FlightKey {
+                        digest: *read.pack.key.as_bytes(),
+                        expected_len: read.pack.length,
+                    };
+                    let inflight = storage.coordinator.find_active(&fkey).is_some();
+                    let (access_count, prev_covered_est, covered_est) = storage
+                        .access_tracker
+                        .lock()
+                        .map(|mut t| {
+                            t.record_spans(*read.pack.key.as_bytes(), read.pack.length, &spans)
+                        })
+                        .unwrap_or((1, 0, span_bytes));
+                    let cache_ok = storage.cache.can_cache_len(read.pack.length);
+                    let multi_range_dense =
+                        spans.len() > 2 && span_bytes >= read.pack.length / 2;
+                    let reuse_worth_caching = (access_count == 2
+                        && prev_covered_est < read.pack.length / 2
+                        && covered_est < (read.pack.length * 3) / 4)
+                        || access_count >= 3;
+                    let promote = inflight
+                        || (read.pack.length <= PACK_LIMIT
+                            && cache_ok
+                            && (multi_range_dense || reuse_worth_caching));
+                    if promote && (reuse_worth_caching || multi_range_dense) {
+                        storage.metrics.note_range_to_whole_promotion();
+                    }
+                    promote
+                }
+            }
+        };
         if whole_efficient {
             jobs.push(FetchJob::WholeForRanges {
                 task_pos,
