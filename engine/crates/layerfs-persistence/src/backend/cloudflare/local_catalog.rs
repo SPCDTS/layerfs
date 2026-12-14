@@ -1,92 +1,33 @@
 //! Local replicated SQLite catalog (`<cache_dir>/cloudflare/<store_hash>/catalog.sqlite`).
-use super::catalog_apply::{apply_change_entry, apply_snapshot_row, apply_store_totals};
+#[path = "local_catalog_stage.rs"]
+mod stage;
+
+use super::catalog_apply::{apply_change_entry, apply_snapshot_row, normalize_r2_prefix};
 use super::client::{parse_change_entries, ChangeEntry, DoClient, DoError};
-use super::codec::{hex_decode, hex_encode, JsonValue};
-use super::schema::{ensure_schema, open_connection, open_readonly_probe, SCHEMA_VERSION};
+use super::codec::{hex_encode, JsonValue};
+use super::schema::{
+    ensure_schema, open_connection, open_reader_connection, open_readonly_probe,
+    open_staging_connection, prepare_existing_catalog_for_replace, seal_staging_as_wal,
+    verify_staging_foreign_keys, SCHEMA_VERSION,
+};
+use super::snapshot_bin::compute_snapshot_binding_digest;
 use crate::backend::error::BackendError;
 use crate::backend::sqlite::session::rows;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
+use stage::{
+    acquire_rehydrate_lock, acquire_rehydrate_lock_shared, acquire_rehydrate_lock_shared_if_exists,
+    cleanup_staging_files, rehydrate_snapshot_stage, write_sync_state, RehydrateLock,
+    SnapshotAttemptError, StagingGuard,
+};
+pub(crate) use stage::{CatalogOpenStats, OpenMetadata};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 static REHYDRATE_NONCE: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Debug)]
-pub(crate) struct InlineSync {
-    pub(crate) reset_required: bool,
-    pub(crate) entries: Vec<ChangeEntry>,
-    pub(crate) has_more: bool,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct OpenMetadata {
-    pub(crate) catalog_id: [u8; 32],
-    pub(crate) incarnation: i64,
-    pub(crate) r2_prefix: String,
-    pub(crate) head_seq: u64,
-    pub(crate) snapshot_seq: u64,
-    pub(crate) compacted_seq: u64,
-    pub(crate) binding_key: Option<Vec<u8>>,
-    pub(crate) store_policy: Option<JsonValue>,
-    pub(crate) history_meta: Option<JsonValue>,
-    pub(crate) inline_sync: Option<InlineSync>,
-}
-
-impl OpenMetadata {
-    pub(crate) fn from_open_json(v: &JsonValue) -> Result<Self, BackendError> {
-        let catalog_hex = v.get_str("catalog_id").ok_or(BackendError::Integrity)?;
-        let catalog_bytes = hex_decode(catalog_hex).ok_or(BackendError::Integrity)?;
-        let catalog_id: [u8; 32] = catalog_bytes
-            .try_into()
-            .map_err(|_| BackendError::Integrity)?;
-        let incarnation = v.get_i64("incarnation").ok_or(BackendError::Integrity)?;
-        let r2_prefix = v.get_str("r2_prefix").unwrap_or("").to_owned();
-        let schema_version = v.get_i64("schema_version").unwrap_or(SCHEMA_VERSION);
-        if schema_version != SCHEMA_VERSION {
-            return Err(BackendError::Integrity);
-        }
-        let head_seq = v.get_u64("head_seq").unwrap_or(0);
-        let snapshot_seq = v.get_u64("snapshot_seq").unwrap_or(0);
-        let compacted_seq = v.get_u64("compacted_seq").unwrap_or(0);
-        let binding_key = match v.opt_str("binding_key") {
-            Some(Some(hex)) => Some(hex_decode(hex).ok_or(BackendError::Integrity)?),
-            _ => None,
-        };
-        let inline_sync = match v.get("sync") {
-            Some(sync_val) if !matches!(sync_val, JsonValue::Null) => {
-                let reset_required = sync_val.get_bool("reset_required").unwrap_or(false);
-                let has_more = sync_val.get_bool("has_more").unwrap_or(false);
-                let entries = sync_val
-                    .get("entries")
-                    .map(parse_change_entries)
-                    .transpose()
-                    .map_err(DoError::into_backend)?
-                    .unwrap_or_default();
-                Some(InlineSync {
-                    reset_required,
-                    entries,
-                    has_more,
-                })
-            }
-            _ => None,
-        };
-        Ok(Self {
-            catalog_id,
-            incarnation,
-            r2_prefix,
-            head_seq,
-            snapshot_seq,
-            compacted_seq,
-            binding_key,
-            store_policy: v.get("store_policy").cloned(),
-            history_meta: v.get("history_meta").cloned(),
-            inline_sync,
-        })
-    }
-}
 
 pub(crate) fn store_hash(store_key: &str) -> String {
     let digest = Sha256::digest(store_key.as_bytes());
@@ -101,10 +42,13 @@ pub(crate) fn store_cache_dir(cache_dir: &Path, store_key: &str) -> PathBuf {
 pub(crate) struct LocalCatalog {
     store_dir: PathBuf,
     db_path: PathBuf,
+    r2_prefix: String,
+    binding_key: Mutex<Option<Vec<u8>>>,
     sync_lock: Mutex<()>,
     writer: Mutex<Option<Connection>>,
     reader: Mutex<Option<Connection>>,
     applied_seq: AtomicU64,
+    last_stats: Mutex<CatalogOpenStats>,
 }
 
 impl LocalCatalog {
@@ -119,13 +63,26 @@ impl LocalCatalog {
         let catalog = Self {
             store_dir,
             db_path,
+            r2_prefix: meta.r2_prefix.clone(),
+            binding_key: Mutex::new(meta.binding_key.clone()),
             sync_lock: Mutex::new(()),
             writer: Mutex::new(None),
             reader: Mutex::new(None),
             applied_seq: AtomicU64::new(0),
+            last_stats: Mutex::new(CatalogOpenStats::default()),
         };
-        catalog.ensure_current(client, meta)?;
+        let mut stats = CatalogOpenStats::default();
+        let t_total = Instant::now();
+        catalog.ensure_current(client, meta, &mut stats)?;
+        stats.total_ns = t_total.elapsed().as_nanos() as u64;
+        if let Ok(mut g) = catalog.last_stats.lock() {
+            *g = stats;
+        }
         Ok(catalog)
+    }
+
+    pub(crate) fn last_stats(&self) -> CatalogOpenStats {
+        self.last_stats.lock().map(|g| *g).unwrap_or_default()
     }
 
     pub(crate) fn probe_since_seq(
@@ -135,7 +92,7 @@ impl LocalCatalog {
         expected_catalog_id: Option<[u8; 32]>,
     ) -> Option<u64> {
         let (seq, cid, _inc, prefix) = Self::probe_catalog_state(cache_dir, store_key)?;
-        if prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix) {
+        if normalize_r2_prefix(&prefix) != normalize_r2_prefix(raw_r2_prefix) {
             return None;
         }
         if let Some(expected_cid) = expected_catalog_id {
@@ -150,24 +107,46 @@ impl LocalCatalog {
         cache_dir: &Path,
         store_key: &str,
     ) -> Option<(u64, [u8; 32], i64, String)> {
-        let db_path = store_cache_dir(cache_dir, store_key).join("catalog.sqlite");
+        let store_dir = store_cache_dir(cache_dir, store_key);
+        let db_path = store_dir.join("catalog.sqlite");
         if !db_path.exists() {
             return None;
         }
+        let _shared = acquire_rehydrate_lock_shared_if_exists(&store_dir);
         let conn = open_readonly_probe(&db_path).ok()?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .ok()?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return None;
+        }
         let row: Option<(i64, Vec<u8>, i64, String)> = conn
             .query_row(
-                "SELECT applied_seq, catalog_id, catalog_incarnation, r2_prefix FROM cf_sync_state WHERE id = 1",
+                "SELECT applied_seq, catalog_id, catalog_incarnation, r2_prefix
+                 FROM cf_sync_state WHERE id = 1",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
             .ok()?;
         let (seq_i64, cid, inc, prefix) = row?;
-        if seq_i64 < 0 {
+        if seq_i64 < 0 || inc < 1 {
             return None;
         }
         let cid: [u8; 32] = cid.try_into().ok()?;
+        let hm: Option<(Vec<u8>, i64)> = conn
+            .query_row(
+                "SELECT catalog_id, catalog_incarnation FROM history_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()?;
+        if let Some((hm_cid, hm_inc)) = hm {
+            if hm_cid.as_slice() != cid.as_slice() || hm_inc != inc {
+                return None;
+            }
+        }
         Some((seq_i64 as u64, cid, inc, prefix))
     }
 
@@ -179,33 +158,70 @@ impl LocalCatalog {
         self.applied_seq.load(Ordering::Acquire)
     }
 
-    fn ensure_current(&self, client: &DoClient, meta: &OpenMetadata) -> Result<(), BackendError> {
+    pub(crate) fn close_connections(&self) {
+        if let Ok(_guard) = self.sync_lock.lock() {
+            self.reset_connections_locked();
+        }
+    }
+
+    fn ensure_current(
+        &self,
+        client: &DoClient,
+        meta: &OpenMetadata,
+        stats: &mut CatalogOpenStats,
+    ) -> Result<(), BackendError> {
         let _guard = self.sync_lock.lock().map_err(|_| BackendError::Integrity)?;
         let inline_reset = meta.inline_sync.as_ref().is_some_and(|s| s.reset_required);
         if !inline_reset && self.db_path.exists() {
-            if let Ok(seq) = self.check_existing_matches(meta) {
-                self.applied_seq.store(seq, Ordering::Release);
-                if seq < meta.head_seq {
-                    self.finish_sync_from_open(client, meta)?;
+            let t_probe = Instant::now();
+            let shared_lock = acquire_rehydrate_lock_shared(&self.store_dir)?;
+            match self.check_existing_matches(meta) {
+                Ok(seq) => {
+                    stats.probe_ns += t_probe.elapsed().as_nanos() as u64;
+                    if seq >= meta.head_seq {
+                        self.ensure_reader_open_locked()?;
+                        stats.warm_hit = true;
+                        self.applied_seq.store(seq, Ordering::Release);
+                        drop(shared_lock);
+                        return Ok(());
+                    }
                 }
-                return Ok(());
+                Err(BackendError::Busy) => return Err(BackendError::Busy),
+                Err(_) => stats.probe_ns += t_probe.elapsed().as_nanos() as u64,
             }
+            drop(shared_lock);
         }
         let lock = acquire_rehydrate_lock(&self.store_dir)?;
         self.reset_connections_locked();
         if !inline_reset && self.db_path.exists() {
-            if let Ok(seq) = self.check_existing_matches(meta) {
-                self.applied_seq.store(seq, Ordering::Release);
-                if seq < meta.head_seq {
-                    self.finish_sync_from_open(client, meta)?;
+            match self.check_existing_matches(meta) {
+                Ok(seq) => {
+                    self.ensure_reader_open_locked()?;
+                    stats.warm_hit = true;
+                    self.applied_seq.store(seq, Ordering::Release);
+                    if seq < meta.head_seq {
+                        self.finish_sync_from_open(client, meta, Some(&lock), Some(stats))?;
+                        if let Ok(mut w) = self.writer.lock() {
+                            *w = None;
+                        }
+                    }
+                    drop(lock);
+                    return Ok(());
                 }
-                drop(lock);
-                return Ok(());
+                Err(BackendError::Busy) => return Err(BackendError::Busy),
+                Err(_) => {}
             }
         }
-        let base_seq = self.rehydrate_without_sync_locked(client, meta)?;
+        let base_seq = self.rehydrate_without_sync_locked(client, meta, stats)?;
         if base_seq < meta.head_seq {
-            self.sync_locked(client)?;
+            if meta.snapshot_seq == 0 {
+                self.sync_locked_with_stats(client, 2, Some(&lock), Some(stats))?;
+            } else {
+                self.finish_sync_from_open(client, meta, Some(&lock), Some(stats))?;
+            }
+            if let Ok(mut w) = self.writer.lock() {
+                *w = None;
+            }
         }
         drop(lock);
         Ok(())
@@ -215,14 +231,27 @@ impl LocalCatalog {
         &self,
         client: &DoClient,
         meta: &OpenMetadata,
+        held_lock: Option<&RehydrateLock>,
+        mut stats: Option<&mut CatalogOpenStats>,
     ) -> Result<u64, BackendError> {
         if let Some(inline) = meta.inline_sync.as_ref() {
             if !inline.reset_required {
-                let (seq, gap) = if inline.entries.is_empty() {
-                    (self.applied_seq(), false)
+                let current_seq = self.applied_seq();
+                let unapplied_count = inline
+                    .entries
+                    .iter()
+                    .filter(|e| e.seq > current_seq)
+                    .count() as u64;
+                let t0 = Instant::now();
+                let (seq, gap) = if unapplied_count == 0 {
+                    (current_seq, false)
                 } else {
                     let res = self.apply_entries_locked(&inline.entries, false)?;
                     self.applied_seq.store(res.0, Ordering::Release);
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.sync_entries += unapplied_count;
+                        s.sync_apply_ns += t0.elapsed().as_nanos() as u64;
+                    }
                     res
                 };
                 if !gap && !inline.has_more && seq >= meta.head_seq {
@@ -231,11 +260,20 @@ impl LocalCatalog {
                 }
             }
         }
-        self.sync_locked(client)
+        self.sync_locked_with_stats(client, 2, held_lock, stats)
     }
 
     fn check_existing_matches(&self, meta: &OpenMetadata) -> Result<u64, BackendError> {
         let conn = open_readonly_probe(&self.db_path)?;
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .map_err(|e| match rows::error(e) {
+                BackendError::Busy => BackendError::Busy,
+                _ => BackendError::Stale,
+            })?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(BackendError::Stale);
+        }
         let row: Option<(i64, Vec<u8>, i64, String)> = conn
             .query_row(
                 "SELECT applied_seq, catalog_id, catalog_incarnation, r2_prefix
@@ -244,14 +282,17 @@ impl LocalCatalog {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
-            .map_err(|_| BackendError::Stale)?;
+            .map_err(|e| match rows::error(e) {
+                BackendError::Busy => BackendError::Busy,
+                _ => BackendError::Stale,
+            })?;
         let Some((seq_i64, cid, inc, prefix)) = row else {
             return Err(BackendError::Stale);
         };
         if seq_i64 < 0
             || cid.as_slice() != meta.catalog_id
             || inc != meta.incarnation
-            || prefix != meta.r2_prefix
+            || normalize_r2_prefix(&prefix) != normalize_r2_prefix(&meta.r2_prefix)
         {
             return Err(BackendError::Stale);
         }
@@ -260,6 +301,14 @@ impl LocalCatalog {
             return Err(BackendError::Stale);
         }
         Ok(seq)
+    }
+
+    fn ensure_reader_open_locked(&self) -> Result<(), BackendError> {
+        let mut r = self.reader.lock().map_err(|_| BackendError::Integrity)?;
+        if r.is_none() {
+            *r = Some(open_reader_connection(&self.db_path)?);
+        }
+        Ok(())
     }
 
     fn reset_connections_locked(&self) {
@@ -275,6 +324,7 @@ impl LocalCatalog {
         &self,
         client: &DoClient,
         meta: &OpenMetadata,
+        stats: &mut CatalogOpenStats,
     ) -> Result<u64, BackendError> {
         self.reset_connections_locked();
         let nonce = REHYDRATE_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -282,80 +332,35 @@ impl LocalCatalog {
             "catalog.staging.{}.{nonce}.sqlite",
             std::process::id()
         ));
-        cleanup_sqlite_files(&staging);
+        cleanup_staging_files(&staging);
         let mut staging_guard = StagingGuard {
             path: staging.clone(),
             armed: true,
         };
 
-        let mut stage_conn = open_connection(&staging, true)?;
-        ensure_schema(&stage_conn)?;
-
-        let base_seq: u64 = if meta.snapshot_seq > 0 {
-            let tx = stage_conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| rows::error(e))?;
-            tx.execute_batch("PRAGMA defer_foreign_keys = ON;")
-                .map_err(|e| rows::error(e))?;
-            let mut snapshot_seq_seen = meta.snapshot_seq;
-            let mut totals_row: Option<JsonValue> = None;
-            let mut snapshot_err: Option<BackendError> = None;
-
-            client
-                .stream_snapshot(None, |line| {
-                    let val = match JsonValue::parse(line) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            snapshot_err = Some(BackendError::Integrity);
-                            return Ok(());
+        let (stage_conn, base_seq) = if meta.snapshot_seq > 0 {
+            stats.used_snapshot = true;
+            match rehydrate_snapshot_stage(&staging, client, meta, true, stats) {
+                Ok(res) => res,
+                Err(SnapshotAttemptError::FallbackToNdjson) => {
+                    cleanup_staging_files(&staging);
+                    match rehydrate_snapshot_stage(&staging, client, meta, false, stats) {
+                        Ok(res) => res,
+                        Err(SnapshotAttemptError::FallbackToNdjson) => {
+                            return Err(BackendError::Integrity);
                         }
-                    };
-                    match val.get_str("type") {
-                        Some("header") => {
-                            if let Some(s) = val.get_u64("snapshot_seq") {
-                                snapshot_seq_seen = s;
-                            }
-                            if let Some(sv) = val.get_i64("schema_version") {
-                                if sv != SCHEMA_VERSION {
-                                    snapshot_err = Some(BackendError::Integrity);
-                                }
-                            }
-                        }
-                        Some("row") => {
-                            let Some(table) = val.get_str("table") else {
-                                snapshot_err = Some(BackendError::Integrity);
-                                return Ok(());
-                            };
-                            let Some(row) = val.get("row") else {
-                                snapshot_err = Some(BackendError::Integrity);
-                                return Ok(());
-                            };
-                            match apply_snapshot_row(&tx, table, row) {
-                                Ok(Some(totals)) => totals_row = Some(totals),
-                                Ok(None) => {}
-                                Err(err) => snapshot_err = Some(err),
-                            }
-                        }
-                        Some("footer") => {
-                            if let Some(s) = val.get_u64("snapshot_seq") {
-                                snapshot_seq_seen = s;
-                            }
-                        }
-                        _ => snapshot_err = Some(BackendError::Integrity),
+                        Err(SnapshotAttemptError::Fatal(err)) => return Err(err),
                     }
-                    Ok(())
-                })
-                .map_err(DoError::into_backend)?;
-            if let Some(err) = snapshot_err {
-                return Err(err);
+                }
+                Err(SnapshotAttemptError::Fatal(err)) => return Err(err),
             }
-            if let Some(totals) = totals_row.as_ref() {
-                apply_store_totals(&tx, totals)?;
-            }
-            write_sync_state(&tx, snapshot_seq_seen, meta)?;
-            tx.commit().map_err(|e| rows::error(e))?;
-            snapshot_seq_seen
         } else {
+            let t_schema = Instant::now();
+            let mut stage_conn = open_staging_connection(&staging)?;
+            ensure_schema(&stage_conn)?;
+            stats.schema_ns += t_schema.elapsed().as_nanos() as u64;
+
+            let t_fin = Instant::now();
             let tx = stage_conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| rows::error(e))?;
@@ -365,26 +370,55 @@ impl LocalCatalog {
             if let Some(hm) = meta.history_meta.as_ref() {
                 let _ = apply_snapshot_row(&tx, "history_meta", hm)?;
             }
-            write_sync_state(&tx, 0, meta)?;
+            let mut seq = 0u64;
+            if let Some(inline) = meta.inline_sync.as_ref() {
+                if !inline.reset_required && !inline.entries.is_empty() {
+                    let t_apply = Instant::now();
+                    let mut applied_count = 0u64;
+                    for entry in &inline.entries {
+                        if entry.seq <= seq {
+                            continue;
+                        }
+                        if entry.seq != seq + 1 {
+                            break;
+                        }
+                        apply_change_entry(&tx, entry)?;
+                        seq = entry.seq;
+                        applied_count += 1;
+                    }
+                    stats.sync_entries += applied_count;
+                    stats.sync_apply_ns += t_apply.elapsed().as_nanos() as u64;
+                }
+            }
+            write_sync_state(&tx, seq, meta)?;
             tx.commit().map_err(|e| rows::error(e))?;
-            0
+            verify_staging_foreign_keys(&stage_conn)?;
+            stats.snapshot_finish_ns += t_fin.elapsed().as_nanos() as u64;
+            (stage_conn, seq)
         };
 
-        stage_conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-            .map_err(|e| rows::error(e))?;
-        drop(stage_conn);
-
-        cleanup_sidecars(&self.db_path);
+        let t_fin2 = Instant::now();
+        // Seal staging cleanly in WAL mode with zero sidecars before atomic rename,
+        // and checkpoint/close any prior catalog.sqlite via SQLite itself (no manual sidecar unlink).
+        seal_staging_as_wal(stage_conn)?;
+        prepare_existing_catalog_for_replace(&self.db_path)?;
         fs::rename(&staging, &self.db_path).map_err(|_| BackendError::Rejected)?;
         staging_guard.armed = false;
-        cleanup_sidecars(&staging);
-        // Switch newly renamed catalog.sqlite into WAL mode while still holding
-        // `catalog.rehydrate.lock` so concurrent openers never contend on WAL init.
-        let reader_conn = open_connection(&self.db_path, false)?;
+        // Keep `wal_init_conn` open until after `open_reader_connection` acquires its handle so
+        // closing the write handle under `catalog.rehydrate.lock` never triggers last-close WAL teardown races.
+        let wal_init_conn = open_connection(&self.db_path, false)?;
+        let reader_conn = open_reader_connection(&self.db_path)?;
         if let Ok(mut r) = self.reader.lock() {
             *r = Some(reader_conn);
         }
+        if base_seq < meta.head_seq {
+            if let Ok(mut w) = self.writer.lock() {
+                *w = Some(wal_init_conn);
+            }
+        } else {
+            let _ = wal_init_conn.close();
+        }
+        stats.snapshot_finish_ns += t_fin2.elapsed().as_nanos() as u64;
 
         self.applied_seq.store(base_seq, Ordering::Release);
         Ok(base_seq)
@@ -460,69 +494,124 @@ impl LocalCatalog {
         })
     }
 
-    fn reset_from_open_locked(&self, client: &DoClient) -> Result<(u64, u64), BackendError> {
+    fn reset_from_open_with_lock(
+        &self,
+        client: &DoClient,
+        _lock: &RehydrateLock,
+        stats: Option<&mut CatalogOpenStats>,
+    ) -> Result<(u64, u64), BackendError> {
+        let mut open_fields = vec![
+            ("schema_version", JsonValue::Int(SCHEMA_VERSION)),
+            ("r2_prefix", JsonValue::Str(self.r2_prefix.clone())),
+            ("cold_inline_sync", JsonValue::Bool(true)),
+            ("sync_limit", JsonValue::Int(256)),
+        ];
+        let known_binding = self.binding_key.lock().ok().and_then(|g| g.clone());
+        if let Some(ref b) = known_binding {
+            open_fields.push(("binding_key", JsonValue::Str(hex_encode(b))));
+        } else {
+            open_fields.push(("discover", JsonValue::Bool(true)));
+        }
         let open_json = client
-            .post_checked(
-                "/v1/open",
-                &JsonValue::object([("discover", JsonValue::Bool(true))]),
-            )
+            .post_checked("/v1/open", &JsonValue::object(open_fields))
             .map_err(DoError::into_backend)?;
-        let meta = OpenMetadata::from_open_json(&open_json)?;
-        let lock = acquire_rehydrate_lock(&self.store_dir)?;
-        self.reset_connections_locked();
-        if self.db_path.exists() {
-            if let Ok(seq) = self.check_existing_matches(&meta) {
-                self.applied_seq.store(seq, Ordering::Release);
-                drop(lock);
-                return Ok((seq, meta.head_seq));
+        let mut meta = OpenMetadata::from_open_json(&open_json)?;
+        if meta.binding_digest.is_none() {
+            meta.binding_digest = known_binding
+                .as_deref()
+                .map(compute_snapshot_binding_digest);
+        }
+        if meta.binding_key.is_some() {
+            if let Ok(mut g) = self.binding_key.lock() {
+                *g = meta.binding_key.clone();
             }
         }
-        let seq = self.rehydrate_without_sync_locked(client, &meta)?;
-        drop(lock);
+        self.reset_connections_locked();
+        if self.db_path.exists() {
+            match self.check_existing_matches(&meta) {
+                Ok(seq) => {
+                    self.ensure_reader_open_locked()?;
+                    self.applied_seq.store(seq, Ordering::Release);
+                    return Ok((seq, meta.head_seq));
+                }
+                Err(BackendError::Busy) => return Err(BackendError::Busy),
+                Err(_) => {}
+            }
+        }
+        let mut local_stats = CatalogOpenStats::default();
+        let seq = {
+            let st = stats.unwrap_or(&mut local_stats);
+            self.rehydrate_without_sync_locked(client, &meta, st)?
+        };
         Ok((seq, meta.head_seq))
     }
 
     fn sync_locked(&self, client: &DoClient) -> Result<u64, BackendError> {
-        self.sync_locked_with_budget(client, 2)
+        self.sync_locked_with_stats(client, 2, None, None)
     }
 
-    fn sync_locked_with_budget(
+    fn sync_locked_with_stats(
         &self,
         client: &DoClient,
         mut reset_budget: u8,
+        held_lock: Option<&RehydrateLock>,
+        mut stats: Option<&mut CatalogOpenStats>,
     ) -> Result<u64, BackendError> {
         let mut after_seq = self.read_applied_seq_locked()?;
         loop {
-            let reply =
-                match client.get_checked(&format!("/v1/sync?after_seq={after_seq}&limit=256")) {
-                    Ok(v) => v,
-                    Err(DoError::Http {
-                        status: 409,
-                        ref code,
-                        ..
-                    }) if code == "compacted"
-                        || code == "stale_store"
-                        || code == "incarnation_mismatch" =>
-                    {
-                        if reset_budget == 0 {
-                            return Err(BackendError::Stale);
-                        }
-                        reset_budget -= 1;
-                        let (seq, head_seq) = self.reset_from_open_locked(client)?;
-                        after_seq = seq;
-                        if after_seq >= head_seq {
-                            break;
-                        }
-                        continue;
+            let t_rpc = Instant::now();
+            let reply = match client
+                .get_checked(&format!("/v1/sync?after_seq={after_seq}&limit=256"))
+            {
+                Ok(v) => {
+                    if let Some(s) = stats.as_deref_mut() {
+                        s.sync_rpc_ns += t_rpc.elapsed().as_nanos() as u64;
                     }
-                    Err(err) => return Err(err.into_backend()),
-                };
+                    v
+                }
+                Err(DoError::Http {
+                    status: 409,
+                    ref code,
+                    ..
+                }) if code == "compacted"
+                    || code == "stale_store"
+                    || code == "incarnation_mismatch" =>
+                {
+                    if reset_budget == 0 {
+                        return Err(BackendError::Stale);
+                    }
+                    reset_budget -= 1;
+                    let (seq, head_seq) = if let Some(lock) = held_lock {
+                        self.reset_from_open_with_lock(client, lock, stats.as_deref_mut())?
+                    } else {
+                        let lock = acquire_rehydrate_lock(&self.store_dir)?;
+                        let res =
+                            self.reset_from_open_with_lock(client, &lock, stats.as_deref_mut())?;
+                        drop(lock);
+                        res
+                    };
+                    after_seq = seq;
+                    if after_seq >= head_seq {
+                        break;
+                    }
+                    continue;
+                }
+                Err(err) => return Err(err.into_backend()),
+            };
             if reply.get_bool("reset_required") == Some(true) {
                 if reset_budget == 0 {
                     return Err(BackendError::Stale);
                 }
                 reset_budget -= 1;
-                let (seq, head_seq) = self.reset_from_open_locked(client)?;
+                let (seq, head_seq) = if let Some(lock) = held_lock {
+                    self.reset_from_open_with_lock(client, lock, stats.as_deref_mut())?
+                } else {
+                    let lock = acquire_rehydrate_lock(&self.store_dir)?;
+                    let res =
+                        self.reset_from_open_with_lock(client, &lock, stats.as_deref_mut())?;
+                    drop(lock);
+                    res
+                };
                 after_seq = seq;
                 if after_seq >= head_seq {
                     break;
@@ -531,6 +620,7 @@ impl LocalCatalog {
             }
             let head_seq = reply.get_u64("head_seq").unwrap_or(after_seq);
             let has_more = reply.get_bool("has_more").unwrap_or(false);
+            let t_apply = Instant::now();
             let entries = reply
                 .get("entries")
                 .map(parse_change_entries)
@@ -539,7 +629,13 @@ impl LocalCatalog {
                 .unwrap_or_default();
 
             if !entries.is_empty() {
+                if let Some(s) = stats.as_deref_mut() {
+                    s.sync_entries += entries.len() as u64;
+                }
                 after_seq = self.apply_entries_locked(&entries, true)?.0;
+            }
+            if let Some(s) = stats.as_deref_mut() {
+                s.sync_apply_ns += t_apply.elapsed().as_nanos() as u64;
             }
             self.applied_seq.store(after_seq, Ordering::Release);
 
@@ -579,7 +675,7 @@ impl LocalCatalog {
     ) -> Result<T, BackendError> {
         let mut guard = self.reader.lock().map_err(|_| BackendError::Integrity)?;
         if guard.is_none() {
-            *guard = Some(open_connection(&self.db_path, false)?);
+            *guard = Some(open_reader_connection(&self.db_path)?);
         }
         let conn = guard.as_mut().ok_or(BackendError::Integrity)?;
         f(conn)
@@ -631,75 +727,4 @@ fn read_seq_in_tx(tx: &Transaction<'_>) -> Result<u64, BackendError> {
         .query_row([], |r| r.get(0))
         .map_err(|e| rows::error(e))?;
     Ok(seq.max(0) as u64)
-}
-
-fn write_sync_state(
-    tx: &Transaction<'_>,
-    seq: u64,
-    meta: &OpenMetadata,
-) -> Result<(), BackendError> {
-    tx.prepare_cached(
-        "INSERT OR REPLACE INTO cf_sync_state (id, applied_seq, catalog_id, catalog_incarnation, r2_prefix)
-         VALUES (1, ?1, ?2, ?3, ?4)",
-    )
-    .map_err(|e| rows::error(e))?
-    .execute(params![
-        seq as i64,
-        meta.catalog_id.as_slice(),
-        meta.incarnation,
-        meta.r2_prefix.as_str(),
-    ])
-    .map_err(|e| rows::error(e))?;
-    Ok(())
-}
-
-fn normalize_r2_prefix(raw: &str) -> String {
-    let trimmed = raw.trim_matches('/');
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        format!("{trimmed}/")
-    }
-}
-
-fn cleanup_sidecars(db_path: &Path) {
-    let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-    let shm = PathBuf::from(format!("{}-shm", db_path.display()));
-    let _ = fs::remove_file(&wal);
-    let _ = fs::remove_file(&shm);
-}
-
-fn cleanup_sqlite_files(db_path: &Path) {
-    let _ = fs::remove_file(db_path);
-    cleanup_sidecars(db_path);
-}
-
-struct StagingGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl Drop for StagingGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            cleanup_sqlite_files(&self.path);
-        }
-    }
-}
-
-fn acquire_rehydrate_lock(store_dir: &Path) -> Result<nix::fcntl::Flock<fs::File>, BackendError> {
-    let lock_path = store_dir.join("catalog.rehydrate.lock");
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|_| BackendError::Rejected)?;
-    loop {
-        match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive) {
-            Ok(guard) => return Ok(guard),
-            Err((returned, nix::errno::Errno::EINTR)) => file = returned,
-            Err(_) => return Err(BackendError::Rejected),
-        }
-    }
 }

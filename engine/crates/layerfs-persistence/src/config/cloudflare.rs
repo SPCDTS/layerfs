@@ -521,13 +521,16 @@ impl CloudflareHandles {
                 if let Some(seq) = since_seq {
                     open_fields.push(("since_seq", JsonValue::Int(seq as i64)));
                     open_fields.push(("sync_limit", JsonValue::Int(256)));
+                } else {
+                    open_fields.push(("cold_inline_sync", JsonValue::Bool(true)));
+                    open_fields.push(("sync_limit", JsonValue::Int(256)));
                 }
                 client
                     .post_checked("/v1/open", &JsonValue::object(open_fields))
                     .map_err(DoError::into_persistence)?
             }
         };
-        let meta = OpenMetadata::from_open_json(&open_reply)?;
+        let mut meta = OpenMetadata::from_open_json(&open_reply)?;
         if meta.r2_prefix.trim_matches('/') != selection.r2.prefix.trim_matches('/') {
             return Err(PersistenceError::Refused {
                 status: "r2_prefix mismatch".to_owned(),
@@ -548,6 +551,11 @@ impl CloudflareHandles {
         if derived_cid.to_bytes() != meta.catalog_id {
             return Err(PersistenceError::Malformed);
         }
+        meta.binding_digest = Some(
+            crate::backend::cloudflare::snapshot_bin::compute_snapshot_binding_digest(
+                &resolved_binding,
+            ),
+        );
 
         let catalog = Arc::new(LocalCatalog::open_or_rehydrate(
             &selection.cache_dir,

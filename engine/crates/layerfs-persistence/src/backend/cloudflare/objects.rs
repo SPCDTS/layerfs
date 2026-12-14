@@ -183,7 +183,8 @@ impl CloudflareStorage {
         self.catalog.sync(&self.client).map_err(Into::into)
     }
 
-    /// Cancels background prefetch, aborts in-flight read waiters, and releases the active DO mount lease.
+    /// Cancels background prefetch, aborts in-flight read waiters, releases the active DO mount lease,
+    /// and closes local catalog SQLite handles.
     pub fn close(&self) {
         if !self.is_derived_reader {
             self.coordinator.signal_close();
@@ -197,6 +198,9 @@ impl CloudflareStorage {
             if let Some(mut handle) = guard.take() {
                 handle.stop_and_release();
             }
+        }
+        if !self.is_derived_reader {
+            self.catalog.close_connections();
         }
     }
 

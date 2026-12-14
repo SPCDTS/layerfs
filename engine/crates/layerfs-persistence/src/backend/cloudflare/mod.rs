@@ -18,4 +18,5 @@ pub(crate) mod pack_cache;
 pub(crate) mod prefetch;
 pub(crate) mod read_metrics;
 pub(crate) mod schema;
+pub(crate) mod snapshot_bin;
 pub(crate) mod statements;

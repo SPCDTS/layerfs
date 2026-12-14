@@ -328,12 +328,18 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
       },
     };
 
-    if (sinceSeq !== null) {
+    const syncAfter =
+      sinceSeq !== null
+        ? sinceSeq
+        : body.cold_inline_sync === true && cfMeta.head_seq > cfMeta.snapshot_seq
+          ? cfMeta.snapshot_seq
+          : null;
+    if (syncAfter !== null) {
       const syncPage = readSyncPageWithMeta(
         sql,
         cfMeta,
         historyMeta,
-        sinceSeq,
+        syncAfter,
         syncLimit,
         MAX_INLINE_SYNC_BYTES,
       );
@@ -489,15 +495,20 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         if (seqParamRaw !== null && !Number.isFinite(seqParam)) {
           throw new StoreHttpError(400, "invalid_input", "seq must be an integer");
         }
+        const formatRaw = url.searchParams.get("format") ?? "ndjson";
+        if (formatRaw !== "ndjson" && formatRaw !== "bin") {
+          throw new StoreHttpError(400, "invalid_input", "format must be ndjson or bin");
+        }
         const res = await fetchSnapshotStream(
           this.ctx.storage.sql,
           this.env.PACKS_BUCKET,
           seqParam,
+          formatRaw,
         );
         return new Response(res.stream, {
           status: 200,
           headers: {
-            "Content-Type": "application/x-ndjson",
+            "Content-Type": res.contentType,
             "X-Layerfs-Seq": String(res.headSeq),
             "X-Layerfs-Incarnation": String(res.incarnation),
             "X-Layerfs-Snapshot-Seq": String(res.snapshotSeq),

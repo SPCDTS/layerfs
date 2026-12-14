@@ -2,9 +2,12 @@
 //! inside `BEGIN IMMEDIATE` transactions.
 use super::client::ChangeEntry;
 use super::codec::{b64_decode, hex_decode, JsonValue};
+use super::local_catalog::OpenMetadata;
+use super::schema::SCHEMA_VERSION;
 use crate::backend::error::BackendError;
 use crate::backend::sqlite::session::rows;
 use rusqlite::{params, Transaction};
+use std::time::Instant;
 
 pub(super) fn err_integrity() -> BackendError {
     BackendError::Integrity
@@ -761,3 +764,104 @@ pub(super) fn insert_gc_intent(tx: &Transaction<'_>, row: &JsonValue) -> Result<
     Ok(())
 }
 
+pub(crate) fn normalize_r2_prefix(raw: &str) -> String {
+    let trimmed = raw.trim_matches('/');
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_ndjson_line(
+    line: &str,
+    tx: &Transaction<'_>,
+    meta: &OpenMetadata,
+    snapshot_seq_seen: &mut u64,
+    totals_row: &mut Option<JsonValue>,
+    snapshot_err: &mut Option<BackendError>,
+    parse_ns: &mut u64,
+    apply_ns: &mut u64,
+    snap_bytes: &mut u64,
+    snap_rows: &mut u64,
+) {
+    *snap_bytes += line.len() as u64 + 1;
+    let t_p = Instant::now();
+    let val = match JsonValue::parse(line) {
+        Ok(v) => v,
+        Err(_) => {
+            *parse_ns += t_p.elapsed().as_nanos() as u64;
+            *snapshot_err = Some(BackendError::Integrity);
+            return;
+        }
+    };
+    *parse_ns += t_p.elapsed().as_nanos() as u64;
+    if snapshot_err.is_some() {
+        return;
+    }
+    match val.get_str("type") {
+        Some("header") => {
+            if let Some(s) = val.get_u64("snapshot_seq") {
+                *snapshot_seq_seen = s;
+            }
+            if let Some(sv) = val.get_i64("schema_version") {
+                if sv != SCHEMA_VERSION {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(cid_hex) = val.get_str("catalog_id") {
+                if hex_decode(cid_hex).as_deref() != Some(&meta.catalog_id) {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(inc) = val.get_i64("incarnation") {
+                if inc != meta.incarnation {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(prefix) = val.get_str("r2_prefix") {
+                if prefix != meta.r2_prefix
+                    && normalize_r2_prefix(prefix) != normalize_r2_prefix(&meta.r2_prefix)
+                {
+                    *snapshot_err = Some(BackendError::Integrity);
+                }
+            }
+        }
+        Some("row") => {
+            let Some(table) = val.get_str("table") else {
+                *snapshot_err = Some(BackendError::Integrity);
+                return;
+            };
+            let Some(row) = val.get("row") else {
+                *snapshot_err = Some(BackendError::Integrity);
+                return;
+            };
+            *snap_rows += 1;
+            let t_a = Instant::now();
+            match apply_snapshot_row(tx, table, row) {
+                Ok(Some(totals)) => *totals_row = Some(totals),
+                Ok(None) => {}
+                Err(err) => *snapshot_err = Some(err),
+            }
+            *apply_ns += t_a.elapsed().as_nanos() as u64;
+        }
+        Some("footer") => {
+            if let Some(s) = val.get_u64("snapshot_seq") {
+                if s != *snapshot_seq_seen {
+                    *snapshot_err = Some(BackendError::Integrity);
+                    return;
+                }
+            }
+            if let Some(rc) = val.get_u64("row_count") {
+                if rc != *snap_rows {
+                    *snapshot_err = Some(BackendError::Integrity);
+                }
+            }
+        }
+        _ => *snapshot_err = Some(BackendError::Integrity),
+    }
+}
