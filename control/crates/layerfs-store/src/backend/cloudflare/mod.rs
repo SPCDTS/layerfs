@@ -7,3 +7,4 @@ pub mod login;
 pub mod open;
 pub mod probe_cache;
 pub mod reach;
+pub mod resume;

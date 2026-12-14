@@ -10,7 +10,7 @@ generate them, and
 the private stdio MCP server [`mcp/`](mcp) (`@layerfs/mcp`: one generated tool
 per call, `work` and `admin` profiles). The design is in
 [docs/architecture/api](../docs/architecture/api/README.md). The package is the
-library's call table as ten families of functions, 92 calls in all:
+library's call table as ten families of functions, 93 calls in all:
 
 | Family | Calls |
 | --- | --- |

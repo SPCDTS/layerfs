@@ -468,6 +468,18 @@ fn parse_health_status(status: u16, body: &[u8]) -> Result<String> {
     let json_body = String::from_utf8_lossy(body);
     if let Ok(val) = layerfs_home::json::parse(json_body.trim()) {
         if let Some(version) = val.get_text("server_version") {
+            if let Some(rest) = version.strip_prefix("layerfs-cf/") {
+                let major = rest.split('.').next().unwrap_or("");
+                if major != "1" {
+                    return Err(at_step(
+                        refused(
+                            "Unsupported",
+                            format!("incompatible Cloudflare Worker server_version `{version}`"),
+                        ),
+                        ConnectionStep::Schema,
+                    ));
+                }
+            }
             return Ok(version.to_owned());
         }
     }

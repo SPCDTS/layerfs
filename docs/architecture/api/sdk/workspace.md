@@ -34,6 +34,7 @@ The `workspace` calls: list mounted Workspaces, mount a Branch as a writable tre
 | --- | --- | --- |
 | [`workspace.list`](#workspacelist) | `{ items: [{ workspace, branch }] }` | `work` |
 | [`workspace.mount`](#workspacemount) | `{ workspace, path }` | `admin` |
+| [`workspace.resume`](#workspaceresume) | `{ outcome, ws, path, last_completed_step }` | `admin` |
 | [`workspace.exec`](#workspaceexec) | `{ exit_code, stdout, stderr }` (+ `output_held` when set) | `work` |
 | [`workspace.cancel`](#workspacecancel) | `{ signal }`, `{ already_ended }` or `{ unknown }` | `work` |
 | [`workspace.commit`](#workspacecommit) | `{ commit }` | `work` |
@@ -750,6 +751,29 @@ remedies. `--detail` includes all checked nodes. In the CLI, `--fail-on`
 sets which finding status exits 1.
 
 Source: [`workspace.doctor`](../../../../api/crates/layerfs-api/src/families/workspace/doctor.rs).
+
+### workspace.resume
+
+```text
+CLI     layerfs workspace resume --config-stdin [--path P] [--timeout-ms MS]
+Node    await layerfs.workspace.resume({ config, path, timeout_ms })
+```
+
+Single-call host-mode (`--host`) recovery entrypoint for a stateless container or host: validates configuration, acquires a bounded per-target lock, cleans up dead daemons or disconnected mounts, checks credentials/compatibility/binding without implicit creation, and verifies the mounted tree, daemon binding, and Cloudflare Store lease. `mount.host: false` and non-`"host"` `mount.sandbox` values are refused `InvalidInput`. Passing rotated credentials or a changed Store endpoint while an existing daemon is still running on the target path refuses `Conflict` without discarding dirty writes until the caller unmounts and re-runs `workspace.resume`.
+
+| Argument | Kind | Rule |
+| --- | --- | --- |
+| `config` option | secret content | JSON configuration and short-lived credentials, read from stdin only (`--config-stdin`) |
+| `path` option | text | mount target path; must match `mount.path` if both are specified |
+| `timeout_ms` option | int | overall recovery timeout in milliseconds (default `30000`) |
+
+| Answer | Keys |
+| --- | --- |
+| short | `outcome`; when set: `ws`, `path`, `missing`, `failed_step`, `last_completed_step`, `error`, `message` |
+| long | `ok, outcome, ws, sandbox, name, path, project, store, branch, base, base_layer, root, workspace_id, namespace, daemon_pid, lease_id, missing, failed_step, last_completed_step, steps, duration_ms, error, message` |
+| call | writes one redacted call-log line; MCP `admin` |
+
+Source: [`workspace.resume`](../../../../api/crates/layerfs-api/src/families/workspace/resume.rs), [`resume/`](../../../../control/crates/layerfs-workspace/src/resume).
 
 ## Family errors
 

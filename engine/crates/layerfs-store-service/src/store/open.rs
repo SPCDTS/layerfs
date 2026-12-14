@@ -658,7 +658,8 @@ fn open_cloudflare(
         )?
         .with_merge_scratch(writer.storage.merge_scratch())
         .with_committer(committer)
-        .with_mount_on_writer(),
+        .with_mount_on_writer()
+        .with_cloudflare(writer.storage.clone()),
     );
     Ok(OpenedStore {
         store,

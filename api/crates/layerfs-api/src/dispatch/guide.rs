@@ -473,6 +473,21 @@ const ARGS: &[(&str, &str, &str)] = &[
         "end the project's Store daemon there and close its Workspaces (uncommitted changes lost), then start another, when it is busy or, with --host, runs another build and serves Workspaces; without it such a mount is refused Busy naming them",
     ),
     (
+        "workspace.resume",
+        "config",
+        "JSON recovery config and short-lived credentials, read from stdin only (--config-stdin)",
+    ),
+    (
+        "workspace.resume",
+        "path",
+        "mount target directory; checked against mount.path when both are given",
+    ),
+    (
+        "workspace.resume",
+        "timeout_ms",
+        "overall recovery timeout in milliseconds (default 30000)",
+    ),
+    (
         "workspace.exec",
         "cwd",
         "the folder it starts in, from the Workspace's root",
@@ -866,6 +881,10 @@ const EXAMPLES: &[(&str, &str)] = &[
     (
         "workspace.mount",
         "layerfs workspace mount shop/web work --sandbox box",
+    ),
+    (
+        "workspace.resume",
+        "layerfs workspace resume --config-stdin --path /workspace --json < resume.json",
     ),
     (
         "workspace.exec",

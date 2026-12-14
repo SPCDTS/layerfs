@@ -444,6 +444,13 @@ export interface WorkspaceMountOptions extends CallOptions {
   force?: boolean;
 }
 
+/** Options of `workspace.resume`; an unknown option is refused. */
+export interface WorkspaceResumeOptions extends CallOptions {
+  config: Content;
+  path?: string;
+  timeout_ms?: WholeNumber;
+}
+
 /** Options of `workspace.exec`; an unknown option is refused. */
 export interface WorkspaceExecOptions extends CallOptions {
   cwd?: string;
@@ -801,6 +808,8 @@ export interface WorkspaceFamily {
   list(options?: WorkspaceListOptions): Promise<Result>;
   /** mount a project's Branch in a Sandbox, or on this host */
   mount(project: string, branch: string, options?: WorkspaceMountOptions): Promise<Result>;
+  /** recover an existing Workspace in one call, validating daemon, mount, binding, and lease */
+  resume(options: WorkspaceResumeOptions): Promise<Result>;
   /** run one bash command in a Workspace */
   exec(workspace: string, command: string, options?: WorkspaceExecOptions): Promise<Result>;
   /** end the commands running in a Workspace, or one of them */

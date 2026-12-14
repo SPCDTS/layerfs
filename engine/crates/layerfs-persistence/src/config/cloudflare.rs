@@ -29,6 +29,7 @@ use std::time::Duration;
 
 pub use crate::backend::cloudflare::acquisition::CloudflareAcquisition as Acquisition;
 pub use crate::backend::cloudflare::history::CloudflareLaneHold;
+pub use crate::backend::cloudflare::lease::CloudflareLeaseStatus;
 pub use crate::backend::cloudflare::objects::CloudflareStorage as Storage;
 pub use crate::backend::cloudflare::read_metrics::CloudflareReadMetrics;
 

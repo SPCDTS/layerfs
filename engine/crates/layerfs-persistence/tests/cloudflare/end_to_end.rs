@@ -755,3 +755,27 @@ fn cloudflare_fork_or_ensure_on_held_stale_session_validates_source_and_returns_
     handles_b.close();
     handles_a.close();
 }
+
+#[test]
+fn cloudflare_verify_lease_unavailable_preserves_unavailable_status() {
+    let srv = MockServers::start();
+    let cache = TempDir::new("lease-unavail-cache");
+    let sel = make_selection(&srv, cache.path());
+    let cfg = HistoryCatalogConfig {
+        binding_key: b"cf-lease-binding-key".to_vec(),
+        cursor_key: [99u8; 32],
+        incarnation: 1,
+    };
+
+    let handles = CloudflareHandles::create(&sel, StoragePolicy::default(), &cfg).unwrap();
+    assert!(handles.storage.verify_lease().unwrap().unwrap().active);
+    drop(srv);
+    let _ = handles.storage.verify_lease();
+    match handles.storage.verify_lease() {
+        Err(layerfs_storage::port::PersistenceError::Refused { status }) => {
+            assert!(status.contains("unavailable"), "status={status}");
+        }
+        other => panic!("expected unavailable Refused, got {other:?}"),
+    }
+    handles.close();
+}

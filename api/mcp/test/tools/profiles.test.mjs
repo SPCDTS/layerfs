@@ -13,10 +13,10 @@ const nameOf = (spec) => `${spec.family}.${spec.call}`;
 
 test("every call is in exactly one bucket, and admin adds the work bucket", () => {
   assert.deepEqual(check(table), []);
-  assert.equal(table.length, 92);
+  assert.equal(table.length, 93);
   const buckets = table.map(bucketOf);
   assert.equal(buckets.filter((bucket) => bucket === "work").length, 17);
-  assert.equal(buckets.filter((bucket) => bucket === "admin").length, 75);
+  assert.equal(buckets.filter((bucket) => bucket === "admin").length, 76);
   assert.ok(buckets.every((bucket) => bucket === "work" || bucket === "admin"));
   // every entry names its own profile (call surface 2.0); the monitoring calls
   // a UI polls (machine.stats, files, log) are `full` rows
@@ -24,7 +24,7 @@ test("every call is in exactly one bucket, and admin adds the work bucket", () =
   const work = tools(table, "work").map(nameOf);
   const admin = tools(table, "admin").map(nameOf);
   assert.equal(work.length, 17);
-  assert.equal(admin.length, 92);
+  assert.equal(admin.length, 93);
   for (const name of ["store.verify", "project.verify"]) {
     assert.ok(admin.includes(name) && !work.includes(name));
   }

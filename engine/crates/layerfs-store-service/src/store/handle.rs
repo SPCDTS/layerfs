@@ -118,6 +118,8 @@ pub struct Store {
     /// demand (#819's PostgreSQL read-only open): its reads plan as a
     /// PostgreSQL writer's Store plans them (#818).
     read_session_batches: bool,
+    /// Cloudflare storage session for lease inspection/refresh when backed by Cloudflare.
+    cloudflare: Option<Arc<layerfs_persistence::CloudflareStorage>>,
     /// Dropped after the readers so SQLite can clean up WAL and SHM on its
     /// last writable close. Keep it the last field: fields drop in
     /// declaration order.
@@ -241,8 +243,33 @@ impl Store {
             mount_on_writer: false,
             last_logical: Mutex::default(),
             read_session_batches: false,
+            cloudflare: None,
             sqlite_writer: None,
         })
+    }
+    pub(crate) fn with_cloudflare(
+        mut self,
+        cloudflare: Arc<layerfs_persistence::CloudflareStorage>,
+    ) -> Self {
+        self.cloudflare = Some(cloudflare);
+        self
+    }
+    /// Returns the Cloudflare DO mount lease status, refreshing via one heartbeat if `refresh` is true.
+    pub fn cloudflare_lease(
+        &self,
+        refresh: bool,
+    ) -> Result<
+        Option<layerfs_persistence::CloudflareLeaseStatus>,
+        layerfs_storage::port::PersistenceError,
+    > {
+        let Some(cf) = &self.cloudflare else {
+            return Ok(None);
+        };
+        if refresh {
+            cf.verify_lease()
+        } else {
+            Ok(cf.lease_status())
+        }
     }
     pub(crate) fn with_deferred_sqlite_writer(
         mut self,

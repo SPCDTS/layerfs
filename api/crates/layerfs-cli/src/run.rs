@@ -262,9 +262,11 @@ fn one(call: &layerfs_api::Call, words: &[String]) -> ExitCode {
     crate::signals::answered(output::completed(printed, text, command_exit, fail))
 }
 
-/// Whether the doctor's rollup matches `--fail-on` or the bucket write
-/// test reported a failed step or retained object.
+/// Whether the doctor's rollup matches `--fail-on`, the bucket write test
+/// reported a failed step or retained object, or `workspace.resume` reported
+/// an uncreated missing resource.
 fn fails(value: &SdkValue, call: &layerfs_api::Call, fail_on: layerfs_api::FailOn) -> bool {
     (is_doctor(call) && fail_on.fails(output::doctor_status(value)))
         || (call.name() == "backup.test_write" && value.get("ok") == Some(&SdkValue::Bool(false)))
+        || (call.name() == "workspace.resume" && value.get_text("outcome") == Some("missing"))
 }

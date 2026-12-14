@@ -38,7 +38,7 @@ check and proves a missing, renamed or extra call is reported.
 
 <!-- BEGIN GENERATED: api/scripts/coverage-doc.mjs -->
 
-92 calls in 10 families, counted from the Node table. Calls present: Node 92, CLI 92, MCP 92 (17 in `work`, 75 admin only).
+93 calls in 10 families, counted from the Node table. Calls present: Node 93, CLI 93, MCP 93 (17 in `work`, 76 admin only).
 
 Front-end problems: none.
 
@@ -92,6 +92,7 @@ Front-end problems: none.
 | `sandbox.doctor` | sandbox | full, on_progress() | yes | yes (--progress) | admin |
 | `workspace.list` | - | sandbox, project, by, limit, cursor | yes | yes | yes |
 | `workspace.mount` | project, branch | sandbox, host, path, name, writeback, force | yes | yes | admin |
+| `workspace.resume` | - | config, path, timeout_ms | yes | yes | admin |
 | `workspace.exec` | workspace, command | cwd, env, stdin, stream, stdout(), stderr(), on_progress() | yes | yes (--progress, --stream) | yes |
 | `workspace.cancel` | workspace | exec | yes | yes | yes |
 | `workspace.commit` | workspace | message, expected, force | yes | yes | yes |
