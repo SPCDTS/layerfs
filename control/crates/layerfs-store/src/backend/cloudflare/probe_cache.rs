@@ -9,7 +9,6 @@ use layerfs_home::disk;
 use layerfs_home::json;
 use layerfs_persistence::{CloudflareHandles, CloudflareSelection};
 use layerfs_protocol::sdk::{hex, SdkValue};
-use layerfs_storage::port::PersistenceError;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -63,23 +62,6 @@ pub fn cache_path(cache_dir: &Path, store_key: &str) -> PathBuf {
 pub fn invalidate(cache_dir: &Path, store_key: &str) {
     let path = cache_path(cache_dir, store_key);
     let _ = std::fs::remove_file(path);
-}
-
-/// Invalidates the probe cache when an open or history operation fails due to
-/// auth, binding, unavailability, or protocol/integrity mismatch.
-pub fn invalidate_on_persistence_error(
-    cache_dir: &Path,
-    store_key: &str,
-    err: &PersistenceError,
-) {
-    match err {
-        PersistenceError::Busy => {}
-        PersistenceError::Refused { .. }
-        | PersistenceError::BackendUnavailable
-        | PersistenceError::Missing
-        | PersistenceError::Malformed
-        | PersistenceError::Uncertain => invalidate(cache_dir, store_key),
-    }
 }
 
 /// Stores a freshly verified live probe result in `probe_cache.json` (`0600`).

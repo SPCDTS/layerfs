@@ -29,6 +29,8 @@ pub struct MockState {
     pub changes: Vec<(u64, String, String)>, // (seq, kind, payload_json)
     pub r2_objects: BTreeMap<String, Vec<u8>>,
     pub stacks: BTreeMap<String, (String, String, String, String, String)>, // id -> (name, scope, profile, head_layer, root)
+    pub layers: BTreeMap<String, (String, String)>, // id -> (stack, root)
+    pub commits: BTreeMap<String, (String, String, String, Option<String>)>, // id -> (stack, root, base_layer, parent)
     pub branches: BTreeMap<String, (String, String, String, Option<String>)>, // id -> (stack, name, base, head)
     pub scope_alloc: BTreeMap<String, i64>,
     pub lane_token: Option<String>,
@@ -447,6 +449,10 @@ fn dispatch_do(
             if let Some(b) = st.branches.get_mut(&branch_hex) {
                 b.3 = Some(cid_hex.clone());
             }
+            st.commits.insert(
+                cid_hex.clone(),
+                (stack_hex.clone(), root_hex.clone(), base_hex.clone(), parent_hex.clone()),
+            );
             let run_hex = parent_hex.clone().unwrap_or_else(|| cid_hex.clone());
             let depth = if parent_hex.is_some() { 2 } else { 1 };
             st.head_seq += 1;
@@ -507,6 +513,7 @@ fn handle_history_op(
                 stack.clone(),
                 (name.clone(), scope.clone(), profile.clone(), gen_hex.clone(), root.clone()),
             );
+            st.layers.insert(gen_hex.clone(), (stack.clone(), root.clone()));
             let rec = format!(
                 r#"{{"id":"{stack}","name":"{name}","scope":"{scope}","profile":"{profile}","head_layer":"{gen_hex}"}}"#
             );
@@ -519,7 +526,107 @@ fn handle_history_op(
             let stack = json_str(body_str, "stack").unwrap();
             let branch = json_str(body_str, "branch").unwrap();
             let name = json_str(body_str, "name").unwrap();
-            let base = json_str(body_str, "layer").unwrap_or_else(|| st.stacks[&stack].3.clone());
+            let ensure = body_str.contains("\"ensure\":true");
+            let src_slice = body_str.split("\"source\":").nth(1).unwrap_or(body_str);
+            let src_kind = json_str(src_slice, "kind").unwrap_or_else(|| "layer".to_owned());
+
+            if src_kind == "layer" {
+                let layer = json_str(src_slice, "layer").unwrap();
+                let Some((l_stack, _)) = st.layers.get(&layer) else {
+                    return (
+                        404,
+                        "application/json",
+                        vec![],
+                        br#"{"error":{"code":"missing_layer","message":"source layer not found"}}"#.to_vec(),
+                    );
+                };
+                if l_stack != &stack {
+                    return (
+                        409,
+                        "application/json",
+                        vec![],
+                        br#"{"error":{"code":"integrity","message":"layer ownership mismatch"}}"#.to_vec(),
+                    );
+                }
+            } else if src_kind == "commit" {
+                let src_branch = json_str(src_slice, "branch").unwrap();
+                let src_commit = json_str(src_slice, "commit").unwrap();
+                let Some((b_stack, _, _, b_head)) = st.branches.get(&src_branch) else {
+                    return (
+                        404,
+                        "application/json",
+                        vec![],
+                        br#"{"error":{"code":"missing_branch","message":"source branch not found"}}"#.to_vec(),
+                    );
+                };
+                if b_stack != &stack {
+                    return (
+                        409,
+                        "application/json",
+                        vec![],
+                        br#"{"error":{"code":"integrity","message":"branch ownership mismatch"}}"#.to_vec(),
+                    );
+                }
+                if !st.commits.contains_key(&src_commit) {
+                    return (
+                        404,
+                        "application/json",
+                        vec![],
+                        br#"{"error":{"code":"missing_commit","message":"source commit not found"}}"#.to_vec(),
+                    );
+                }
+                let mut cur = b_head.clone();
+                let mut found = false;
+                while let Some(c) = cur {
+                    if c == src_commit {
+                        found = true;
+                        break;
+                    }
+                    cur = st.commits.get(&c).and_then(|row| row.3.clone());
+                }
+                if !found {
+                    return (
+                        409,
+                        "application/json",
+                        vec![],
+                        br#"{"error":{"code":"not_in_history","message":"commit not in history"}}"#.to_vec(),
+                    );
+                }
+            }
+
+            if let Some((ex_stack, ex_name, ex_base, ex_head)) = st.branches.get(&branch).cloned() {
+                if !ensure {
+                    let body = format!(
+                        r#"{{"error":{{"code":"name_taken","message":"branch exists"}},"holder_kind":"branch","name":"{name}","state":"live"}}"#
+                    );
+                    return (409, "application/json", vec![], body.into_bytes());
+                }
+                if ex_stack != stack || ex_name != name {
+                    return (
+                        409,
+                        "application/json",
+                        vec![],
+                        br#"{"error":{"code":"integrity","message":"branch identity mismatch"}}"#.to_vec(),
+                    );
+                }
+                let s = &st.stacks[&stack];
+                let base_root = st.layers[&ex_base].1.clone();
+                let head_root = ex_head.as_ref().map(|h| st.commits[h].1.clone());
+                let effective_root = head_root.clone().unwrap_or_else(|| base_root.clone());
+                let head_json = opt_json_str(ex_head.as_deref());
+                let head_root_json = opt_json_str(head_root.as_deref());
+                let snap = format!(
+                    r#"{{"branch":{{"id":"{branch}","stack":"{stack}","name":"{name}","base_layer":"{ex_base}","head_commit":{head_json},"forked_from":"{ex_base}"}},"head_root":{head_root_json},"base_root":"{base_root}","effective_root":"{effective_root}","scope":"{}","profile":"{}"}}"#,
+                    s.1, s.2
+                );
+                let resp = format!(
+                    r#"{{"op":"fork","result":{{"existing":true,"snapshot":{snap}}},"head_seq":{},"incarnation":{},"change_entries":[]}}"#,
+                    st.head_seq, st.incarnation
+                );
+                return (200, "application/json", vec![], resp.into_bytes());
+            }
+
+            let base = json_str(src_slice, "layer").unwrap_or_else(|| st.stacks[&stack].3.clone());
             st.branches.insert(branch.clone(), (stack.clone(), name.clone(), base.clone(), None));
             let s = &st.stacks[&stack];
             let snap = format!(
@@ -546,6 +653,10 @@ fn handle_history_op(
                 opt_json_str(attempt_hex.as_deref())
             );
             st.branches.get_mut(&branch_hex).unwrap().3 = Some(cid_hex.clone());
+            st.commits.insert(
+                cid_hex.clone(),
+                (stack_hex.clone(), root_hex.clone(), base_hex.clone(), parent_hex.clone()),
+            );
             let run_hex = parent_hex.unwrap_or_else(|| cid_hex.clone());
             let p = format!(
                 r#"{{"commit":{commit_json},"commit_lineage":{{"commit_id":"{cid_hex}","run":"{run_hex}","depth":1,"newest":{serial},"merged":null}},"branch_advance":{{"branch_id":"{branch_hex}","head_commit_id":"{cid_hex}"}}}}"#

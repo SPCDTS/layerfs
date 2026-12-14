@@ -304,8 +304,8 @@ Node    await layerfs.store.connect(store, url, { user, password, synchronous_co
 
 | Answer | Keys |
 | --- | --- |
-| short | each when set: `ok`, `projects`, `projects_count`; a dry run's also `outcome`, `here`, `machines` |
-| long | `ok, projects, projects_count, outcome, store, engine, url, user, synchronous_commit, machines, here` |
+| short | each when set: `ok`, `projects`, `projects_count`, `branches`; a dry run's also `outcome`, `here`, `machines` |
+| long | `ok, projects, projects_count, branches, outcome, store, engine, url, user, synchronous_commit, machines, here` |
 | call | writes one call-log line; MCP `admin` |
 
 This computer is the one place a PostgreSQL Store's address and login are
@@ -345,7 +345,8 @@ home's project records. A `store/<store>/` folder with no record is swept
 first, under the home lock, as `store.create` sweeps it; project records it
 still holds refuse `Exists` and nothing is recorded, so a new Store never
 takes over records its schema does not list. Short: `projects` (the first 20 names,
-`projects_count` only past those), or `{"ok":true}` for an empty database.
+`projects_count` only past those, and `branches` per live project for Cloudflare
+Stores when present), or `{"ok":true}` for an empty database.
 The long `outcome` is `connected`.
 
 On a connected Store `connect` changes its address, user, password or

@@ -2,12 +2,17 @@ use crate::mock_server::MockServers;
 use layerfs_content::{
     EditRecordChange, EditRecordExpected, EditRecordKey, IndexedEditBacking, ObjectId, ObjectRole,
 };
-use layerfs_history::identity::{BranchId, CommitAttempt, HistoryName, LayerStackId, NodeId};
-use layerfs_history::records::{
-    CommitMeta, CommitRequest, CommitVia, ForkRequest, ForkSource, GcIntent, GcIntentKind,
-    GcScopeKind, ReserveRequest, StackInitialization,
+use layerfs_history::error::Missing;
+use layerfs_history::identity::{
+    BranchId, CommitAttempt, HistoryName, LayerId, LayerStackId, NodeId,
 };
-use layerfs_history::{CommitStatistics, HistoryCatalog, HistoryCatalogConfig, InitStatistics};
+use layerfs_history::records::{
+    CommitMeta, CommitOutcome, CommitRequest, CommitVia, ForkOutcome, ForkRequest, ForkSource,
+    GcIntent, GcIntentKind, GcScopeKind, ReserveRequest, StackInitialization,
+};
+use layerfs_history::{
+    CommitStatistics, HistoryCatalog, HistoryCatalogConfig, HistoryError, InitStatistics,
+};
 use layerfs_persistence::{
     CloudflareHandles, CloudflareR2Config, CloudflareSelection, Fused, Handles, StoreSelection,
 };
@@ -561,4 +566,164 @@ fn cloudflare_large_publication_splits_1024_waves_and_fused_maps_conflicts() {
     ));
 
     handles.close();
+}
+
+#[test]
+fn cloudflare_fork_or_ensure_on_held_stale_session_validates_source_and_returns_fresh_remote_snapshot() {
+    let srv = MockServers::start();
+    let dir_a = TempDir::new("ensure_a");
+    let dir_b = TempDir::new("ensure_b");
+    let sel_a = make_selection(&srv, dir_a.path());
+    let sel_b = make_selection(&srv, dir_b.path());
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"binding-key-ensure".to_vec(),
+        cursor_key: [0x66; 32],
+    };
+
+    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).unwrap();
+    let scope = ObjectId::for_bytes(b"ensure-scope");
+    let profile = ObjectId::for_bytes(b"ensure-profile");
+    let init_root = ObjectId::for_bytes(b"ensure-init-root");
+    let stack_id = LayerStackId::from_bytes([0x31; 17]).unwrap();
+    let stack = handles_a
+        .history
+        .initialize_layerstack(&StackInitialization {
+            stack: stack_id,
+            name: HistoryName::new("ensureproj").unwrap(),
+            scope,
+            profile,
+            genesis_root: init_root,
+            logical: 0,
+        })
+        .unwrap();
+    let br_name = HistoryName::new("main").unwrap();
+    let br_id = BranchId::named(stack_id, &br_name);
+    let main_initial = handles_a
+        .history
+        .fork(&ForkRequest {
+            stack: stack_id,
+            branch: br_id,
+            name: br_name.clone(),
+            source: ForkSource::Layer(stack.head_layer),
+        })
+        .unwrap();
+
+    // Session B opens before Session A commits onto `main`, so B holds a stale local catalog.
+    let handles_b =
+        CloudflareHandles::open_writable(&sel_b, &cfg.binding_key, cfg.cursor_key).unwrap();
+
+    let next_root = ObjectId::for_bytes(b"ensure-committed-root");
+    let commit_out = handles_a
+        .history
+        .commit_branch(&CommitRequest {
+            branch: br_id,
+            expected_head: None,
+            expected_base: main_initial.branch.base_layer,
+            expected_root: init_root,
+            candidate_root: next_root,
+            profile,
+            scope,
+            second_parent: None,
+            required_head: None,
+            force: false,
+            meta: CommitMeta {
+                branch: Some(br_id),
+                via: CommitVia::Workspace,
+                message: None,
+                merged_from: None,
+                time_ms: 3000,
+                statistics: CommitStatistics::default(),
+                lww: Vec::new(),
+                lww_truncated: false,
+                units: Vec::new(),
+                displaced: None,
+                attempt: Some(CommitAttempt::from_slice(&[9u8; 16]).unwrap()),
+                caller: None,
+            },
+        })
+        .unwrap();
+    let remote_head = match commit_out {
+        CommitOutcome::Committed { record, .. } => record.id,
+        other => panic!("expected Committed, got {other:?}"),
+    };
+
+    // 1. Even with `ensure: true` and `main` cached locally, invalid/missing `source` MUST fail.
+    let missing_layer = LayerId::derive(
+        stack_id,
+        None,
+        ObjectId::for_bytes(b"missing-layer-source"),
+    );
+    let err_missing_layer = handles_b
+        .history
+        .fork_or_ensure(
+            &ForkRequest {
+                stack: stack_id,
+                branch: br_id,
+                name: br_name.clone(),
+                source: ForkSource::Layer(missing_layer),
+            },
+            true,
+        )
+        .unwrap_err();
+    assert!(matches!(err_missing_layer, HistoryError::Missing(Missing::Layer)));
+
+    // 2. Non-ancestor / missing source commit on another branch also fails even with `ensure: true`.
+    let orphan_commit = layerfs_history::identity::CommitId::from_bytes([0x12; 33]).unwrap();
+    let err_missing_commit = handles_b
+        .history
+        .fork_or_ensure(
+            &ForkRequest {
+                stack: stack_id,
+                branch: br_id,
+                name: br_name.clone(),
+                source: ForkSource::Commit {
+                    branch: br_id,
+                    commit: orphan_commit,
+                },
+            },
+            true,
+        )
+        .unwrap_err();
+    assert!(matches!(err_missing_commit, HistoryError::Missing(Missing::Commit)));
+
+    // 3. Valid `ensure: true` on held stale Session B returns fresh remote `head_commit` & `effective_root`
+    //    AND syncs B's local catalog rather than returning stale `head_commit: None`.
+    let ensured = handles_b
+        .history
+        .fork_or_ensure(
+            &ForkRequest {
+                stack: stack_id,
+                branch: br_id,
+                name: br_name.clone(),
+                source: ForkSource::Layer(stack.head_layer),
+            },
+            true,
+        )
+        .unwrap();
+    match ensured {
+        ForkOutcome::Existing(snap) => {
+            assert_eq!(snap.branch.head_commit, Some(remote_head));
+            assert_eq!(snap.effective_root, next_root);
+            assert_eq!(snap.head_root, Some(next_root));
+        }
+        ForkOutcome::Forked(snap) => panic!("expected Existing, got Forked({snap:?})"),
+    }
+    let b_opened = handles_b.history.branch(br_id).unwrap().unwrap();
+    assert_eq!(b_opened.head_commit, Some(remote_head));
+
+    // 4. `ensure: false` on existing branch still refuses with NameTaken.
+    let dup = handles_b.history.fork_or_ensure(
+        &ForkRequest {
+            stack: stack_id,
+            branch: br_id,
+            name: br_name,
+            source: ForkSource::Layer(stack.head_layer),
+        },
+        false,
+    );
+    assert!(matches!(dup, Err(HistoryError::NameTaken(_))));
+
+    handles_b.close();
+    handles_a.close();
 }

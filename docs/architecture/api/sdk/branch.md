@@ -137,8 +137,8 @@ answer was lost.
 A new Branch from another Branch's head, or from a Commit.
 
 ```text
-CLI     layerfs branch fork <project> <name> [from] [--at C]
-Node    await layerfs.branch.fork(project, name, from?, { at })
+CLI     layerfs branch fork <project> <name> [from] [--at C] [--ensure]
+Node    await layerfs.branch.fork(project, name, from?, { at, ensure })
 ```
 
 | Argument | Kind | Rule |
@@ -147,21 +147,26 @@ Node    await layerfs.branch.fork(project, name, from?, { at })
 | `name` | name | the new Branch |
 | `from` | name | the Branch forked from; optional, default `main` |
 | `at` option | name | fork at this Commit instead of the head of `from`: a full id, or a prefix of 8 or more characters |
+| `ensure` option | bool | return `outcome: "existing"` instead of refusing `Exists` (`NameTaken`) when a live Branch with `name` already exists |
 
 | Answer | Keys |
 | --- | --- |
-| short | `commit` |
+| short | `commit`; with `ensure`, also `outcome` (`"forked"` or `"existing"`) |
 | long | `commit, outcome, branch, base, root` |
 | call | writes one call-log line; MCP `work` |
 
 Forks from the head of `from` (`main` when it is left off), or with `--at`
 from one Commit of `from`'s history. The new Branch records no file: it is
 one short write through the Store's single writer and reads no tree.
-`commit` is the Commit the new Branch stands on.
+`commit` is the Commit the new Branch stands on (`outcome` is `"forked"`). With
+`--ensure`, if a live Branch named `name` already exists in `project`, the
+call validates `from` / `--at` and returns that existing Branch's current
+snapshot (`outcome: "existing"`, `commit` = its current head commit or
+base layer); a retired Branch still refuses `Exists` (`NameTaken`).
 
 | Refusal | When | Next |
 | --- | --- | --- |
-| `Exists` | the name is taken (raised `NameTaken`), a removed Branch's name included until compaction | `fix`: the same fork with `<name>-2` |
+| `Exists` | the name is taken (raised `NameTaken`), including a removed/retired Branch until compaction (unless live and `--ensure` is passed) | `fix`: the same fork with `<name>-2` |
 | `InvalidInput` | `name` is `main` (raised `ReservedName`); a prefix that more than one Commit starts with (`matches`) | |
 | `NotFound` | `from` names no Branch or Commit; `--at` is not in `from`'s history | |
 | `Unknown` | the reply was lost | `branch get <project> <name>` says whether it was made; a second fork is `Exists` |
