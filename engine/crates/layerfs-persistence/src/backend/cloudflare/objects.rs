@@ -5,7 +5,7 @@ mod objects_read;
 use super::client::{parse_change_entries, DoClient, DoError};
 use super::codec::{hex_encode, JsonValue};
 use super::coordination::{check_not_closed, InFlightCoordinator, PackAccessTracker};
-use super::lease::LeaseHandle;
+use super::lease::{CloudflareLeaseStatus, LeaseHandle};
 use super::local_catalog::LocalCatalog;
 use super::merge_scratch::CloudflareScratch;
 use super::objects_publish::{build_publish_waves, parse_lost_ids};
@@ -219,15 +219,13 @@ impl CloudflareStorage {
         if !self.is_derived_reader {
             self.coordinator.signal_close();
         }
-        if let Ok(mut guard) = self.prefetch.lock() {
-            if let Some(mut handle) = guard.take() {
-                handle.cancel();
-            }
+        let prefetch_handle = self.prefetch.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut handle) = prefetch_handle {
+            handle.cancel();
         }
-        if let Ok(mut guard) = self.lease.lock() {
-            if let Some(mut handle) = guard.take() {
-                handle.stop_and_release();
-            }
+        let lease_handle = self.lease.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut handle) = lease_handle {
+            handle.stop_and_release();
         }
         if !self.is_derived_reader {
             self.catalog.close_connections();
@@ -242,6 +240,26 @@ impl CloudflareStorage {
         }
     }
 
+    /// Returns the last observed status of this session's DO mount lease, if writable.
+    pub fn lease_status(&self) -> Option<CloudflareLeaseStatus> {
+        self.lease
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(LeaseHandle::status))
+    }
+
+    /// Performs one explicit DO `/v1/lease/heartbeat` check and returns the updated lease status
+    /// without holding `self.lease` across network I/O.
+    pub fn verify_lease(&self) -> Result<Option<CloudflareLeaseStatus>, PersistenceError> {
+        let probe = {
+            let guard = self.lease.lock().map_err(|_| PersistenceError::Malformed)?;
+            guard.as_ref().map(LeaseHandle::probe)
+        };
+        match probe {
+            Some(probe) => probe.check_now().map(Some),
+            None => Ok(None),
+        }
+    }
     pub(crate) fn read_pack_infos(
         &self,
         ids: &[i64],

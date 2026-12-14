@@ -100,7 +100,7 @@ Each call belongs to exactly one bucket: `work` (listed by both profiles) or
 table entry (`form.profile`: `agent` is `work`, `full` is `admin`), and
 [`profiles.js`](../../../../api/mcp/src/profiles.js) reads only that; it names
 calls only to give some a longer line in the table below. 17 calls are in
-`work` and 66 in `admin` only.
+`work` and 76 in `admin` only.
 
 | Bucket | Calls |
 | --- | --- |
@@ -120,7 +120,7 @@ built addon).
 
 <!-- BEGIN GENERATED: api/scripts/mcp-profiles.mjs -->
 
-92 calls: 17 in `work` (the table's `agent` profile), 75 in `admin` only (`full`); `--profile admin` lists 92.
+93 calls: 17 in `work` (the table's `agent` profile), 76 in `admin` only (`full`); `--profile admin` lists 93.
 
 | Call | Bucket | Profiles that list it | Why |
 | --- | --- | --- | --- |
@@ -172,6 +172,7 @@ built addon).
 | `sandbox.doctor` | admin | admin | start, read, remove, inspect and check a Sandbox; the `full` profile (administration) |
 | `workspace.list` | work | work, admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `agent` profile |
 | `workspace.mount` | admin | admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `full` profile (administration) |
+| `workspace.resume` | admin | admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `full` profile (administration) |
 | `workspace.exec` | work | work, admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `agent` profile |
 | `workspace.cancel` | work | work, admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `agent` profile |
 | `workspace.commit` | work | work, admin | mount, run in, cancel, commit and unmount a Workspace explicitly; nothing is implicit; the `agent` profile |

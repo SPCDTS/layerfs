@@ -281,6 +281,7 @@ FEATURED = {
     ("layerfs-api", "project"): ("machine", 8.03),
     ("layerfs-api", "sandbox"): ("machine", 1.74),
     ("layerfs-api", "store"): ("machine", 6.87),
+    ("layerfs-api", "workspace_resume"): ("machine", 3.69),
     ("layerfs-api", "worker_fault"): ("worker-fault", 27.29),
     ("layerfs-cli", "stage_stop"): ("store-fault", 9.97),
     ("layerfs-daemon", "daemon_fault"): ("daemon-fault", 0.20),

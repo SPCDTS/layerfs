@@ -469,6 +469,20 @@ impl Daemon {
         }
     }
 
+    /// The filesystem type mounted at `point` (`fuse*` on Linux, `nfs` on macOS,
+    /// etc.), or `None` if `point` is not currently a mount point.
+    pub fn mount_kind(point: &std::path::Path) -> std::io::Result<Option<String>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            process::host_os::mounts::mount_kind(point)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = point;
+            Ok(None)
+        }
+    }
+
     /// Reopens recorded daemon `record` in its folder `directory` while
     /// that exact process runs; it starts nothing. `process`: a process
     /// daemon (every macOS one; on Linux the host environment's), else a

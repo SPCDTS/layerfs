@@ -877,6 +877,7 @@ fn a_migrated_entry_declares_its_forms_and_the_others_declare_none() {
     let workspace = [
         "workspace.list",
         "workspace.mount",
+        "workspace.resume",
         "workspace.exec",
         "workspace.cancel",
         "workspace.commit",

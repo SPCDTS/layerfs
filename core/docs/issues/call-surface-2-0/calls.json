@@ -4502,6 +4502,91 @@
      },
      "dropped": [],
      "new_work": "Ephemeral-AI-Lab/layerfs#829, built in S1 (Ephemeral-AI-Lab/layerfs#896): the Workspace node `sandbox doctor --full` gives, on its own: workspace.listed, workspace.root, workspace.activity; not_checked with blocked_by when its daemon, Sandbox or machine is not usable. No --full."
+    },
+    {
+     "call": "workspace.resume",
+     "badge": "new",
+     "today": [],
+     "help": "recover an existing Workspace in one call, validating daemon, mount, binding, and lease",
+     "cli": "layerfs workspace resume --config-stdin [--path P] [--timeout-ms MS]",
+     "positionals": [],
+     "options": [
+      {
+       "name": "config",
+       "kind": "Content",
+       "help": "JSON recovery config and short-lived credentials, read from stdin only (--config-stdin)",
+       "required": true,
+       "redact": true
+      },
+      {
+       "name": "path",
+       "kind": "Text",
+       "help": "mount target directory; checked against mount.path when both are given",
+       "redact": true
+      },
+      {
+       "name": "timeout_ms",
+       "kind": "Int",
+       "help": "overall recovery timeout in milliseconds (default 30000)"
+      }
+     ],
+     "stdin": "secret",
+     "with": {},
+     "paging": null,
+     "progress": false,
+     "quiet": false,
+     "writes": true,
+     "profile": "full",
+     "short": {
+      "always": [
+       "outcome"
+      ],
+      "sometimes": [
+       "ws",
+       "path",
+       "missing",
+       "failed_step",
+       "last_completed_step",
+       "error",
+       "message"
+      ]
+     },
+     "long": [
+      "ok",
+      "outcome",
+      "ws",
+      "sandbox",
+      "name",
+      "path",
+      "project",
+      "store",
+      "branch",
+      "base",
+      "base_layer",
+      "root",
+      "workspace_id",
+      "namespace",
+      "daemon_pid",
+      "lease_id",
+      "missing",
+      "failed_step",
+      "last_completed_step",
+      "steps",
+      "duration_ms",
+      "error",
+      "message"
+     ],
+     "item": null,
+     "examples": {
+      "short": [
+       "{\"outcome\":\"resumed\",\"ws\":\"host:work\",\"path\":\"/workspace\",\"last_completed_step\":\"lease\"}",
+       "{\"outcome\":\"already_mounted\",\"ws\":\"host:work\",\"path\":\"/workspace\",\"last_completed_step\":\"lease\"}",
+       "{\"outcome\":\"missing\",\"missing\":\"branch\",\"failed_step\":\"store_inspect\",\"last_completed_step\":\"store_probe\",\"error\":\"NotFound\",\"message\":\"branch work in shop/web does not exist and create_if_missing.branch is false\"}"
+      ],
+      "long": "{\"ok\":true,\"outcome\":\"resumed\",\"ws\":\"host:work\",\"sandbox\":\"host\",\"name\":\"work\",\"path\":\"/workspace\",\"project\":\"shop/web\",\"store\":\"shop\",\"branch\":\"work\",\"base\":\"5c77a1d0\",\"base_layer\":\"a1e4c7d2\",\"root\":\"c41d77e2\",\"workspace_id\":\"5f0c7a1e9b3d4826a7c0e15d92b46f38c1a7e05b3d9f24687a0c1e5b9d3f7a26\",\"namespace\":1,\"daemon_pid\":4242,\"lease_id\":\"lease-1\",\"missing\":null,\"failed_step\":null,\"last_completed_step\":\"lease\",\"steps\":[{\"step\":\"config\",\"status\":\"ok\",\"ms\":1}],\"duration_ms\":120,\"error\":null,\"message\":null}"
+     },
+     "dropped": [],
+     "new_work": "SPCDTS/layerfs#3: single-call stateless Workspace resume entrypoint validating daemon, kernel mount, binding, and lease."
     }
    ]
   },

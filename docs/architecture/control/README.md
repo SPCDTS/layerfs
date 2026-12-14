@@ -95,6 +95,7 @@ machine's worker, or in a Sandbox's daemon.
 | the same, not forwarded | — (local machine: dials the daemon) | `sandbox.host`; the worker dials the daemon | serves it | `route.rs` |
 | `workspace.exec` | checks the directory; keeps the command's record when forwarded (route `machine:<name>`) | runs `bash -c` through the Sandbox runtime (always the machine) | — | [`exec/call.rs`](../../../control/crates/layerfs-workspace/src/exec/call.rs) |
 | `workspace.cancel` (`--exec E` for one command) | where the record is: here when forwarded (then rides `sandbox.host`) | else here; an unreached worker answers `{outcome: "unknown"}`, nothing changed | — | `workspace/exec.rs`, [`exec/settle.rs`](../../../control/crates/layerfs-sandbox/src/exec/settle.rs) |
+| `workspace.resume` | config, per-target lock, dead daemon/mount reclaim, Store probe & conditional init (`--host` only) | — | hosts the mount (`mount`, `observe`, `backend.daemon.store.lease`) | [`resume/run.rs`](../../../control/crates/layerfs-workspace/src/resume/run.rs) |
 
 | Platform | sqlite Store calls on macOS / Linux / Windows | Workspace calls skip the worker? | Source |
 | --- | --- | --- | --- |

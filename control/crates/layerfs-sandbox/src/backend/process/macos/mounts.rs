@@ -104,6 +104,23 @@ pub(crate) fn mounted(points: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// The filesystem type mounted at `point` from `mount`, or `None` if `point`
+/// is not currently a mount point. Never `stat`s `point`.
+pub(crate) fn mount_kind(point: &Path) -> io::Result<Option<String>> {
+    let real = (point.parent().and_then(|parent| parent.canonicalize().ok()))
+        .zip(point.file_name())
+        .map(|(parent, name)| parent.join(name));
+    let table = super::mount_table()?;
+    Ok(table.lines().find_map(|line| {
+        let (at, fs) = super::mount_line(line)?;
+        if at == point || real.as_deref() == Some(at.as_path()) {
+            Some(fs)
+        } else {
+            None
+        }
+    }))
+}
+
 /// The target of `directory`'s `workspaces` when it is a link: the mount
 /// home its daemon was given (#846). Read, never followed further.
 fn linked_home(directory: &Path) -> Option<PathBuf> {

@@ -7,5 +7,6 @@ pub(crate) use layerfs_store_service::families::operator::list_workspaces::{
 };
 
 mod get_storage;
+mod lease;
 mod list_changed;
 pub(crate) mod list_changes;

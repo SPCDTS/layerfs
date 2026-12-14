@@ -108,13 +108,20 @@ pub(crate) fn mounted(points: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
 /// point itself is never resolved or `stat`ed, which can block on a FUSE
 /// mount whose daemon hangs.
 fn still_mounted(point: &Path) -> io::Result<bool> {
+    Ok(mount_kind(point)?.is_some())
+}
+
+/// The filesystem type mounted at `point` from `/proc/self/mountinfo`, or
+/// `None` if `point` is not currently a mount point. Never `stat`s `point`.
+pub(crate) fn mount_kind(point: &Path) -> io::Result<Option<String>> {
     let table = std::fs::read_to_string("/proc/self/mountinfo")?;
     let real = (point.parent().and_then(|parent| parent.canonicalize().ok()))
         .zip(point.file_name())
         .map(|(parent, name)| parent.join(name));
     Ok(crate::backend::namespaces::linux::mounts::table(&table)
-        .iter()
-        .any(|(_, at, _)| at == point || real.as_deref() == Some(at.as_path())))
+        .into_iter()
+        .find(|(_, at, _)| at == point || real.as_deref() == Some(at.as_path()))
+        .map(|(_, _, kind)| kind))
 }
 
 /// One `fusermount3 -u` (`lazy`: `-uz`) of `point`, bounded by

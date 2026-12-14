@@ -597,12 +597,12 @@ fn collect_live_branches(
     Ok(map)
 }
 
-type ListedProjectsWithBranches = (
+pub(super) type ListedProjectsWithBranches = (
     Vec<crate::data::project::frame::ListedProject>,
     BTreeMap<String, Vec<String>>,
 );
 
-fn init_do(
+pub(super) fn init_do(
     probe: &CloudflareSelection,
     identity: &Identity,
 ) -> Result<(Vec<u8>, Option<ListedProjectsWithBranches>)> {
@@ -651,7 +651,9 @@ fn init_do(
             h.close();
             Ok((identity.binding.clone(), Some(listed?)))
         }
-        Err(PersistenceError::Refused { status }) if status.contains("already_initialized") => {
+        Err(PersistenceError::Refused { status })
+            if status.contains("already_initialized") || status.contains("already initialized") =>
+        {
             let binding = open::read_binding(probe)
                 .map_err(|r| check::at_step(r, ConnectionStep::Identity))?;
             Ok((binding, None))

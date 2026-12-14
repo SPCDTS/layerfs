@@ -5,4 +5,5 @@ pub mod answers;
 pub mod exec;
 pub mod list;
 pub mod machine;
+pub mod resume;
 pub mod route;

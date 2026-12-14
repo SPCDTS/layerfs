@@ -119,7 +119,14 @@ fn check_r2_prefix(selection: &CloudflareSelection, reply: &OpenProbeReply) -> R
 pub fn first_with_open(
     selection: &CloudflareSelection,
 ) -> Result<(SdkValue, Option<DiscoveredStore>)> {
-    let deadline = Instant::now() + selection.io_timeout;
+    first_with_open_before(selection, Instant::now() + selection.io_timeout)
+}
+
+/// Like [`first_with_open`], bounded by `deadline`.
+pub fn first_with_open_before(
+    selection: &CloudflareSelection,
+    deadline: Instant,
+) -> Result<(SdkValue, Option<DiscoveredStore>)> {
     let started = Instant::now();
     let probe = probe_store(selection, deadline);
     let version = match probe.health {
@@ -281,6 +288,28 @@ fn map_do_open_error(err: PersistenceError) -> SdkRefusal {
                     format!("Cloudflare Worker refused auth: {status}"),
                 ),
                 ConnectionStep::Authentication,
+            )
+        }
+        PersistenceError::Refused { status }
+            if status.contains("schema_version") || status.contains("unsupported") =>
+        {
+            at_step(
+                refused(
+                    "Unsupported",
+                    format!("Cloudflare Store version is incompatible: {status}"),
+                ),
+                ConnectionStep::Schema,
+            )
+        }
+        PersistenceError::Refused { status }
+            if status.contains("r2_prefix") || status.contains("catalog_incarnation") =>
+        {
+            at_step(
+                refused(
+                    "Conflict",
+                    format!("Cloudflare Store configuration conflict: {status}"),
+                ),
+                ConnectionStep::Configuration,
             )
         }
         PersistenceError::Refused { status } if status.contains("unavailable") => at_step(

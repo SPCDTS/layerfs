@@ -45,7 +45,7 @@ class SelectionAgainstTheTree(unittest.TestCase):
             self.assertTrue(whole or some, f"{package} {name} is not gated on {feature}")
             self.assertNotIn((package, name), ci_tests.NIGHTLY)
         groups = list(ci_tests.featured_groups())
-        self.assertIn(("layerfs-api", "machine", "--test doctors --test project --test sandbox --test store"), groups)
+        self.assertIn(("layerfs-api", "machine", "--test doctors --test project --test sandbox --test store --test workspace_resume"), groups)
         self.assertIn(("layerfs-api", "worker-fault", "--test worker_fault"), groups)
         self.assertIn(("layerfs-cli", "store-fault", "--test stage_stop"), groups)
         self.assertIn(("layerfs-daemon", "daemon-fault", "--test daemon_fault --test daemon_fault_fuse"), groups)
