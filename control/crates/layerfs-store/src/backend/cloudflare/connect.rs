@@ -382,7 +382,9 @@ pub fn prepare(home_dir: &Path, request: &StoreConnect) -> Result<Option<Update>
                     with_fix(
                         refused(
                             "InvalidInput",
-                            format!("Store {name}'s credentials are not saved; pass --password-stdin"),
+                            format!(
+                                "Store {name}'s credentials are not saved; pass --password-stdin"
+                            ),
                         ),
                         login::password_fix(&record),
                     )
@@ -527,13 +529,7 @@ pub fn connect(home_dir: &Path, request: &StoreConnect) -> Outcome {
 
     let (listed, branches) = match prelisted {
         Some(items) => items,
-        None => list_remote_projects(
-            home_dir,
-            name,
-            &record,
-            &probe,
-            open_reply_json.as_deref(),
-        )?,
+        None => list_remote_projects(home_dir, name, &record, &probe, open_reply_json.as_deref())?,
     };
     let _lock = layerfs_home::lock::home::take(home_dir)?;
     if paths::store_record(home_dir, name).exists() {
@@ -656,8 +652,8 @@ fn init_do(
             Ok((identity.binding.clone(), Some(listed?)))
         }
         Err(PersistenceError::Refused { status }) if status.contains("already_initialized") => {
-            let binding =
-                open::read_binding(probe).map_err(|r| check::at_step(r, ConnectionStep::Identity))?;
+            let binding = open::read_binding(probe)
+                .map_err(|r| check::at_step(r, ConnectionStep::Identity))?;
             Ok((binding, None))
         }
         Err(err) => Err(check::at_step(
@@ -730,7 +726,9 @@ pub fn disconnect(home_dir: &Path, name: &StoreName, related: Related) -> Outcom
     }
     (related.store_idle)(home_dir, name)?;
     crate::admin::open::close::close(&record.cloudflare_key(home_dir, name))?;
-    if let (Ok(cache_dir), Some(store_key)) = (open::cache_dir(Some(home_dir)), record.text("store_key")) {
+    if let (Ok(cache_dir), Some(store_key)) =
+        (open::cache_dir(Some(home_dir)), record.text("store_key"))
+    {
         probe_cache::invalidate(&cache_dir, store_key);
     }
     crate::data::project::export::sweep_dead_staging(home_dir, name, record.binding());
@@ -755,8 +753,14 @@ pub fn status(home: &Path, record: &StoreRecord) -> SdkValue {
     match reach::reach_here(home, record, DEFAULT_CONNECT_TIMEOUT) {
         Ok(reach) => SdkValue::map([
             ("reachable", SdkValue::Bool(true)),
-            ("server_version", reach.get("server_version").cloned().unwrap_or_default()),
-            ("latency_ms", reach.get("latency_ms").cloned().unwrap_or_default()),
+            (
+                "server_version",
+                reach.get("server_version").cloned().unwrap_or_default(),
+            ),
+            (
+                "latency_ms",
+                reach.get("latency_ms").cloned().unwrap_or_default(),
+            ),
         ]),
         Err(refusal) => SdkValue::map([("unavailable", SdkValue::Text(refusal.message))]),
     }

@@ -423,7 +423,7 @@
           "an empty database, or a connected Store changed: {\"ok\":true}",
           "a dry run: {\"outcome\":\"tested\",\"here\":{\"ok\":true,\"latency_ms\":2,\"server_version\":\"17.6\"},\"machines\":[{\"machine\":\"lab\",\"ok\":false,\"step\":\"transport\",\"code\":\"Unavailable\",\"message\":\"machine lab cannot reach PostgreSQL Store shop-pg's server at db.internal: ...\"}]}"
         ],
-        "long": "{\"ok\":true,\"projects\":[\"api\",\"web\"],\"projects_count\":null,\"outcome\":\"connected\",\"store\":\"shop-pg\",\"engine\":\"postgresql\",\"url\":\"postgres://db.internal:5432/shop\",\"user\":\"app\",\"synchronous_commit\":\"local\",\"machines\":[],\"here\":null}"
+        "long": "{\"ok\":true,\"projects\":[\"api\",\"web\"],\"projects_count\":null,\"branches\":null,\"outcome\":\"connected\",\"store\":\"shop-pg\",\"engine\":\"postgresql\",\"url\":\"postgres://db.internal:5432/shop\",\"user\":\"app\",\"synchronous_commit\":\"local\",\"machines\":[],\"here\":null}"
       },
       "dropped": [
         {

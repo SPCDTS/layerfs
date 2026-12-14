@@ -99,11 +99,7 @@ impl CloudflareSession {
     }
 
     pub(crate) fn current_lane_token(&self) -> Option<String> {
-        self.storage
-            .lane_token
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
+        self.storage.lane_token.lock().ok().and_then(|g| g.clone())
     }
 
     pub(crate) fn post_history_op(
@@ -243,7 +239,11 @@ impl Drop for CloudflareLaneHold {
             }
         }
         let body = JsonValue::object([("owner_token", JsonValue::Str(self.owner_token.clone()))]);
-        let _ = self.session.storage.client.post_checked("/v1/lane/pass", &body);
+        let _ = self
+            .session
+            .storage
+            .client
+            .post_checked("/v1/lane/pass", &body);
     }
 }
 
@@ -381,15 +381,24 @@ pub(crate) fn initialize_layerstack(
     session: &Arc<CloudflareSession>,
     request: &StackInitialization,
 ) -> HistoryResult<LayerStackRecord> {
-    let logical = i64::try_from(request.logical)
-        .map_err(|_| HistoryError::Capacity("LayerStack logical"))?;
+    let logical =
+        i64::try_from(request.logical).map_err(|_| HistoryError::Capacity("LayerStack logical"))?;
     session.post_history_op(
         "initialize_layerstack",
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
             ("name", JsonValue::Str(request.name.as_str().to_owned())),
-            ("scope", JsonValue::Str(hex_encode(request.scope.as_bytes()))),
-            ("profile", JsonValue::Str(hex_encode(request.profile.as_bytes()))),
+            (
+                "scope",
+                JsonValue::Str(hex_encode(request.scope.as_bytes())),
+            ),
+            (
+                "profile",
+                JsonValue::Str(hex_encode(request.profile.as_bytes())),
+            ),
             (
                 "genesis_root",
                 JsonValue::Str(hex_encode(request.genesis_root.as_bytes())),
@@ -426,8 +435,14 @@ pub(crate) fn fork_or_ensure(
         ]),
     };
     let mut fields = vec![
-        ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-        ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+        (
+            "stack",
+            JsonValue::Str(hex_encode(request.stack.as_slice())),
+        ),
+        (
+            "branch",
+            JsonValue::Str(hex_encode(request.branch.as_slice())),
+        ),
         ("name", JsonValue::Str(request.name.as_str().to_owned())),
         ("source", source),
     ];
@@ -484,11 +499,17 @@ fn decode_branch_snapshot(val: &JsonValue) -> HistoryResult<Option<BranchSnapsho
     let stack = LayerStackId::from_slice(&parse_bytes(req_str(b, "stack")?)?)?;
     let name = HistoryName::new(req_str(b, "name")?)?;
     let base_layer = LayerId::from_slice(&parse_bytes(req_str(b, "base_layer")?)?)?;
-    let head_commit = match b.opt_str("head_commit").ok_or(HistoryError::UnknownOutcome)? {
+    let head_commit = match b
+        .opt_str("head_commit")
+        .ok_or(HistoryError::UnknownOutcome)?
+    {
         Some(hex) => Some(CommitId::from_slice(&parse_bytes(hex)?)?),
         None => None,
     };
-    let forked_from = match b.opt_str("forked_from").ok_or(HistoryError::UnknownOutcome)? {
+    let forked_from = match b
+        .opt_str("forked_from")
+        .ok_or(HistoryError::UnknownOutcome)?
+    {
         Some(hex) => Some(NodeId::from_slice(&parse_bytes(hex)?)?),
         None => None,
     };
@@ -546,7 +567,10 @@ pub(crate) fn commit_branch(
     let result = session.post_history_op(
         "commit_branch",
         vec![
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+            (
+                "branch",
+                JsonValue::Str(hex_encode(request.branch.as_slice())),
+            ),
             (
                 "expected_head",
                 match request.expected_head {
@@ -595,15 +619,13 @@ pub(crate) fn commit_branch(
     match result.get_str("outcome") {
         Some("up_to_date") => {
             let head = match result.opt_str("head") {
-                Some(Some(h)) => Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?),
+                Some(Some(h)) => {
+                    Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?)
+                }
                 _ => None,
             };
-            let root = parse_object_id(
-                result
-                    .get_str("root")
-                    .ok_or(HistoryError::UnknownOutcome)?,
-            )
-            .map_err(|_| HistoryError::UnknownOutcome)?;
+            let root = parse_object_id(result.get_str("root").ok_or(HistoryError::UnknownOutcome)?)
+                .map_err(|_| HistoryError::UnknownOutcome)?;
             Ok(CommitOutcome::UpToDate { head, root })
         }
         Some("committed") => {
@@ -613,7 +635,9 @@ pub(crate) fn commit_branch(
                 .ok_or(HistoryError::UnknownOutcome)?;
             let cid = parse_commit_id(cid_hex).map_err(|_| HistoryError::UnknownOutcome)?;
             let displaced = match result.opt_str("displaced") {
-                Some(Some(h)) => Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?),
+                Some(Some(h)) => {
+                    Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?)
+                }
                 _ => None,
             };
             let record = session
@@ -639,9 +663,18 @@ pub(crate) fn add_layer(
         "add_layer"
     };
     let mut fields = vec![
-        ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-        ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
-        ("commit", JsonValue::Str(hex_encode(request.commit.as_slice()))),
+        (
+            "stack",
+            JsonValue::Str(hex_encode(request.stack.as_slice())),
+        ),
+        (
+            "branch",
+            JsonValue::Str(hex_encode(request.branch.as_slice())),
+        ),
+        (
+            "commit",
+            JsonValue::Str(hex_encode(request.commit.as_slice())),
+        ),
         (
             "expected_stack_head",
             JsonValue::Str(hex_encode(request.expected_stack_head.as_slice())),
@@ -652,10 +685,7 @@ pub(crate) fn add_layer(
         ),
     ];
     if let Some(root) = prepared_root {
-        fields.push((
-            "prepared_root",
-            JsonValue::Str(hex_encode(root.as_bytes())),
-        ));
+        fields.push(("prepared_root", JsonValue::Str(hex_encode(root.as_bytes()))));
     }
     let result = session.post_history_op(op, fields)?;
     match result.get_str("outcome") {
@@ -668,11 +698,7 @@ pub(crate) fn add_layer(
             Ok(AddLayerOutcome::UpToDate { layer: lid })
         }
         Some("no_changes") => {
-            let lid = parse_layer_id(
-                result
-                    .get_str("head")
-                    .ok_or(HistoryError::UnknownOutcome)?,
-            )?;
+            let lid = parse_layer_id(result.get_str("head").ok_or(HistoryError::UnknownOutcome)?)?;
             Ok(AddLayerOutcome::NoChanges { head: lid })
         }
         Some("added") => {
@@ -745,8 +771,14 @@ pub(crate) fn merge_branch(
     session.post_history_op(
         op,
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
+            (
+                "branch",
+                JsonValue::Str(hex_encode(request.branch.as_slice())),
+            ),
             ("name", JsonValue::Str(request.name.as_str().to_owned())),
             ("sides", JsonValue::Array(sides)),
             ("head", head),
@@ -776,24 +808,23 @@ pub(crate) fn reserve_inodes(
     session: &Arc<CloudflareSession>,
     request: &ReserveRequest,
 ) -> HistoryResult<Reservation> {
-    let count = i64::try_from(request.count)
-        .map_err(|_| HistoryError::Capacity("inode reservation"))?;
+    let count =
+        i64::try_from(request.count).map_err(|_| HistoryError::Capacity("inode reservation"))?;
     let result = session.post_history_op(
         "reserve_inodes",
         vec![
-            ("scope", JsonValue::Str(hex_encode(request.scope.as_bytes()))),
+            (
+                "scope",
+                JsonValue::Str(hex_encode(request.scope.as_bytes())),
+            ),
             ("count", JsonValue::Int(count)),
         ],
     )?;
     let r = result
         .get("reservation")
         .ok_or(HistoryError::UnknownOutcome)?;
-    let start = r
-        .get_u64("start")
-        .ok_or(HistoryError::UnknownOutcome)?;
-    let got_count = r
-        .get_u64("count")
-        .ok_or(HistoryError::UnknownOutcome)?;
+    let start = r.get_u64("start").ok_or(HistoryError::UnknownOutcome)?;
+    let got_count = r.get_u64("count").ok_or(HistoryError::UnknownOutcome)?;
     Ok(Reservation {
         scope: request.scope,
         start,
@@ -808,8 +839,8 @@ pub(crate) fn mark_path_removed(
     frontier_serial: u64,
     removed_ms: i64,
 ) -> HistoryResult<()> {
-    let frontier = i64::try_from(frontier_serial)
-        .map_err(|_| HistoryError::Capacity("path frontier"))?;
+    let frontier =
+        i64::try_from(frontier_serial).map_err(|_| HistoryError::Capacity("path frontier"))?;
     session.post_history_op(
         "mark_path_removed",
         vec![
@@ -829,7 +860,10 @@ pub(crate) fn remove_path(
     let result = session.post_history_op(
         "remove_path",
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
             ("path_b64", JsonValue::Str(b64_encode(&request.path))),
             ("removed_ms", JsonValue::Int(request.removed_ms)),
         ],
@@ -879,4 +913,3 @@ pub(crate) fn decode_path_removal_outcome(
         removed_ms,
     })
 }
-

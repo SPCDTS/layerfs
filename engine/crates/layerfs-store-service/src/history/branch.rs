@@ -114,7 +114,10 @@ pub fn fork(
         name,
         source,
     };
-    let outcome = store.history().fork_or_ensure(&req, ensure).map_err(history)?;
+    let outcome = store
+        .history()
+        .fork_or_ensure(&req, ensure)
+        .map_err(history)?;
     let (kind, snapshot) = match outcome {
         layerfs_history::ForkOutcome::Forked(s) => ("Forked", s),
         layerfs_history::ForkOutcome::Existing(s) => ("Existing", s),

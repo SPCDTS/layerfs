@@ -205,7 +205,9 @@ pub fn check_from(
                 ("cloudflare", open::encode_selection(&selection)),
             ]);
             if let Some(deadline) = deadline {
-                let ms = deadline.saturating_duration_since(Instant::now()).as_millis();
+                let ms = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis();
                 let request = layerfs_home::disk::with_field(
                     request,
                     "timeout_ms",

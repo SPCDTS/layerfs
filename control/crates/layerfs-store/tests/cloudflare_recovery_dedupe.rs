@@ -9,13 +9,9 @@ use layerfs_store::admin::record::store::StoreRecord;
 use layerfs_store::backend::cloudflare::check::{
     check, check_cached, diagnose_store_reach, ANOTHER_STORE,
 };
-use layerfs_store::backend::cloudflare::connect::{
-    connect_or_update, disconnect, StoreConnect,
-};
+use layerfs_store::backend::cloudflare::connect::{connect_or_update, disconnect, StoreConnect};
 use layerfs_store::backend::cloudflare::open;
-use layerfs_store::backend::cloudflare::probe_cache::{
-    self, jwt_expired_at, PROBE_TTL_MS_ENV,
-};
+use layerfs_store::backend::cloudflare::probe_cache::{self, jwt_expired_at, PROBE_TTL_MS_ENV};
 use layerfs_store::LEASES;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -104,11 +100,7 @@ impl ServerState {
 fn spawn_mock_cf(
     initial: ServerState,
     max_conns: usize,
-) -> (
-    String,
-    Arc<Mutex<ServerState>>,
-    std::thread::JoinHandle<()>,
-) {
+) -> (String, Arc<Mutex<ServerState>>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let state = Arc::new(Mutex::new(initial));
@@ -252,7 +244,9 @@ fn make_store(home: &std::path::Path, url: &str, token: &str) -> StoreRecord {
             store: StoreName::parse("cfshop").unwrap(),
             url: url.to_owned(),
             user: Some("r2-akid-1".to_owned()),
-            password: Some(format!(r#"{{"worker_token":"{token}","r2_secret_key":"r2-secret-1"}}"#)),
+            password: Some(format!(
+                r#"{{"worker_token":"{token}","r2_secret_key":"r2-secret-1"}}"#
+            )),
             synchronous_commit: None,
             dry_run: false,
         },
@@ -276,7 +270,10 @@ fn probe_cache_reused_when_matching_and_no_plaintext_secrets_stored() {
 
     // Verify connect populated probe_cache.json with 0600 mode and NO plaintext secrets.
     let cache_file = probe_cache::cache_path(&sel.cache_dir, &sel.store_key);
-    assert!(cache_file.exists(), "connect should populate probe_cache.json");
+    assert!(
+        cache_file.exists(),
+        "connect should populate probe_cache.json"
+    );
     let mode = std::fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     let raw_cache = std::fs::read_to_string(&cache_file).unwrap();
@@ -286,8 +283,16 @@ fn probe_cache_reused_when_matching_and_no_plaintext_secrets_stored() {
     let before_health = state.lock().unwrap().count("/v1/health");
     let before_open = state.lock().unwrap().count("/v1/open");
     let before_r2 = state.lock().unwrap().count("/cdn-cgi/local/r2/s3");
-    assert_eq!(before_health, 1, "requests: {:?}", state.lock().unwrap().requests);
-    assert_eq!(before_open, 2, "uninitialized connect sends discover(404) + create open(200)");
+    assert_eq!(
+        before_health,
+        1,
+        "requests: {:?}",
+        state.lock().unwrap().requests
+    );
+    assert_eq!(
+        before_open, 2,
+        "uninitialized connect sends discover(404) + create open(200)"
+    );
     assert_eq!(before_r2, 1);
 
     // check_cached MUST hit cache (0 remote HTTP calls).
@@ -295,13 +300,19 @@ fn probe_cache_reused_when_matching_and_no_plaintext_secrets_stored() {
     assert_eq!(cached.get_text("server_version"), Some("layerfs-cf/1"));
     assert_eq!(state.lock().unwrap().count("/v1/health"), before_health);
     assert_eq!(state.lock().unwrap().count("/v1/open"), before_open);
-    assert_eq!(state.lock().unwrap().count("/cdn-cgi/local/r2/s3"), before_r2);
+    assert_eq!(
+        state.lock().unwrap().count("/cdn-cgi/local/r2/s3"),
+        before_r2
+    );
 
     // Explicit live `check` and `diagnose_store_reach` (doctor) MUST bypass cache.
     check(&record, &sel).unwrap();
     assert_eq!(state.lock().unwrap().count("/v1/health"), 2);
     let mut obs = Vec::new();
-    diagnose_store_reach(&home, &record, Options::default(), true, &mut |o| obs.push(o)).unwrap();
+    diagnose_store_reach(&home, &record, Options::default(), true, &mut |o| {
+        obs.push(o)
+    })
+    .unwrap();
     assert_eq!(state.lock().unwrap().count("/v1/health"), 3);
 
     // Credential rotation via connect_or_update invalidates old cache / mismatches old token.
@@ -311,7 +322,9 @@ fn probe_cache_reused_when_matching_and_no_plaintext_secrets_stored() {
             store: StoreName::parse("cfshop").unwrap(),
             url: url.clone(),
             user: None,
-            password: Some(r#"{"worker_token":"tok-rotated-2","r2_secret_key":"r2-secret-1"}"#.to_owned()),
+            password: Some(
+                r#"{"worker_token":"tok-rotated-2","r2_secret_key":"r2-secret-1"}"#.to_owned(),
+            ),
             synchronous_commit: None,
             dry_run: false,
         },
@@ -325,7 +338,10 @@ fn probe_cache_reused_when_matching_and_no_plaintext_secrets_stored() {
     );
 
     let _ = disconnect(&home, &StoreName::parse("cfshop").unwrap(), LEASES);
-    assert!(!cache_file.exists(), "disconnect must invalidate probe_cache.json");
+    assert!(
+        !cache_file.exists(),
+        "disconnect must invalidate probe_cache.json"
+    );
     std::fs::remove_dir_all(&home).unwrap();
 }
 
@@ -350,9 +366,15 @@ fn probe_cache_expires_on_ttl_and_jwt_exp() {
     // JWT exp check: expired vs future.
     // {"alg":"none"} = eyJhbGciOiJub25lIn0
     // {"exp":1000} = eyJleHAiOjEwMDB9
-    assert!(jwt_expired_at("eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig", 2_000_000));
+    assert!(jwt_expired_at(
+        "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig",
+        2_000_000
+    ));
     // {"exp":4102444800} = eyJleHAiOjQxMDI0NDQ4MDB9 (year 2100)
-    assert!(!jwt_expired_at("eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig", 2_000_000));
+    assert!(!jwt_expired_at(
+        "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig",
+        2_000_000
+    ));
 
     let mut expired_sel = sel.clone();
     expired_sel.worker_token = "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDB9.sig".to_owned();
@@ -516,7 +538,12 @@ fn connect_existing_reuses_probe_open_reply_and_reports_live_branches_only() {
     // Must reuse /v1/open from probe (exactly 1 /v1/open, NOT 2!) and 1 /v1/health + 1 /v1/sync.
     let st = state.lock().unwrap();
     assert_eq!(st.count("/v1/health"), 1, "requests: {:?}", st.requests);
-    assert_eq!(st.count("/v1/open"), 1, "store connect must reuse probe /v1/open: {:?}", st.requests);
+    assert_eq!(
+        st.count("/v1/open"),
+        1,
+        "store connect must reuse probe /v1/open: {:?}",
+        st.requests
+    );
     assert_eq!(st.count("/v1/sync"), 1);
     assert_eq!(st.count("/cdn-cgi/local/r2/s3"), 1);
     drop(st);
@@ -527,7 +554,13 @@ fn connect_existing_reuses_probe_open_reply_and_reports_live_branches_only() {
     let SdkValue::List(items) = app_branches else {
         panic!("expected list for branches.app, got {app_branches:?}");
     };
-    let names: Vec<&str> = items.iter().filter_map(|v| match v { SdkValue::Text(s) => Some(s.as_str()), _ => None }).collect();
+    let names: Vec<&str> = items
+        .iter()
+        .filter_map(|v| match v {
+            SdkValue::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(names, vec!["feature", "main"]);
 
     std::fs::remove_dir_all(&home).unwrap();

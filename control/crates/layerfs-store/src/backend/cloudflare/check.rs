@@ -271,19 +271,30 @@ fn another(record: &StoreRecord, step: ConnectionStep) -> SdkRefusal {
 fn map_do_open_error(err: PersistenceError) -> SdkRefusal {
     match &err {
         PersistenceError::Refused { status }
-            if status.contains("unauthorized") || status.contains("401") || status.contains("403") =>
+            if status.contains("unauthorized")
+                || status.contains("401")
+                || status.contains("403") =>
         {
             at_step(
-                refused("Denied", format!("Cloudflare Worker refused auth: {status}")),
+                refused(
+                    "Denied",
+                    format!("Cloudflare Worker refused auth: {status}"),
+                ),
                 ConnectionStep::Authentication,
             )
         }
         PersistenceError::Refused { status } if status.contains("unavailable") => at_step(
-            refused("Unavailable", format!("Cloudflare Worker unreachable: {status}")),
+            refused(
+                "Unavailable",
+                format!("Cloudflare Worker unreachable: {status}"),
+            ),
             ConnectionStep::Transport,
         ),
         PersistenceError::Uncertain => at_step(
-            refused("Unavailable", "Cloudflare Worker returned an uncertain response"),
+            refused(
+                "Unavailable",
+                "Cloudflare Worker returned an uncertain response",
+            ),
             ConnectionStep::Transport,
         ),
         other => at_step(
@@ -333,12 +344,18 @@ fn probe_r2(selection: &CloudflareSelection, deadline: Instant) -> Result<()> {
         })?
         .with_diagnostic_resolver(layerfs_os::network::resolve_all_within);
     client.diagnostic_list(deadline).map_err(|err| match err {
-        RemoteError::Refused { status: 401 | 403, code } => at_step(
+        RemoteError::Refused {
+            status: 401 | 403,
+            code,
+        } => at_step(
             refused("Denied", format!("R2 rejected credentials ({code})")),
             ConnectionStep::Authentication,
         ),
         RemoteError::Refused { status, code } => at_step(
-            refused("Unavailable", format!("R2 refused check: HTTP {status} {code}")),
+            refused(
+                "Unavailable",
+                format!("R2 refused check: HTTP {status} {code}"),
+            ),
             ConnectionStep::Transport,
         ),
         RemoteError::Unavailable(msg) | RemoteError::Uncertain(msg) => at_step(
@@ -393,7 +410,11 @@ fn probe_store(selection: &CloudflareSelection, deadline: Instant) -> StoreProbe
             }),
             Err(_) => probe_r2(&bounded, deadline),
         };
-        StoreProbe { health, r2, binding }
+        StoreProbe {
+            health,
+            r2,
+            binding,
+        }
     })
 }
 
@@ -404,7 +425,10 @@ pub(super) fn parse_worker_url(url: &str) -> Result<(bool, String, u16, String, 
         (false, 80u16, rest)
     } else {
         return Err(at_step(
-            refused("InvalidInput", "Cloudflare Worker URL must use http:// or https://"),
+            refused(
+                "InvalidInput",
+                "Cloudflare Worker URL must use http:// or https://",
+            ),
             ConnectionStep::Configuration,
         ));
     };
@@ -416,7 +440,10 @@ pub(super) fn parse_worker_url(url: &str) -> Result<(bool, String, u16, String, 
     let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
         let (h, after) = v6.split_once(']').ok_or_else(|| {
             at_step(
-                refused("InvalidInput", "malformed IPv6 host in Cloudflare Worker URL"),
+                refused(
+                    "InvalidInput",
+                    "malformed IPv6 host in Cloudflare Worker URL",
+                ),
                 ConnectionStep::Configuration,
             )
         })?;
@@ -678,8 +705,9 @@ pub fn verify(
         selection.connect_timeout = selection.connect_timeout.min(rem);
         selection.io_timeout = selection.io_timeout.min(rem);
     }
-    let handles = CloudflareHandles::open_read_only(&selection, &identity.binding, identity.cursor_key)
-        .map_err(map_do_open_error)?;
+    let handles =
+        CloudflareHandles::open_read_only(&selection, &identity.binding, identity.cursor_key)
+            .map_err(map_do_open_error)?;
     let mut count = 0usize;
     let mut found = project.is_none();
     let mut cursor = None;

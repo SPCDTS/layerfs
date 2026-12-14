@@ -29,7 +29,7 @@ pub struct MockState {
     pub changes: Vec<(u64, String, String)>, // (seq, kind, payload_json)
     pub r2_objects: BTreeMap<String, Vec<u8>>,
     pub stacks: BTreeMap<String, (String, String, String, String, String)>, // id -> (name, scope, profile, head_layer, root)
-    pub layers: BTreeMap<String, (String, String)>, // id -> (stack, root)
+    pub layers: BTreeMap<String, (String, String)>,                         // id -> (stack, root)
     pub commits: BTreeMap<String, (String, String, String, Option<String>)>, // id -> (stack, root, base_layer, parent)
     pub branches: BTreeMap<String, (String, String, String, Option<String>)>, // id -> (stack, name, base, head)
     pub scope_alloc: BTreeMap<String, i64>,
@@ -239,10 +239,7 @@ fn dispatch_do(
         Some((p, q)) => (p, q),
         None => (target, ""),
     };
-    let v1_path = path
-        .find("/v1/")
-        .map(|i| &path[i..])
-        .unwrap_or(path);
+    let v1_path = path.find("/v1/").map(|i| &path[i..]).unwrap_or(path);
     let body_str = std::str::from_utf8(body).unwrap_or("{}");
     let mut st = state.lock().unwrap();
     st.do_requests += 1;
@@ -308,7 +305,10 @@ fn dispatch_do(
                 "{{\"type\":\"row\",\"table\":\"history_meta\",\"row\":{{\"catalog_id\":\"{}\",\"catalog_incarnation\":{},\"binding_key\":\"{}\",\"identity_format\":3,\"schema_version\":1,\"next_history_serial\":{},\"schema_source\":\"cf\",\"schema_definition\":\"1\"}}}}\n",
                 st.catalog_id_hex, st.incarnation, st.binding_hex, st.next_serial
             ));
-            out.push_str(&format!("{{\"type\":\"footer\",\"snapshot_seq\":{}}}\n", st.snapshot_seq));
+            out.push_str(&format!(
+                "{{\"type\":\"footer\",\"snapshot_seq\":{}}}\n",
+                st.snapshot_seq
+            ));
             (200, "application/x-ndjson", vec![], out.into_bytes())
         }
         ("GET", "/v1/sync") => {
@@ -334,7 +334,9 @@ fn dispatch_do(
                 .iter()
                 .filter(|(seq, _, _)| *seq > after)
                 .map(|(seq, kind, payload)| {
-                    format!(r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#)
+                    format!(
+                        r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#
+                    )
                 })
                 .collect();
             let resp = format!(
@@ -361,7 +363,8 @@ fn dispatch_do(
                 r#"{{"next_pack_id":{},"next_ordinal":{}}}"#,
                 st.next_pack_id, st.next_ordinal
             );
-            st.changes.push((seq, "reserve".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "reserve".to_owned(), payload.clone()));
             let resp = format!(
                 r#"{{"first_pack_id":{first_pack},"first_ordinal":{first_ord},"head_seq":{seq},"incarnation":{},"change_entries":[{{"seq":{seq},"kind":"reserve","payload":{payload},"created_ms":100}}]}}"#,
                 st.incarnation
@@ -382,7 +385,8 @@ fn dispatch_do(
             st.head_seq += 1;
             let seq = st.head_seq;
             let payload = build_publish_change_payload(body_str);
-            st.changes.push((seq, "publish".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "publish".to_owned(), payload.clone()));
             let resp = format!(
                 r#"{{"lost":[],"head_seq":{seq},"incarnation":{},"change_entries":[{{"seq":{seq},"kind":"publish","payload":{payload},"created_ms":100}}]}}"#,
                 st.incarnation
@@ -438,7 +442,13 @@ fn dispatch_do(
             let stack_hex = st.branches.get(&branch_hex).unwrap().0.clone();
             let serial = st.next_serial;
             st.next_serial += 1;
-            let cid_hex = derive_mock_commit_hex(body_str, &branch_hex, &root_hex, &base_hex, parent_hex.as_deref());
+            let cid_hex = derive_mock_commit_hex(
+                body_str,
+                &branch_hex,
+                &root_hex,
+                &base_hex,
+                parent_hex.as_deref(),
+            );
             let attempt_hex = json_str(body_str, "attempt").unwrap_or_else(|| "00".repeat(16));
             let via = json_int(body_str, "via").unwrap_or(1);
             let lww_b64 = json_str(body_str, "lww_b64").unwrap_or_default();
@@ -451,7 +461,12 @@ fn dispatch_do(
             }
             st.commits.insert(
                 cid_hex.clone(),
-                (stack_hex.clone(), root_hex.clone(), base_hex.clone(), parent_hex.clone()),
+                (
+                    stack_hex.clone(),
+                    root_hex.clone(),
+                    base_hex.clone(),
+                    parent_hex.clone(),
+                ),
             );
             let run_hex = parent_hex.clone().unwrap_or_else(|| cid_hex.clone());
             let depth = if parent_hex.is_some() { 2 } else { 1 };
@@ -460,7 +475,8 @@ fn dispatch_do(
             let payload = format!(
                 r#"{{"publication":null,"binding_hint_blocks":[],"commit":{commit_json},"commit_lineage":{{"commit_id":"{cid_hex}","run":"{run_hex}","depth":{depth},"newest":{serial},"merged":null}},"branch_advance":{{"branch_id":"{branch_hex}","head_commit_id":"{cid_hex}"}}}}"#
             );
-            st.changes.push((seq, "commit_fused".to_owned(), payload.clone()));
+            st.changes
+                .push((seq, "commit_fused".to_owned(), payload.clone()));
             let resp = format!(
                 r#"{{"outcome":"committed","commit_id":"{cid_hex}","history_serial":{serial},"displaced_id":null,"created_ms":1000,"head_seq":{seq},"incarnation":{},"change_entries":[{{"seq":{seq},"kind":"commit_fused","payload":{payload},"created_ms":100}}]}}"#,
                 st.incarnation
@@ -486,7 +502,12 @@ fn dispatch_do(
                 br#"{"active":true,"expires_ms":9999999999,"head_seq":0,"incarnation":1}"#.to_vec(),
             )
         }
-        _ => (404, "application/json", vec![], br#"{"error":{"code":"not_found"}}"#.to_vec()),
+        _ => (
+            404,
+            "application/json",
+            vec![],
+            br#"{"error":{"code":"not_found"}}"#.to_vec(),
+        ),
     }
 }
 
@@ -503,7 +524,8 @@ fn handle_history_op(
             let profile = json_str(body_str, "profile").unwrap();
             let root = json_str(body_str, "genesis_root").unwrap();
             let logical = json_int(body_str, "logical").unwrap_or(0);
-            let stack_id = layerfs_history::identity::LayerStackId::from_slice(&hex_dec(&stack)).unwrap();
+            let stack_id =
+                layerfs_history::identity::LayerStackId::from_slice(&hex_dec(&stack)).unwrap();
             let root_oid = layerfs_content::ObjectId::from_bytes(&hex_dec(&root)).unwrap();
             let genesis = LayerId::derive(stack_id, None, root_oid);
             let gen_hex = hex_enc(genesis.as_slice());
@@ -511,16 +533,27 @@ fn handle_history_op(
             st.next_serial += 1;
             st.stacks.insert(
                 stack.clone(),
-                (name.clone(), scope.clone(), profile.clone(), gen_hex.clone(), root.clone()),
+                (
+                    name.clone(),
+                    scope.clone(),
+                    profile.clone(),
+                    gen_hex.clone(),
+                    root.clone(),
+                ),
             );
-            st.layers.insert(gen_hex.clone(), (stack.clone(), root.clone()));
+            st.layers
+                .insert(gen_hex.clone(), (stack.clone(), root.clone()));
             let rec = format!(
                 r#"{{"id":"{stack}","name":"{name}","scope":"{scope}","profile":"{profile}","head_layer":"{gen_hex}"}}"#
             );
             let p = format!(
                 r#"{{"layer_stack":{rec},"genesis_layer":{{"layer_id":"{gen_hex}","layer_stack_id":"{stack}","root_id":"{root}","logical":{logical},"history_serial":{serial}}}}}"#
             );
-            (format!(r#"{{"stack":{rec}}}"#), Some("initialize_layerstack"), p)
+            (
+                format!(r#"{{"stack":{rec}}}"#),
+                Some("initialize_layerstack"),
+                p,
+            )
         }
         "fork" => {
             let stack = json_str(body_str, "stack").unwrap();
@@ -537,7 +570,8 @@ fn handle_history_op(
                         404,
                         "application/json",
                         vec![],
-                        br#"{"error":{"code":"missing_layer","message":"source layer not found"}}"#.to_vec(),
+                        br#"{"error":{"code":"missing_layer","message":"source layer not found"}}"#
+                            .to_vec(),
                     );
                 };
                 if l_stack != &stack {
@@ -545,7 +579,8 @@ fn handle_history_op(
                         409,
                         "application/json",
                         vec![],
-                        br#"{"error":{"code":"integrity","message":"layer ownership mismatch"}}"#.to_vec(),
+                        br#"{"error":{"code":"integrity","message":"layer ownership mismatch"}}"#
+                            .to_vec(),
                     );
                 }
             } else if src_kind == "commit" {
@@ -564,7 +599,8 @@ fn handle_history_op(
                         409,
                         "application/json",
                         vec![],
-                        br#"{"error":{"code":"integrity","message":"branch ownership mismatch"}}"#.to_vec(),
+                        br#"{"error":{"code":"integrity","message":"branch ownership mismatch"}}"#
+                            .to_vec(),
                     );
                 }
                 if !st.commits.contains_key(&src_commit) {
@@ -589,7 +625,8 @@ fn handle_history_op(
                         409,
                         "application/json",
                         vec![],
-                        br#"{"error":{"code":"not_in_history","message":"commit not in history"}}"#.to_vec(),
+                        br#"{"error":{"code":"not_in_history","message":"commit not in history"}}"#
+                            .to_vec(),
                     );
                 }
             }
@@ -606,7 +643,8 @@ fn handle_history_op(
                         409,
                         "application/json",
                         vec![],
-                        br#"{"error":{"code":"integrity","message":"branch identity mismatch"}}"#.to_vec(),
+                        br#"{"error":{"code":"integrity","message":"branch identity mismatch"}}"#
+                            .to_vec(),
                     );
                 }
                 let s = &st.stacks[&stack];
@@ -627,13 +665,20 @@ fn handle_history_op(
             }
 
             let base = json_str(src_slice, "layer").unwrap_or_else(|| st.stacks[&stack].3.clone());
-            st.branches.insert(branch.clone(), (stack.clone(), name.clone(), base.clone(), None));
+            st.branches.insert(
+                branch.clone(),
+                (stack.clone(), name.clone(), base.clone(), None),
+            );
             let s = &st.stacks[&stack];
             let snap = format!(
                 r#"{{"branch":{{"id":"{branch}","stack":"{stack}","name":"{name}","base_layer":"{base}","head_commit":null,"forked_from":"{base}"}},"stack":{{"id":"{stack}","name":"{}","scope":"{}","profile":"{}","head_layer":"{}"}}}}"#,
                 s.0, s.1, s.2, s.3
             );
-            (format!(r#"{{"snapshot":{snap}}}"#), Some("fork"), format!(r#"{{"snapshot":{snap}}}"#))
+            (
+                format!(r#"{{"snapshot":{snap}}}"#),
+                Some("fork"),
+                format!(r#"{{"snapshot":{snap}}}"#),
+            )
         }
         "commit_branch" => {
             let branch_hex = json_str(body_str, "branch").unwrap();
@@ -643,7 +688,13 @@ fn handle_history_op(
             let stack_hex = st.branches[&branch_hex].0.clone();
             let serial = st.next_serial;
             st.next_serial += 1;
-            let cid_hex = derive_mock_commit_hex(body_str, &branch_hex, &root_hex, &base_hex, parent_hex.as_deref());
+            let cid_hex = derive_mock_commit_hex(
+                body_str,
+                &branch_hex,
+                &root_hex,
+                &base_hex,
+                parent_hex.as_deref(),
+            );
             let attempt_hex = json_str(body_str, "attempt");
             let via = json_int(body_str, "via").unwrap_or(1);
             let lww_b64 = json_str(body_str, "lww_b64").unwrap_or_default();
@@ -655,7 +706,12 @@ fn handle_history_op(
             st.branches.get_mut(&branch_hex).unwrap().3 = Some(cid_hex.clone());
             st.commits.insert(
                 cid_hex.clone(),
-                (stack_hex.clone(), root_hex.clone(), base_hex.clone(), parent_hex.clone()),
+                (
+                    stack_hex.clone(),
+                    root_hex.clone(),
+                    base_hex.clone(),
+                    parent_hex.clone(),
+                ),
             );
             let run_hex = parent_hex.unwrap_or_else(|| cid_hex.clone());
             let p = format!(
@@ -679,16 +735,24 @@ fn handle_history_op(
                 st.catalog_id_hex
             );
             (
-                format!(r#"{{"reservation":{{"scope":"{scope}","start":{start},"count":{count}}}}}"#),
+                format!(
+                    r#"{{"reservation":{{"scope":"{scope}","start":{start},"count":{count}}}}}"#
+                ),
                 Some("reserve_inodes"),
                 p,
             )
         }
-        "record_init" => {
-            (r#"{"ok":true}"#.to_owned(), Some("record_init"), body_str.to_owned())
-        }
+        "record_init" => (
+            r#"{"ok":true}"#.to_owned(),
+            Some("record_init"),
+            body_str.to_owned(),
+        ),
         "gc_register" => (r#"{"ok":true}"#.to_owned(), None, "{}".to_owned()),
-        "gc_register_mount" => (r#"{"markers":{"kind":"not_read"}}"#.to_owned(), None, "{}".to_owned()),
+        "gc_register_mount" => (
+            r#"{"markers":{"kind":"not_read"}}"#.to_owned(),
+            None,
+            "{}".to_owned(),
+        ),
         "gc_release" => (r#"{"released":true}"#.to_owned(), None, "{}".to_owned()),
         _ => (r#"{"ok":true}"#.to_owned(), None, "{}".to_owned()),
     };
@@ -696,7 +760,8 @@ fn handle_history_op(
     let change_arr = if let Some(kind) = change_kind {
         st.head_seq += 1;
         let seq = st.head_seq;
-        st.changes.push((seq, kind.to_owned(), payload_json.clone()));
+        st.changes
+            .push((seq, kind.to_owned(), payload_json.clone()));
         format!(r#"[{{"seq":{seq},"kind":"{kind}","payload":{payload_json},"created_ms":100}}]"#)
     } else {
         "[]".to_owned()
@@ -730,7 +795,8 @@ fn derive_mock_commit_hex(
     let base = LayerId::from_slice(&hex_dec(base_hex)).unwrap();
     let parent = parent_hex.map(|p| CommitId::from_slice(&hex_dec(p)).unwrap());
     let attempt_hex = json_str(body_str, "attempt");
-    let attempt = attempt_hex.map(|a| layerfs_history::CommitAttempt::from_slice(&hex_dec(&a)).unwrap());
+    let attempt =
+        attempt_hex.map(|a| layerfs_history::CommitAttempt::from_slice(&hex_dec(&a)).unwrap());
     let meta = CommitMeta {
         branch: Some(branch_id),
         via: layerfs_history::records::CommitVia::Workspace,

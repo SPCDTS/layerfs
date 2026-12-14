@@ -88,7 +88,10 @@ pub fn store(
         ("catalog_id", SdkValue::text(&catalog.catalog_id)),
         ("incarnation", SdkValue::Int(catalog.incarnation)),
         ("schema_version", SdkValue::Int(catalog.schema_version)),
-        ("r2_prefix", SdkValue::text(normalized_prefix(&catalog.r2_prefix))),
+        (
+            "r2_prefix",
+            SdkValue::text(normalized_prefix(&catalog.r2_prefix)),
+        ),
         ("server_version", SdkValue::text(server_version)),
         ("latency_ms", SdkValue::Int(latency_ms)),
         ("checked_at_ms", SdkValue::Int(now_ms)),
@@ -135,7 +138,9 @@ pub fn lookup_valid(record: &StoreRecord, selection: &CloudflareSelection) -> Op
     let incarnation = val.get_int("incarnation")?;
     let schema_version = val.get_int("schema_version")?;
     let r2_prefix = val.get_text("r2_prefix")?;
-    if schema_version != 1 || normalized_prefix(r2_prefix) != normalized_prefix(&selection.r2.prefix) {
+    if schema_version != 1
+        || normalized_prefix(r2_prefix) != normalized_prefix(&selection.r2.prefix)
+    {
         invalidate(&selection.cache_dir, &selection.store_key);
         return None;
     }

@@ -542,7 +542,7 @@ pub(crate) fn fork_or_ensure(
                 return Err(HistoryError::NameTaken(Box::new(state)));
             }
             let live = branch(tx, request.branch)?
-                .ok_or_else(|| HistoryError::Integrity("Branch identity mismatch"))?;
+                .ok_or(HistoryError::Integrity("Branch identity mismatch"))?;
             if live.stack != request.stack || live.name != request.name {
                 return Err(HistoryError::Integrity("Branch identity mismatch"));
             }

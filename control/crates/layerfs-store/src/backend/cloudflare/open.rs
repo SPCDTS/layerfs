@@ -183,11 +183,8 @@ pub fn open_cloudflare_metadata_write_args(
         .ok_or_else(|| refused("NoSuchStore", "the call names no Store"))?;
     let record = StoreRecord::of(&home, store)?;
     let sel = selection(&home, &record)?;
-    let opened = StoreService::open_cloudflare_metadata_write(
-        &sel,
-        &identity.binding,
-        identity.cursor_key,
-    );
+    let opened =
+        StoreService::open_cloudflare_metadata_write(&sel, &identity.binding, identity.cursor_key);
     finish_open(&sel, Some(&record), opened)
 }
 
@@ -198,7 +195,8 @@ pub fn open_cloudflare_read_only(
     identity: &Identity,
 ) -> Result<StoreService> {
     let sel = selection(home, record)?;
-    let opened = StoreService::open_cloudflare_read_only(&sel, &identity.binding, identity.cursor_key);
+    let opened =
+        StoreService::open_cloudflare_read_only(&sel, &identity.binding, identity.cursor_key);
     finish_open(&sel, Some(record), opened)
 }
 
@@ -278,9 +276,7 @@ pub(crate) fn encode_selection(selection: &CloudflareSelection) -> SdkValue {
         ("r2_secret_key", SdkValue::text(&selection.r2.secret_key)),
         (
             "connect_timeout_ms",
-            SdkValue::Int(
-                i64::try_from(selection.connect_timeout.as_millis()).unwrap_or(i64::MAX),
-            ),
+            SdkValue::Int(i64::try_from(selection.connect_timeout.as_millis()).unwrap_or(i64::MAX)),
         ),
         (
             "io_timeout_ms",
@@ -292,10 +288,12 @@ pub(crate) fn encode_selection(selection: &CloudflareSelection) -> SdkValue {
 /// Decodes a `CloudflareSelection` carried by a worker `store.reach` request.
 pub(crate) fn decode_selection(value: &SdkValue) -> Result<CloudflareSelection> {
     let field = |key: &str| {
-        value
-            .get_text(key)
-            .map(str::to_owned)
-            .ok_or_else(|| refused("InvalidInput", format!("store.reach missing cloudflare.{key}")))
+        value.get_text(key).map(str::to_owned).ok_or_else(|| {
+            refused(
+                "InvalidInput",
+                format!("store.reach missing cloudflare.{key}"),
+            )
+        })
     };
     let mut selection = CloudflareSelection::new(
         field("worker_url")?,
@@ -340,15 +338,10 @@ fn map_open_refusal(record: &StoreRecord, refusal: OpenRefusal) -> SdkRefusal {
         OpenRefusal::Unsupported(reason) => refused("Unsupported", reason.0),
         OpenRefusal::Missing(reason) => refused("NoStore", reason),
         OpenRefusal::Busy(reason) => refused("Busy", reason),
-        OpenRefusal::Outdated(status) => {
-            refused(crate::admin::status::state::OLD_STORE, status)
-        }
+        OpenRefusal::Outdated(status) => refused(crate::admin::status::state::OLD_STORE, status),
         OpenRefusal::Failed(reason) => {
             if reason.contains("401") || reason.contains("unauthorized") {
-                with_fix(
-                    refused("Denied", reason),
-                    login::password_fix(record),
-                )
+                with_fix(refused("Denied", reason), login::password_fix(record))
             } else if reason.contains("unavailable") {
                 refused("Unavailable", reason)
             } else {

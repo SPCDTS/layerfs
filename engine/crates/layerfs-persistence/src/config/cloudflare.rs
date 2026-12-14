@@ -223,7 +223,9 @@ impl CloudflareHandles {
         policy: StoragePolicy,
         history: &HistoryCatalogConfig,
     ) -> Result<Self, PersistenceError> {
-        let policy = policy.validated().map_err(|_| PersistenceError::Malformed)?;
+        let policy = policy
+            .validated()
+            .map_err(|_| PersistenceError::Malformed)?;
         history.check().map_err(|_| PersistenceError::Malformed)?;
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
@@ -354,7 +356,8 @@ impl CloudflareHandles {
         cursor_key: [u8; 32],
         open_reply_json: &str,
     ) -> Result<Self, PersistenceError> {
-        let open_reply = JsonValue::parse(open_reply_json).map_err(|_| PersistenceError::Malformed)?;
+        let open_reply =
+            JsonValue::parse(open_reply_json).map_err(|_| PersistenceError::Malformed)?;
         Self::open_internal(
             selection,
             Some(binding),
@@ -487,7 +490,8 @@ impl CloudflareHandles {
             ),
         };
         let r2 = Arc::new(
-            S3Client::new(selection.s3_config()).map_err(crate::backend::cloudflare::objects::s3_to_persistence)?,
+            S3Client::new(selection.s3_config())
+                .map_err(crate::backend::cloudflare::objects::s3_to_persistence)?,
         );
         let expected_cid = binding
             .and_then(|b| CatalogId::derive(b).ok())

@@ -109,8 +109,16 @@ impl<'a> WorkerProbe<'a> {
         }
         let (tls, host, port, host_header, base_path) =
             parse_worker_url(&self.selection.worker_url)?;
-        if self.selection.store_key.chars().any(|c| c.is_ascii_control())
-            || self.selection.worker_token.chars().any(|c| c.is_ascii_control())
+        if self
+            .selection
+            .store_key
+            .chars()
+            .any(|c| c.is_ascii_control())
+            || self
+                .selection
+                .worker_token
+                .chars()
+                .any(|c| c.is_ascii_control())
             || host_header.chars().any(|c| c.is_ascii_control())
             || base_path.chars().any(|c| c.is_ascii_control())
         {
@@ -142,8 +150,8 @@ impl<'a> WorkerProbe<'a> {
             ));
         }
         let timeout = self.selection.connect_timeout.min(rem);
-        let addrs = layerfs_os::network::resolve_all_within(&ep.host, ep.port, deadline)
-            .map_err(|e| {
+        let addrs =
+            layerfs_os::network::resolve_all_within(&ep.host, ep.port, deadline).map_err(|e| {
                 at_step(
                     refused("Unavailable", format!("{}:{}: {e}", ep.host, ep.port)),
                     ConnectionStep::Transport,
@@ -191,7 +199,10 @@ impl<'a> WorkerProbe<'a> {
         })?;
         let tls_stream = connector.connect(&ep.host, stream).map_err(|e| {
             at_step(
-                refused("Unavailable", format!("TLS handshake with {}: {e}", ep.host)),
+                refused(
+                    "Unavailable",
+                    format!("TLS handshake with {}: {e}", ep.host),
+                ),
                 ConnectionStep::Tls,
             )
         })?;
@@ -259,11 +270,11 @@ impl<'a> WorkerProbe<'a> {
         deadline: Instant,
         default_r2_prefix: &str,
     ) -> std::result::Result<OpenProbeReply, PersistenceError> {
-        let (mut conn, ep) = self.take_or_dial(deadline).map_err(|err| {
-            PersistenceError::Refused {
-                status: format!("cloudflare unavailable: {}", err.message),
-            }
-        })?;
+        let (mut conn, ep) =
+            self.take_or_dial(deadline)
+                .map_err(|err| PersistenceError::Refused {
+                    status: format!("cloudflare unavailable: {}", err.message),
+                })?;
         let target = format!(
             "{}/stores/{}/v1/open",
             ep.base_path,
@@ -331,7 +342,10 @@ fn read_http_reply(conn: &mut WorkerConn, method: &str) -> std::result::Result<H
     let framing = if method == "HEAD" || status == 204 || status == 304 {
         Framing::None
     } else {
-        match (headers.get("content-length"), headers.get("transfer-encoding")) {
+        match (
+            headers.get("content-length"),
+            headers.get("transfer-encoding"),
+        ) {
             (Some(len), None) => Framing::Length(
                 len.parse::<u64>()
                     .map_err(|_| format!("bad content-length {len:?}"))?,
@@ -369,10 +383,9 @@ fn read_http_reply(conn: &mut WorkerConn, method: &str) -> std::result::Result<H
     let reusable = version == "HTTP/1.1"
         && !until_close
         && reader.buffer().is_empty()
-        && !headers.get("connection").is_some_and(|v| {
-            v.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("close"))
-        });
+        && !headers
+            .get("connection")
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
     Ok(HttpReply {
         status,
         body,
@@ -474,9 +487,7 @@ fn parse_discover_reply(
     };
     if !(200..300).contains(&status) {
         let err = val.get("error");
-        let code = err
-            .and_then(|e| e.get_text("code"))
-            .unwrap_or("http_error");
+        let code = err.and_then(|e| e.get_text("code")).unwrap_or("http_error");
         let message = err
             .and_then(|e| e.get_text("message"))
             .unwrap_or("request refused");

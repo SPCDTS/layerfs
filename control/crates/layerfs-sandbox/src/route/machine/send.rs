@@ -4,8 +4,8 @@
 //! layerfs-project#108), and spooled output streamed back as events.
 use crate::deploy::{self, Side};
 use crate::record::SandboxRecord;
-use crate::route::machine::report::{closed, drain, reporting, touched};
 pub use crate::route::machine::report::opened_for;
+use crate::route::machine::report::{closed, drain, reporting, touched};
 use crate::route::machine::{Call, Deploy, Host, Message, Op, Sent, StoreUrl};
 use layerfs_home::disk;
 use layerfs_home::disk::paths;

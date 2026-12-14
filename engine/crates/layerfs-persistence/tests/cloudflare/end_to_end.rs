@@ -104,7 +104,12 @@ fn cloudflare_handles_create_open_discover_publish_read_and_history_e2e() {
     ro.close();
 
     // Also verify StoreSelection / Handles polymorphic open works.
-    let poly = Handles::open_writable(&StoreSelection::Cloudflare(sel.clone()), &cfg.binding_key, cfg.cursor_key).unwrap();
+    let poly = Handles::open_writable(
+        &StoreSelection::Cloudflare(sel.clone()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
     assert!(poly.file().is_none());
     poly.close();
 
@@ -120,7 +125,11 @@ fn cloudflare_handles_create_open_discover_publish_read_and_history_e2e() {
     assert_eq!(reserved.first_ordinal, 1);
 
     let pack_bytes = Arc::new(dummy_pack_bytes());
-    let pack = PublishedPack::seal(reserved.first_pack_id, PackDomain::Metadata, Arc::clone(&pack_bytes));
+    let pack = PublishedPack::seal(
+        reserved.first_pack_id,
+        PackDomain::Metadata,
+        Arc::clone(&pack_bytes),
+    );
     let oid = ObjectId::for_bytes(b"obj-1");
     let pub_res = handles
         .storage
@@ -255,7 +264,12 @@ fn cloudflare_handles_create_open_discover_publish_read_and_history_e2e() {
         _ => panic!("expected Committed"),
     };
     assert_eq!(
-        handles.history.commit_by_attempt(attempt1).unwrap().unwrap().id,
+        handles
+            .history
+            .commit_by_attempt(attempt1)
+            .unwrap()
+            .unwrap()
+            .id,
         c1_id
     );
 
@@ -336,8 +350,13 @@ fn cloudflare_handles_create_open_discover_publish_read_and_history_e2e() {
     // Cold-start / wiped-disk auto-rehydration on a new cache_dir!
     let dir2 = TempDir::new("e2e2");
     let sel2 = make_selection(&srv, dir2.path());
-    let reopened = CloudflareHandles::open_writable(&sel2, &cfg.binding_key, cfg.cursor_key).unwrap();
-    assert!(reopened.history.commit_by_attempt(attempt2).unwrap().is_some());
+    let reopened =
+        CloudflareHandles::open_writable(&sel2, &cfg.binding_key, cfg.cursor_key).unwrap();
+    assert!(reopened
+        .history
+        .commit_by_attempt(attempt2)
+        .unwrap()
+        .is_some());
     // Reading pack after disk wipe falls through to R2 GET and warms new cache!
     let mut packs2 = Vec::new();
     reopened
@@ -357,7 +376,8 @@ fn cloudflare_handles_create_open_discover_publish_read_and_history_e2e() {
     assert!(srv.state.lock().unwrap().lease_releases >= 2);
 
     // Test MergeRecords with Cloudflare scratch.
-    let handles2 = CloudflareHandles::open_writable(&sel, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let handles2 =
+        CloudflareHandles::open_writable(&sel, &cfg.binding_key, cfg.cursor_key).unwrap();
     let mut mr = handles2.storage.merge_scratch().begin().unwrap();
     let big_val = vec![0x5a; 60 * 1024];
     for i in 0..160u32 {
@@ -555,21 +575,26 @@ fn cloudflare_large_publication_splits_1024_waves_and_fused_maps_conflicts() {
     let err_missing = committer.commit(None, stack.id, &req, &[]);
     assert!(matches!(
         err_missing,
-        Err(layerfs_persistence::Fused::History(HistoryError::Missing(Missing::Branch)))
+        Err(layerfs_persistence::Fused::History(HistoryError::Missing(
+            Missing::Branch
+        )))
     ));
 
     srv.state.lock().unwrap().force_next_fused_root_mismatch = true;
     let err_root = committer.commit(None, stack.id, &req, &[]);
     assert!(matches!(
         err_root,
-        Err(layerfs_persistence::Fused::History(HistoryError::Integrity(_)))
+        Err(layerfs_persistence::Fused::History(
+            HistoryError::Integrity(_)
+        ))
     ));
 
     handles.close();
 }
 
 #[test]
-fn cloudflare_fork_or_ensure_on_held_stale_session_validates_source_and_returns_fresh_remote_snapshot() {
+fn cloudflare_fork_or_ensure_on_held_stale_session_validates_source_and_returns_fresh_remote_snapshot(
+) {
     let srv = MockServers::start();
     let dir_a = TempDir::new("ensure_a");
     let dir_b = TempDir::new("ensure_b");
@@ -649,11 +674,8 @@ fn cloudflare_fork_or_ensure_on_held_stale_session_validates_source_and_returns_
     };
 
     // 1. Even with `ensure: true` and `main` cached locally, invalid/missing `source` MUST fail.
-    let missing_layer = LayerId::derive(
-        stack_id,
-        None,
-        ObjectId::for_bytes(b"missing-layer-source"),
-    );
+    let missing_layer =
+        LayerId::derive(stack_id, None, ObjectId::for_bytes(b"missing-layer-source"));
     let err_missing_layer = handles_b
         .history
         .fork_or_ensure(
@@ -666,7 +688,10 @@ fn cloudflare_fork_or_ensure_on_held_stale_session_validates_source_and_returns_
             true,
         )
         .unwrap_err();
-    assert!(matches!(err_missing_layer, HistoryError::Missing(Missing::Layer)));
+    assert!(matches!(
+        err_missing_layer,
+        HistoryError::Missing(Missing::Layer)
+    ));
 
     // 2. Non-ancestor / missing source commit on another branch also fails even with `ensure: true`.
     let orphan_commit = layerfs_history::identity::CommitId::from_bytes([0x12; 33]).unwrap();
@@ -685,7 +710,10 @@ fn cloudflare_fork_or_ensure_on_held_stale_session_validates_source_and_returns_
             true,
         )
         .unwrap_err();
-    assert!(matches!(err_missing_commit, HistoryError::Missing(Missing::Commit)));
+    assert!(matches!(
+        err_missing_commit,
+        HistoryError::Missing(Missing::Commit)
+    ));
 
     // 3. Valid `ensure: true` on held stale Session B returns fresh remote `head_commit` & `effective_root`
     //    AND syncs B's local catalog rather than returning stale `head_commit: None`.
