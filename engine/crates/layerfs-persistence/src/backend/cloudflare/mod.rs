@@ -14,6 +14,7 @@ pub(crate) mod merge_scratch;
 pub(crate) mod objects;
 pub(crate) mod objects_publish;
 pub(crate) mod objects_sql;
+pub(crate) mod pack_attribution;
 pub(crate) mod pack_cache;
 pub(crate) mod prefetch;
 pub(crate) mod read_metrics;

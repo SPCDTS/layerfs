@@ -54,6 +54,8 @@ pub struct SessionConfig {
     /// A kernel that does not offer it fails the handshake with
     /// [`crate::mount::WRITEBACK_ABSENT`]; there is no fallback.
     pub writeback: bool,
+    /// Initial state of bounded FUSE read latency and byte metrics (`LAYERFS_CLOUDFLARE_METRICS`).
+    pub read_metrics_enabled: bool,
 }
 
 /// One mounted connection. Dropping it performs no detach, abort, join or
@@ -177,6 +179,11 @@ impl KernelSession {
     pub fn early_named_writeouts(&self, serials: &[u64]) -> Vec<u64> {
         self.writeouts.early(serials)
     }
+    /// Toggles FUSE read latency and byte metrics at runtime (`LAYERFS_CLOUDFLARE_METRICS`).
+    pub fn set_read_metrics_enabled(&self, enabled: bool) {
+        self.accounting.set_metrics_enabled(enabled);
+    }
+
     pub fn facts(&self) -> SessionFacts {
         self.observer().facts()
     }
@@ -217,6 +224,11 @@ pub struct SessionObserver {
     aborted: Arc<OnceLock<AbortWrite>>,
 }
 impl SessionObserver {
+    /// Toggles FUSE read latency and byte metrics at runtime (`LAYERFS_CLOUDFLARE_METRICS`).
+    pub fn set_read_metrics_enabled(&self, enabled: bool) {
+        self.accounting.set_metrics_enabled(enabled);
+    }
+
     pub fn facts(&self) -> SessionFacts {
         let loops = self.monitor.as_ref().map(SessionMonitor::snapshot);
         let detached = self.detached.load(Ordering::Acquire);

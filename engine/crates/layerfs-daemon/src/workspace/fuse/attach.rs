@@ -199,6 +199,7 @@ impl Service {
             }
         };
         let config = &serving.config;
+        let read_metrics_enabled = self.read_metrics_enabled();
         let attached = KernelSession::attach(
             SessionConfig {
                 directory: point.path,
@@ -210,6 +211,7 @@ impl Service {
                 drain_wait: config.drain_wait,
                 control: config.control.clone(),
                 writeback,
+                read_metrics_enabled,
             },
             queue,
             Arc::new(crate::Mounted(workspace.clone())),

@@ -41,9 +41,14 @@ impl Writer {
         }
     }
 }
-/// A reader session whose SQL counters can be read.
+/// A reader session whose SQL and Cloudflare read counters can be read.
 trait Observed: Send + Sync {
     fn work(&self) -> Result<SqlWork, PersistenceError>;
+    fn cloudflare_metrics(&self) -> Option<layerfs_persistence::CloudflareReadMetrics> {
+        None
+    }
+    fn set_metrics_enabled(&self, _enabled: bool) {}
+    fn reset_cloudflare_metrics(&self) {}
 }
 impl Observed for StorageProvider {
     fn work(&self) -> Result<SqlWork, PersistenceError> {
@@ -59,16 +64,31 @@ impl Observed for layerfs_persistence::CloudflareStorage {
     fn work(&self) -> Result<SqlWork, PersistenceError> {
         self.diagnostics()
     }
+    fn cloudflare_metrics(&self) -> Option<layerfs_persistence::CloudflareReadMetrics> {
+        (!self.is_derived_reader()).then(|| self.read_metrics())
+    }
+    fn set_metrics_enabled(&self, enabled: bool) {
+        if !self.is_derived_reader() {
+            layerfs_persistence::CloudflareStorage::set_read_metrics_enabled(self, enabled);
+        }
+    }
+    fn reset_cloudflare_metrics(&self) {
+        if !self.is_derived_reader() {
+            layerfs_persistence::CloudflareStorage::reset_read_metrics(self);
+        }
+    }
 }
 struct ReaderObservations {
     live: BTreeMap<usize, Weak<dyn Observed>>,
     retired: Option<SqlWork>,
+    retired_cf: Option<layerfs_persistence::CloudflareReadMetrics>,
 }
 type Registry = Arc<Mutex<ReaderObservations>>;
 fn registry() -> Registry {
     Arc::new(Mutex::new(ReaderObservations {
         live: BTreeMap::new(),
         retired: Some(SqlWork::default()),
+        retired_cf: None,
     }))
 }
 /// Registers reader `index`'s session and folds its counters into the
@@ -96,6 +116,12 @@ fn observe(
                     }
                 }
                 Err(_) => rows.retired = None,
+            }
+            if let Some(cf) = provider.cloudflare_metrics() {
+                match &mut rows.retired_cf {
+                    Some(total) => total.accumulate_session(&cf),
+                    None => rows.retired_cf = Some(cf),
+                }
             }
         }
         rows.live.remove(&index);
@@ -257,6 +283,64 @@ impl OpenedStore {
                 })
                 .collect::<StorageResult<Vec<_>>>()?,
         })
+    }
+
+    /// Returns unified, bounded Cloudflare read/cache/prefetch diagnostics across
+    /// writer, background prefetch, shared `PackCache`, and live/retired readers.
+    pub fn cloudflare_metrics(&self) -> Option<layerfs_persistence::CloudflareReadMetrics> {
+        match &self.writer {
+            Writer::CloudflareReadOnly(w) => Some(w.read_metrics()),
+            Writer::Cloudflare(w) => {
+                let mut total = w.read_metrics();
+                let currently_enabled = total.enabled;
+                if let Ok(readers) = self.readers.lock() {
+                    if let Some(retired) = &readers.retired_cf {
+                        total.accumulate_session(retired);
+                    }
+                    for provider in readers.live.values().filter_map(Weak::upgrade) {
+                        if let Some(cf) = provider.cloudflare_metrics() {
+                            total.accumulate_session(&cf);
+                        }
+                    }
+                }
+                total.enabled = currently_enabled;
+                Some(total)
+            }
+            _ => None,
+        }
+    }
+
+    /// Enables or disables Cloudflare read/cache/prefetch diagnostics on writer and readers.
+    pub fn set_cloudflare_metrics_enabled(&self, enabled: bool) {
+        match &self.writer {
+            Writer::CloudflareReadOnly(w) => w.set_read_metrics_enabled(enabled),
+            Writer::Cloudflare(w) => {
+                w.set_read_metrics_enabled(enabled);
+                if let Ok(mut readers) = self.readers.lock() {
+                    if let Some(retired) = &mut readers.retired_cf {
+                        retired.enabled = enabled;
+                    }
+                    for provider in readers.live.values().filter_map(Weak::upgrade) {
+                        provider.set_metrics_enabled(enabled);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Resets Cloudflare diagnostic counters and latency histograms on writer,
+    /// shared cache, and live/retired reader sessions.
+    pub fn reset_cloudflare_metrics(&self) {
+        if let Writer::Cloudflare(w) | Writer::CloudflareReadOnly(w) = &self.writer {
+            w.reset_read_metrics();
+            if let Ok(mut readers) = self.readers.lock() {
+                readers.retired_cf = None;
+                for provider in readers.live.values().filter_map(Weak::upgrade) {
+                    provider.reset_cloudflare_metrics();
+                }
+            }
+        }
     }
 }
 

@@ -15,8 +15,86 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const META: &str = "x-amz-meta-";
+
+/// Bounded, toggleable S3 transport counters (zero extra clocks/work when off).
+#[derive(Debug, Default)]
+pub struct S3Metrics {
+    enabled: AtomicBool,
+    requests: AtomicU64,
+    get_requests: AtomicU64,
+    range_requests: AtomicU64,
+    put_requests: AtomicU64,
+    bytes_tx: AtomicU64,
+    bytes_rx: AtomicU64,
+    retries: AtomicU64,
+    failures: AtomicU64,
+}
+
+/// Snapshot of [`S3Metrics`]; contains no URLs, keys, paths, or credentials.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct S3MetricsSnapshot {
+    /// Whether S3 metrics collection was enabled when the snapshot was taken.
+    pub enabled: bool,
+    /// Total HTTP requests attempted on this client.
+    pub requests: u64,
+    /// HTTP GET requests attempted.
+    pub get_requests: u64,
+    /// HTTP GET requests carrying a `Range` header.
+    pub range_requests: u64,
+    /// HTTP PUT requests attempted.
+    pub put_requests: u64,
+    /// Request body bytes submitted.
+    pub bytes_tx: u64,
+    /// Reply body bytes received (streamed plus small buffered bodies).
+    pub bytes_rx: u64,
+    /// Automatic retries performed (zero under the one-attempt rule).
+    pub retries: u64,
+    /// Requests that failed at transport or returned HTTP status >= 400.
+    pub failures: u64,
+}
+
+impl S3Metrics {
+    /// Returns whether metric collection is enabled.
+    #[inline]
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables metric collection.
+    pub fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Resets all transport counters to zero.
+    pub fn reset(&self) {
+        self.requests.store(0, Ordering::Relaxed);
+        self.get_requests.store(0, Ordering::Relaxed);
+        self.range_requests.store(0, Ordering::Relaxed);
+        self.put_requests.store(0, Ordering::Relaxed);
+        self.bytes_tx.store(0, Ordering::Relaxed);
+        self.bytes_rx.store(0, Ordering::Relaxed);
+        self.retries.store(0, Ordering::Relaxed);
+        self.failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Captures a point-in-time [`S3MetricsSnapshot`].
+    pub fn snapshot(&self) -> S3MetricsSnapshot {
+        S3MetricsSnapshot {
+            enabled: self.enabled(),
+            requests: self.requests.load(Ordering::Relaxed),
+            get_requests: self.get_requests.load(Ordering::Relaxed),
+            range_requests: self.range_requests.load(Ordering::Relaxed),
+            put_requests: self.put_requests.load(Ordering::Relaxed),
+            bytes_tx: self.bytes_tx.load(Ordering::Relaxed),
+            bytes_rx: self.bytes_rx.load(Ordering::Relaxed),
+            retries: self.retries.load(Ordering::Relaxed),
+            failures: self.failures.load(Ordering::Relaxed),
+        }
+    }
+}
 
 /// One S3-compatible remote.
 #[derive(Debug)]
@@ -25,6 +103,7 @@ pub struct S3Client {
     /// Idle connections for the next requests.
     kept: Kept,
     diagnostic_resolver: Option<DiagnosticResolver>,
+    metrics: S3Metrics,
 }
 
 impl S3Client {
@@ -36,7 +115,28 @@ impl S3Client {
             config,
             kept,
             diagnostic_resolver: None,
+            metrics: S3Metrics::default(),
         })
+    }
+
+    /// Enables or disables S3 transport metric collection.
+    pub fn set_metrics_enabled(&self, enabled: bool) {
+        self.metrics.set_enabled(enabled);
+    }
+
+    /// Returns whether S3 transport metric collection is enabled.
+    pub fn metrics_enabled(&self) -> bool {
+        self.metrics.enabled()
+    }
+
+    /// Resets S3 transport counters.
+    pub fn reset_metrics(&self) {
+        self.metrics.reset();
+    }
+
+    /// Returns a snapshot of S3 transport counters.
+    pub fn metrics_snapshot(&self) -> S3MetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Supplies the network owner's bounded resolver for diagnostic requests.
@@ -91,7 +191,9 @@ impl S3Client {
         } else {
             format!("{path}?{query}")
         };
-        exchange(
+        let metrics_on = self.metrics.enabled();
+        let tx_len = if metrics_on { body.length() } else { 0 };
+        let res = exchange(
             Transport {
                 config: &self.config,
                 kept: &self.kept,
@@ -103,7 +205,36 @@ impl S3Client {
             &headers,
             body,
             sink,
-        )
+        );
+        if metrics_on {
+            self.metrics.requests.fetch_add(1, Ordering::Relaxed);
+            if method == "GET" {
+                self.metrics.get_requests.fetch_add(1, Ordering::Relaxed);
+                if headers.contains_key("range") {
+                    self.metrics.range_requests.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if method == "PUT" {
+                self.metrics.put_requests.fetch_add(1, Ordering::Relaxed);
+            }
+            if tx_len > 0 {
+                self.metrics.bytes_tx.fetch_add(tx_len, Ordering::Relaxed);
+            }
+            match &res {
+                Ok(reply) => {
+                    let rx = reply.streamed.saturating_add(reply.body.len() as u64);
+                    if rx > 0 {
+                        self.metrics.bytes_rx.fetch_add(rx, Ordering::Relaxed);
+                    }
+                    if reply.status >= 400 {
+                        self.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(_) => {
+                    self.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        res
     }
 
     /// Uploads in-memory `bytes` as `name` in one attempt (no retry loop).

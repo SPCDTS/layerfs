@@ -46,6 +46,7 @@ impl Filesystem for KernelFilesystem {
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let _timed = self.accounting.timed(Opcode::Lookup);
         if name.as_bytes().len() > 255 {
+            self.accounting.read_error(Opcode::Lookup);
             return self.refuse(
                 Opcode::Lookup,
                 reply,
@@ -60,12 +61,15 @@ impl Filesystem for KernelFilesystem {
         ) else {
             return;
         };
-        let Some((parent, reply)) = self.serial(parent, reply, ReadReply::error) else {
+        let Some((parent, reply)) = self.read_serial(Opcode::Lookup, parent, reply) else {
             return;
         };
         let name = match PathName::from_bytes(name.as_bytes()) {
             Ok(name) => name,
-            Err(_) => return self.refused(reply, ReadReply::error, Errno::EINVAL),
+            Err(_) => {
+                self.accounting.read_error(Opcode::Lookup);
+                return self.refused(reply, ReadReply::error, Errno::EINVAL);
+            }
         };
         self.submit(
             permit,
@@ -87,7 +91,7 @@ impl Filesystem for KernelFilesystem {
         else {
             return;
         };
-        let Some((serial, reply)) = self.serial(inode, reply, ReadReply::error) else {
+        let Some((serial, reply)) = self.read_serial(Opcode::Getattr, inode, reply) else {
             return;
         };
         self.submit(
@@ -106,7 +110,7 @@ impl Filesystem for KernelFilesystem {
         else {
             return;
         };
-        let Some((serial, reply)) = self.serial(inode, reply, ReadReply::error) else {
+        let Some((serial, reply)) = self.read_serial(Opcode::Readlink, inode, reply) else {
             return;
         };
         self.submit(
@@ -125,7 +129,7 @@ impl Filesystem for KernelFilesystem {
         else {
             return;
         };
-        let Some((serial, reply)) = self.serial(inode, reply, ReadReply::error) else {
+        let Some((serial, reply)) = self.read_serial(Opcode::Open, inode, reply) else {
             return;
         };
         // The descriptor's access mode is its engine custody. O_TRUNC arrives
@@ -161,11 +165,13 @@ impl Filesystem for KernelFilesystem {
             return;
         };
         if size as usize > layerfs_overlay::READ_WINDOW {
+            self.accounting.read_error(Opcode::Read);
             return self.refused(reply, ReadReply::error, Errno::EINVAL);
         }
-        let Some((serial, reply)) = self.serial(inode, reply, ReadReply::error) else {
+        let Some((serial, reply)) = self.read_serial(Opcode::Read, inode, reply) else {
             return;
         };
+        self.accounting.read_requested(size);
         self.submit(
             permit,
             req.unique().0,
@@ -236,7 +242,7 @@ impl Filesystem for KernelFilesystem {
         else {
             return;
         };
-        let Some((serial, reply)) = self.serial(inode, reply, ReadReply::error) else {
+        let Some((serial, reply)) = self.read_serial(Opcode::Opendir, inode, reply) else {
             return;
         };
         self.submit(

@@ -42,8 +42,11 @@ pub struct MockState {
     pub lease_heartbeats: usize,
     pub lease_releases: usize,
     pub r2_gets: usize,
+    pub r2_started_gets: usize,
+    pub r2_range_gets: usize,
     pub r2_puts: usize,
     pub do_requests: usize,
+    pub r2_delay: std::time::Duration,
 }
 
 pub struct MockServers {
@@ -166,6 +169,15 @@ fn handle_conn(
             return;
         }
 
+        if !is_do {
+            if method == "GET" {
+                state.lock().unwrap().r2_started_gets += 1;
+            }
+            let delay = state.lock().unwrap().r2_delay;
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        }
         let (status, ctype, extra_hdrs, resp_bytes) = if is_do {
             dispatch_do(method, target, &body, &state)
         } else {
@@ -205,7 +217,7 @@ fn dispatch_r2(
         }
         "GET" => {
             st.r2_gets += 1;
-            let Some(data) = st.r2_objects.get(path) else {
+            let Some(data) = st.r2_objects.get(path).cloned() else {
                 return (
                     404,
                     "application/xml",
@@ -216,14 +228,24 @@ fn dispatch_r2(
             if let Some(range) = headers.get("range") {
                 if let Some(spec) = range.strip_prefix("bytes=") {
                     if let Some((s, e)) = spec.split_once('-') {
+                        st.r2_range_gets += 1;
                         let start: usize = s.parse().unwrap_or(0);
-                        let end: usize = e.parse().unwrap_or(data.len().saturating_sub(1));
-                        let slice = &data[start..=end.min(data.len() - 1)];
-                        return (206, "application/octet-stream", vec![], slice.to_vec());
+                        let end: usize = e
+                            .parse()
+                            .unwrap_or(data.len().saturating_sub(1))
+                            .min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let content_range = format!("bytes {start}-{end}/{}", data.len());
+                        return (
+                            206,
+                            "application/octet-stream",
+                            vec![("Content-Range", content_range)],
+                            slice.to_vec(),
+                        );
                     }
                 }
             }
-            (200, "application/octet-stream", vec![], data.clone())
+            (200, "application/octet-stream", vec![], data)
         }
         _ => (404, "text/plain", vec![], Vec::new()),
     }

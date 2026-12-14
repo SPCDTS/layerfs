@@ -9,7 +9,7 @@ record into them, and the optional platform sampler and diagnostic output.
 | --- | --- |
 | Layer | [Core](../README.md) |
 | Crates | `layerfs-telemetry` |
-| Source | [`timer/`](../../../../core/crates/layerfs-telemetry/src/timer), [`runtime/`](../../../../core/crates/layerfs-telemetry/src/runtime), [`output/`](../../../../core/crates/layerfs-telemetry/src/output), [`runtime/`](../../../../core/crates/layerfs-telemetry/src/runtime), [`Cargo.toml`](../../../../core/crates/layerfs-telemetry/Cargo.toml) |
+| Source | [`timer/`](../../../../core/crates/layerfs-telemetry/src/timer), [`histogram.rs`](../../../../core/crates/layerfs-telemetry/src/histogram.rs), [`runtime/`](../../../../core/crates/layerfs-telemetry/src/runtime), [`output/`](../../../../core/crates/layerfs-telemetry/src/output), [`Cargo.toml`](../../../../core/crates/layerfs-telemetry/Cargo.toml) |
 | Uses | — (std only by default) |
 | Used by | [Files](../files/README.md), [Filesystem trees](../filesystem-trees/README.md), [Physical storage](../physical-storage/README.md), [Engine: Store](../../engine/store/README.md), [Engine: Store calls](../../engine/store-calls/README.md), [Engine: Project Init](../../engine/project-init/README.md), [Engine: Commit](../../engine/commit/README.md), [Engine: Daemon](../../engine/daemon/README.md), [Engine: Kernel routes](../../engine/kernel-routes/README.md), [Control: Stores and projects](../../control/stores-and-projects/README.md), [API: Calls](../../api/calls/README.md) |
 | Flows | [A call, end to end](../../flows/call.md) |
@@ -182,3 +182,4 @@ Each test command gets a wall timeout of at most 120 s.
 | [`timer_composition.rs`](../../../../core/crates/layerfs-telemetry/examples/timer_composition.rs) | `cargo +1.85.1 run --locked -p layerfs-telemetry --example timer_composition` | any | Independent recordings composed by attachment, then saved outside the measured operation |
 | [`off_allocations.rs`](../../../../core/crates/layerfs-telemetry/tests/standalone/off_allocations.rs) | `cargo +1.85.1 test --locked -p layerfs-telemetry --features platform --test off_allocations` | Linux, macOS | A disabled runtime makes zero allocations |
 | [`stalled_output.rs`](../../../../core/crates/layerfs-telemetry/tests/runtime/stalled_output.rs) | `cargo +1.85.1 test --locked -p layerfs-telemetry --features platform --test runtime stalled_output` | Linux, macOS | A blocked stderr changes no result and does not stop process exit |
+| [`histogram.rs`](../../../../core/crates/layerfs-telemetry/tests/histogram.rs) | `cargo +1.85.1 test --locked -p layerfs-telemetry --test histogram` | any | Bounded 96-bucket lock-free latency histogram (`AtomicLatencyHistogram`), `since()` window-local extrema, and `accumulate()` |

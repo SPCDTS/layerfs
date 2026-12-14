@@ -4,6 +4,7 @@
 mod client_wire;
 
 use super::codec::JsonValue;
+use super::read_metrics::ReadMetricsRecorder;
 use crate::backend::error::BackendError;
 use client_wire::{
     has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
@@ -21,7 +22,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SMALL_BODY_LIMIT: u64 = 16 * 1024 * 1024;
@@ -385,6 +386,7 @@ pub(crate) struct DoClient {
     kept: Kept,
     pub(crate) round_trips: AtomicU64,
     pub(crate) connect_ns: AtomicU64,
+    metrics: OnceLock<Arc<ReadMetricsRecorder>>,
 }
 
 impl fmt::Debug for DoClient {
@@ -443,7 +445,12 @@ impl DoClient {
             kept: Kept::new(DEFAULT_MAX_KEPT),
             round_trips: AtomicU64::new(0),
             connect_ns: AtomicU64::new(0),
+            metrics: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn attach_metrics(&self, metrics: Arc<ReadMetricsRecorder>) {
+        let _ = self.metrics.set(metrics);
     }
 
     pub(crate) fn store_key(&self) -> &str {
@@ -523,51 +530,74 @@ impl DoClient {
         v1_path_and_query: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpReply, DoError> {
-        let mut conn = match self.kept.take() {
-            Some(c) => c,
-            None => self.connect()?,
-        };
-        self.round_trips.fetch_add(1, Ordering::Relaxed);
-        let payload = body.unwrap_or(&[]);
-        let coalesce = !payload.is_empty() && payload.len() <= COALESCE_BODY_LIMIT;
-        let mut req_buf = self.write_head_buf(
-            method,
-            v1_path_and_query,
-            body.is_some(),
-            payload.len(),
-            if coalesce { payload.len() } else { 0 },
-        );
-        if coalesce {
-            req_buf.extend_from_slice(payload);
-        }
+        let metrics = self.metrics.get().filter(|m| m.is_enabled());
+        let t0 = metrics.map(|_| Instant::now());
+        let res = (|| -> Result<HttpReply, DoError> {
+            let mut conn = match self.kept.take() {
+                Some(c) => c,
+                None => self.connect()?,
+            };
+            self.round_trips.fetch_add(1, Ordering::Relaxed);
+            let payload = body.unwrap_or(&[]);
+            let coalesce = !payload.is_empty() && payload.len() <= COALESCE_BODY_LIMIT;
+            let mut req_buf = self.write_head_buf(
+                method,
+                v1_path_and_query,
+                body.is_some(),
+                payload.len(),
+                if coalesce { payload.len() } else { 0 },
+            );
+            if coalesce {
+                req_buf.extend_from_slice(payload);
+            }
 
-        let uncertain =
-            |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
-        conn.write_all(&req_buf)
-            .map_err(|e| uncertain(format!("send head: {e}")))?;
-        if !coalesce && !payload.is_empty() {
-            conn.write_all(payload)
-                .map_err(|e| uncertain(format!("send body: {e}")))?;
-        }
-        conn.flush().map_err(|e| uncertain(format!("flush: {e}")))?;
+            let uncertain =
+                |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
+            conn.write_all(&req_buf)
+                .map_err(|e| uncertain(format!("send head: {e}")))?;
+            if !coalesce && !payload.is_empty() {
+                conn.write_all(payload)
+                    .map_err(|e| uncertain(format!("send body: {e}")))?;
+            }
+            conn.flush().map_err(|e| uncertain(format!("flush: {e}")))?;
 
-        let mut reader = BufReader::with_capacity(IO_BUF_SIZE, &mut conn);
-        let (version, status, headers) = read_head(&mut reader).map_err(uncertain)?;
-        let framing = response_framing(method, status, &headers).map_err(uncertain)?;
-        let until_close = matches!(framing, Framing::Close);
-        let mut resp_body = Vec::new();
-        read_body_into(&mut reader, framing, &mut resp_body, SMALL_BODY_LIMIT)
-            .map_err(uncertain)?;
-        let reusable = is_reusable(version, until_close, &reader, &headers);
-        drop(reader);
-        if reusable {
-            self.kept.put(conn);
+            let mut reader = BufReader::with_capacity(IO_BUF_SIZE, &mut conn);
+            let (version, status, headers) = read_head(&mut reader).map_err(uncertain)?;
+            let framing = response_framing(method, status, &headers).map_err(uncertain)?;
+            let until_close = matches!(framing, Framing::Close);
+            let mut resp_body = Vec::new();
+            read_body_into(&mut reader, framing, &mut resp_body, SMALL_BODY_LIMIT)
+                .map_err(uncertain)?;
+            let reusable = is_reusable(version, until_close, &reader, &headers);
+            drop(reader);
+            if reusable {
+                self.kept.put(conn);
+            }
+            Ok(HttpReply {
+                status,
+                headers,
+                body: resp_body,
+            })
+        })();
+        if let (Some(m), Some(started)) = (metrics, t0) {
+            m.do_requests.fetch_add(1, Ordering::Relaxed);
+            m.do_bytes_tx
+                .fetch_add(body.map_or(0, |b| b.len() as u64), Ordering::Relaxed);
+            m.do_latency.record_duration(started.elapsed());
+            match &res {
+                Ok(reply) => {
+                    m.do_bytes_rx
+                        .fetch_add(reply.body.len() as u64, Ordering::Relaxed);
+                    if reply.status >= 400 {
+                        m.do_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(_) => {
+                    m.do_failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
-        Ok(HttpReply {
-            status,
-            headers,
-            body: resp_body,
-        })
+        res
     }
 
     pub(crate) fn request_json(
@@ -658,29 +688,55 @@ impl DoClient {
         path: &str,
         mut on_item: impl FnMut(SnapshotItem<'_>) -> Result<(), DoError>,
     ) -> Result<(), DoError> {
+        let metrics = self.metrics.get().filter(|m| m.is_enabled());
+        let t0 = metrics.map(|_| Instant::now());
+        if let Some(m) = metrics {
+            m.do_requests.fetch_add(1, Ordering::Relaxed);
+        }
         let mut conn = match self.kept.take() {
             Some(c) => c,
-            None => self.connect()?,
+            None => {
+                let c = self.connect();
+                if let (Err(_), Some(m), Some(started)) = (&c, metrics, t0) {
+                    m.do_failures.fetch_add(1, Ordering::Relaxed);
+                    m.do_latency.record_duration(started.elapsed());
+                }
+                c?
+            }
         };
         self.round_trips.fetch_add(1, Ordering::Relaxed);
         let head = self.write_head_buf("GET", path, false, 0, 0);
         let uncertain = |why: String| DoError::Unknown(format!("GET {path}: {why}"));
+        let fail = |err: DoError| {
+            if let (Some(m), Some(started)) = (metrics, t0) {
+                m.do_failures.fetch_add(1, Ordering::Relaxed);
+                m.do_latency.record_duration(started.elapsed());
+            }
+            err
+        };
         conn.write_all(&head)
-            .map_err(|e| uncertain(format!("send: {e}")))?;
-        conn.flush().map_err(|e| uncertain(format!("flush: {e}")))?;
+            .map_err(|e| fail(uncertain(format!("send: {e}"))))?;
+        conn.flush()
+            .map_err(|e| fail(uncertain(format!("flush: {e}"))))?;
 
         let mut reader = BufReader::with_capacity(IO_BUF_SIZE, &mut conn);
-        let (version, status, headers) = read_head(&mut reader).map_err(uncertain)?;
-        let framing = response_framing("GET", status, &headers).map_err(uncertain)?;
+        let (version, status, headers) = read_head(&mut reader).map_err(|e| fail(uncertain(e)))?;
+        let framing = response_framing("GET", status, &headers).map_err(|e| fail(uncertain(e)))?;
         let until_close = matches!(framing, Framing::Close);
         if status != 200 {
             let mut err_body = Vec::new();
             read_body_into(&mut reader, framing, &mut err_body, SMALL_BODY_LIMIT)
-                .map_err(uncertain)?;
+                .map_err(|e| fail(uncertain(e)))?;
             let reusable = is_reusable(version, until_close, &reader, &headers);
             drop(reader);
             if reusable {
                 self.kept.put(conn);
+            }
+            if let (Some(m), Some(started)) = (metrics, t0) {
+                m.do_bytes_rx
+                    .fetch_add(err_body.len() as u64, Ordering::Relaxed);
+                m.do_failures.fetch_add(1, Ordering::Relaxed);
+                m.do_latency.record_duration(started.elapsed());
             }
             let json = std::str::from_utf8(&err_body)
                 .ok()
@@ -702,21 +758,38 @@ impl DoClient {
                 done: false,
             },
         );
+        struct CountRead<'a, R> {
+            inner: &'a mut R,
+            total: &'a mut u64,
+        }
+        impl<R: Read> Read for CountRead<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                *self.total = self.total.saturating_add(n as u64);
+                Ok(n)
+            }
+        }
+        let mut rx_bytes = 0u64;
         if is_bin {
-            on_item(SnapshotItem::Binary(&mut framed))?;
+            let mut counted = CountRead {
+                inner: &mut framed,
+                total: &mut rx_bytes,
+            };
+            on_item(SnapshotItem::Binary(&mut counted)).map_err(fail)?;
         } else {
             let mut line = String::new();
             loop {
                 line.clear();
                 let n = framed
                     .read_line(&mut line)
-                    .map_err(|e| uncertain(format!("snapshot stream: {e}")))?;
+                    .map_err(|e| fail(uncertain(format!("snapshot stream: {e}"))))?;
                 if n == 0 {
                     break;
                 }
+                rx_bytes = rx_bytes.saturating_add(n as u64);
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
-                    on_item(SnapshotItem::NdjsonLine(trimmed))?;
+                    on_item(SnapshotItem::NdjsonLine(trimmed)).map_err(fail)?;
                 }
             }
         }
@@ -726,6 +799,10 @@ impl DoClient {
         drop(reader);
         if reusable {
             self.kept.put(conn);
+        }
+        if let (Some(m), Some(started)) = (metrics, t0) {
+            m.do_bytes_rx.fetch_add(rx_bytes, Ordering::Relaxed);
+            m.do_latency.record_duration(started.elapsed());
         }
         Ok(())
     }

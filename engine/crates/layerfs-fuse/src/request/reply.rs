@@ -1,5 +1,8 @@
 //! Pinned fuser consumes replies once; send/delivery outcomes are unavailable.
-use super::{accounting::Accounting, terminal};
+use super::{
+    accounting::{Accounting, Opcode},
+    terminal,
+};
 use crate::{
     attributes::{refusal, Identity},
     RequestDisposition,
@@ -48,6 +51,15 @@ impl ReadReply {
             Self::Data(reply, ..) | Self::Link(reply) => reply.error(error),
         }
     }
+    pub(super) fn read_opcode(&self) -> Option<Opcode> {
+        match self {
+            Self::Entry(_) => Some(Opcode::Lookup),
+            Self::Attr(_) => Some(Opcode::Getattr),
+            Self::Open(_, false) => Some(Opcode::Open),
+            Self::Data(..) => Some(Opcode::Read),
+            Self::Open(_, true) | Self::Link(_) => None,
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub async fn serve(
         self,
@@ -76,14 +88,23 @@ impl ReadReply {
         // Nothing is held in the engine after the visit: the reply ends it.
         match KernelData::read(services, mount, request, protected, handle, input).await {
             Ok(Ok(data)) => {
+                if matches!(input, ReadDataInput::File { .. }) {
+                    accounting.read_returned(data.bytes().len());
+                }
                 reply.data(data.bytes());
                 RequestDisposition::Complete
             }
             Ok(Err(reason)) => {
+                if matches!(input, ReadDataInput::File { .. }) {
+                    accounting.read_error(Opcode::Read);
+                }
                 reply.error(refusal(reason));
                 RequestDisposition::Complete
             }
             Err(error) => {
+                if matches!(input, ReadDataInput::File { .. }) {
+                    accounting.read_error(Opcode::Read);
+                }
                 reply.error(terminal::errno(error.fenced(), error.stale()));
                 terminal::read(&fence, error).await
             }
@@ -103,11 +124,15 @@ impl ReadReply {
         identity: Identity,
         accounting: Arc<Accounting>,
     ) -> RequestDisposition {
+        let opcode = self.read_opcode();
         let answer =
             match KernelRead::prepare(services, mount, request, protected, handle, operation).await
             {
                 Ok(answer) => answer,
                 Err(error) => {
+                    if let Some(op) = opcode {
+                        accounting.read_error(op);
+                    }
                     self.error(terminal::errno(error.fenced(), error.stale()));
                     return terminal::read(&fence, error).await;
                 }
@@ -125,7 +150,12 @@ impl ReadReply {
                         accounting.lookup_missing();
                         reply.entry_with_ttls(&Duration::ZERO, &TTL, &missing(), Generation(0));
                     }
-                    reply => reply.error(refusal(reason)),
+                    reply => {
+                        if let Some(op) = opcode {
+                            accounting.read_error(op);
+                        }
+                        reply.error(refusal(reason));
+                    }
                 }
                 return dispose(answer).await;
             }
@@ -138,6 +168,9 @@ impl ReadReply {
                     value.file.map(|value| value.owner_id())
                 };
                 let Some(handle) = handle else {
+                    if !directory {
+                        accounting.read_error(Opcode::Open);
+                    }
                     reply.error(Errno::EIO);
                     return RequestDisposition::Retained(Box::new(answer.retain(Box::new(
                         std::io::Error::other("successful kernel open has no handle"),
@@ -149,6 +182,9 @@ impl ReadReply {
                 let attributes = match identity.attributes(&value.stat) {
                     Ok(attributes) => attributes,
                     Err(error) => {
+                        if let Some(op) = opcode {
+                            accounting.read_error(op);
+                        }
                         reply.error(error);
                         return RequestDisposition::Retained(Box::new(
                             answer

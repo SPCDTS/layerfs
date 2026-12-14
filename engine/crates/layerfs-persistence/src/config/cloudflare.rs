@@ -13,7 +13,7 @@ use crate::backend::{
         objects::CloudflareStorage,
         pack_cache::PackCache,
         prefetch::PrefetchHandle,
-        read_metrics::ReadMetricsRecorder,
+        read_metrics::{cloudflare_metrics_env, ReadMetricsRecorder},
     },
     Engine,
 };
@@ -155,7 +155,7 @@ impl CloudflareSelection {
             io_timeout: Duration::from_secs(30),
             machine: "host".to_owned(),
             holder: format!("pid-{}", std::process::id()),
-            enable_read_metrics: false,
+            enable_read_metrics: cloudflare_metrics_env(),
             read_policy: CloudflareReadPolicy::Coordinated,
         }
     }
@@ -489,10 +489,13 @@ impl CloudflareHandles {
                 .map_err(DoError::into_persistence)?,
             ),
         };
+        let metrics = Arc::new(ReadMetricsRecorder::new(selection.enable_read_metrics));
+        client.attach_metrics(Arc::clone(&metrics));
         let r2 = Arc::new(
             S3Client::new(selection.s3_config())
                 .map_err(crate::backend::cloudflare::objects::s3_to_persistence)?,
         );
+        r2.set_metrics_enabled(selection.enable_read_metrics);
         let expected_cid = binding
             .and_then(|b| CatalogId::derive(b).ok())
             .map(|cid| cid.to_bytes());
@@ -562,9 +565,10 @@ impl CloudflareHandles {
             &client,
             &meta,
         )?);
-        let cache = Arc::new(PackCache::open(
+        let cache = Arc::new(PackCache::open_with_metrics(
             catalog.store_dir(),
             selection.pack_cache_max_bytes,
+            selection.enable_read_metrics,
         )?);
         let scratch = Arc::new(CloudflareScratch::new(catalog.store_dir()));
 
@@ -582,7 +586,6 @@ impl CloudflareHandles {
             .try_into()
             .map_err(|_| PersistenceError::Malformed)?;
 
-        let metrics = Arc::new(ReadMetricsRecorder::new(selection.enable_read_metrics));
         let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let coordinator = Arc::new(InFlightCoordinator::new(
             Arc::clone(&closed),

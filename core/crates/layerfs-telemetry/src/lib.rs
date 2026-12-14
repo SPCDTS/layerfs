@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod histogram;
 pub mod timer;
 
 #[cfg(feature = "platform")]

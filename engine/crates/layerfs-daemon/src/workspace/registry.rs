@@ -87,6 +87,8 @@ pub struct Service {
     pub(super) ending: AtomicBool,
     /// Explicit mount points held by this daemon's Workspaces.
     pub(super) targets: super::kernel::Targets,
+    /// Runtime FUSE read telemetry state inherited by newly mounted Workspaces.
+    pub(super) read_metrics_enabled: AtomicBool,
 }
 /// A count of registry admissions and departures that a waiter can sleep on.
 /// It is moved after the registry changed, so a waiter that read the count
@@ -142,6 +144,7 @@ impl Service {
             changes: Changes::default(),
             ending: AtomicBool::new(false),
             targets: super::kernel::Targets::default(),
+            read_metrics_enabled: AtomicBool::new(layerfs_persistence::cloudflare_metrics_env()),
         }
     }
     /// Binds control and NFS serving (the native route's mount entry) to the
@@ -269,6 +272,37 @@ fn check(value: &Binding, token: WorkspaceToken) -> Result<(), Failure> {
 }
 
 impl Service {
+    /// Returns whether FUSE read metrics will be enabled on newly mounted Workspaces.
+    pub fn read_metrics_enabled(&self) -> bool {
+        self.read_metrics_enabled.load(Ordering::Acquire)
+    }
+
+    /// Toggles per-mount FUSE read latency and byte metrics on active, leaving, and future mounts.
+    pub fn set_read_metrics_enabled(&self, enabled: bool) {
+        self.read_metrics_enabled.store(enabled, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        if let Ok(entries) = self.entries.lock() {
+            for entry in entries.values() {
+                if let Entry::Bound(binding) = entry {
+                    match &binding.kernel {
+                        Kernel::Ready(attached) => {
+                            attached.session.set_read_metrics_enabled(enabled)
+                        }
+                        Kernel::Leaving(leaving) => {
+                            leaving.observer.set_read_metrics_enabled(enabled)
+                        }
+                        Kernel::Retained(kept) => {
+                            if let Some(observer) = &kept.observer {
+                                observer.set_read_metrics_enabled(enabled);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     /// A daemon that ends normally gives every bound Workspace back before
     /// its process goes: the unmount path releases the Store-side mount
     /// intent, so a stopped daemon cannot leave a permanent `MountsActive`,

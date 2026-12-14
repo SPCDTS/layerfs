@@ -20,7 +20,10 @@ use layerfs_protocol::daemon::{
 use layerfs_protocol::{duplex as transport, provision::daemon_setup::DaemonSetup};
 use layerfs_storage::ReservationBlocks;
 use std::{
-    sync::{Arc, Condvar},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar,
+    },
     thread::JoinHandle,
     time::Instant,
 };
@@ -71,6 +74,8 @@ pub struct Application {
     pub(crate) fences: Table<Vec<Option<(u64, transport::CloseHandle)>>>,
     /// What served control outcomes said about the Store session (D11).
     pub(crate) session: super::session::SessionFacts,
+    /// Runtime telemetry toggle propagated to newly installed Store / Services.
+    pub(super) cloudflare_metrics_enabled: AtomicBool,
 }
 
 impl Drop for Application {
@@ -316,8 +321,30 @@ impl Application {
             changed: Condvar::new(),
             fences: Table::new((0..count).map(|_| None).collect()),
             session: super::session::SessionFacts::default(),
+            cloudflare_metrics_enabled: AtomicBool::new(
+                layerfs_persistence::cloudflare_metrics_env(),
+            ),
         }))
     }
+    /// Toggles Cloudflare Store read/cache/prefetch and active/future FUSE read metrics together.
+    pub fn set_cloudflare_metrics_enabled(&self, enabled: bool) {
+        self.cloudflare_metrics_enabled
+            .store(enabled, Ordering::Release);
+        let state = self.state.lock();
+        if let Some(opened) = state
+            .startup
+            .installed
+            .as_ref()
+            .map(|i| &i.opened)
+            .or(state.startup.existing.as_ref())
+        {
+            opened.set_cloudflare_metrics_enabled(enabled);
+        }
+        if let Some(service) = &state.startup.service {
+            service.set_read_metrics_enabled(enabled);
+        }
+    }
+
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
     /// the Store session is what the daemon already knows (`session.rs`).
     pub fn status(&self) -> DaemonStatus {

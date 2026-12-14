@@ -124,6 +124,7 @@ impl Drop for LeaderGuard {
 #[derive(Debug)]
 pub(crate) struct InFlightCoordinator {
     slots: Mutex<HashMap<FlightKey, Arc<FlightSlot>>>,
+    legacy_active: Mutex<HashMap<[u8; 32], (usize, usize)>>,
     closed: Arc<AtomicBool>,
     fg_active: AtomicUsize,
     start_epoch: Instant,
@@ -131,15 +132,64 @@ pub(crate) struct InFlightCoordinator {
     metrics: Arc<ReadMetricsRecorder>,
 }
 
+/// RAII guard for tracking uncoordinated / bypassed concurrent duplicate downloads.
+pub(crate) struct ActiveDownloadGuard<'a> {
+    coord: &'a InFlightCoordinator,
+    digest: [u8; 32],
+    is_prefetch: bool,
+}
+
+impl Drop for ActiveDownloadGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.coord.legacy_active.lock() {
+            if let Some((fg, pf)) = map.get_mut(&self.digest) {
+                if self.is_prefetch {
+                    *pf = pf.saturating_sub(1);
+                } else {
+                    *fg = fg.saturating_sub(1);
+                }
+                if *fg == 0 && *pf == 0 {
+                    map.remove(&self.digest);
+                }
+            }
+        }
+    }
+}
+
 impl InFlightCoordinator {
     pub(crate) fn new(closed: Arc<AtomicBool>, metrics: Arc<ReadMetricsRecorder>) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
+            legacy_active: Mutex::new(HashMap::new()),
             closed,
             fg_active: AtomicUsize::new(0),
             start_epoch: Instant::now(),
             last_fg_ns: AtomicU64::new(0),
             metrics,
+        }
+    }
+
+    pub(crate) fn track_uncoalesced_download(
+        &self,
+        digest: [u8; 32],
+        is_prefetch: bool,
+    ) -> ActiveDownloadGuard<'_> {
+        if let Ok(mut map) = self.legacy_active.lock() {
+            let entry = map.entry(digest).or_insert((0, 0));
+            if entry.0 + entry.1 > 0 {
+                let with_prefetch = is_prefetch || entry.1 > 0;
+                self.metrics.note_concurrent_duplicate(with_prefetch);
+            }
+            if is_prefetch {
+                entry.1 += 1;
+            } else {
+                entry.0 += 1;
+            }
+        }
+        ActiveDownloadGuard {
+            coord: self,
+            digest,
+            is_prefetch,
         }
     }
 
