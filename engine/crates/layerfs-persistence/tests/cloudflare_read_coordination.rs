@@ -586,6 +586,21 @@ impl PackReadPlan for SelectWholePlan {
     }
 }
 
+fn wait_for_coalesced_waits(
+    storage: &layerfs_persistence::CloudflareStorage,
+    expected: u64,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while storage.read_metrics().fg_coalesced_waits < expected {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {expected} coalesced waiters; got {}",
+            storage.read_metrics().fg_coalesced_waits
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn concurrent_foreground_reads_same_pack_coalesce_to_single_r2_get() {
     let srv = TestServers::start();
@@ -659,7 +674,7 @@ fn concurrent_foreground_reads_same_pack_coalesce_to_single_r2_get() {
                     });
                     arrived_c.wait(Duration::from_secs(3));
                     ready_c.release();
-                    std::thread::sleep(Duration::from_millis(35));
+                    wait_for_coalesced_waits(&st, 7);
                     release_c.release();
                     let out = leader_handle.join().unwrap();
                     assert_eq!(out[0].body(), exp_body.as_slice());
@@ -777,8 +792,8 @@ fn foreground_coalesces_with_in_flight_background_prefetch() {
         gout
     });
 
-    // Give foreground time to attach to background's in-flight slot, then let background finish.
-    std::thread::sleep(Duration::from_millis(30));
+    // Wait deterministically for foreground to attach to background's in-flight slot, then release.
+    wait_for_coalesced_waits(&handles_b.storage, 1);
     release.release();
 
     let gout = fg_thread.join().unwrap();
@@ -1102,7 +1117,7 @@ fn background_failure_and_timeout_never_stall_foreground_permanently() {
         let res = st_clone.read_packs(&[info.pack_id], &mut out);
         (res, out)
     });
-    std::thread::sleep(Duration::from_millis(30));
+    wait_for_coalesced_waits(&handles_c.storage, 1);
     release2.release();
 
     let (res, out) = fg_thread.join().unwrap();
@@ -1177,7 +1192,7 @@ fn unmount_close_aborts_inflight_reads_and_waiters_without_deadlock() {
         let mut out = Vec::new();
         st2.read_packs(&[info.pack_id], &mut out)
     });
-    std::thread::sleep(Duration::from_millis(20));
+    wait_for_coalesced_waits(&handles_b.storage, 1);
 
     // Unmount/close aborts waiters immediately without waiting for release!
     let t_close = Instant::now();
@@ -1263,7 +1278,6 @@ fn singleton_pack_above_pack_limit_coalesces_via_disk_cache() {
         let j2 = s.spawn(|| {
             b.wait();
             arrived.wait(Duration::from_secs(3));
-            std::thread::sleep(Duration::from_millis(25));
             let st_inner = Arc::clone(&st2);
             let rel = release.clone();
             let waiter = std::thread::spawn(move || {
@@ -1271,7 +1285,7 @@ fn singleton_pack_above_pack_limit_coalesces_via_disk_cache() {
                 st_inner.read_packs(&[info.pack_id], &mut out).unwrap();
                 out
             });
-            std::thread::sleep(Duration::from_millis(25));
+            wait_for_coalesced_waits(&st2, 1);
             rel.release();
             let out = waiter.join().unwrap();
             assert_eq!(out[0].body(), body.as_slice());
@@ -1287,4 +1301,474 @@ fn singleton_pack_above_pack_limit_coalesces_via_disk_cache() {
     );
     assert_eq!(handles_b.storage.read_metrics().fg_coalesced_hits, 1);
     handles_b.close();
+}
+
+#[test]
+fn high_coverage_second_read_promotes_while_tiny_sparse_stays_range() {
+    let srv = TestServers::start();
+    let dir_a = TempDir::new("hi-cov-a");
+    let sel_a = make_selection(&srv, dir_a.path(), 0);
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"coord-hi-cov".to_vec(),
+        cursor_key: [0x88; 32],
+    };
+    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).unwrap();
+    let resv = handles_a
+        .storage
+        .reserve(Reserve {
+            packs: 2,
+            ordinals: 0,
+        })
+        .unwrap();
+    // Pack 1: 8 groups (~192 KiB). Touch 1 reads groups 0..5 (>50% in 1 coalesced span), Touch 2 reads group 6 (~75% total) -> must promote!
+    let (p1, r1, b1) = build_pack(
+        resv.first_pack_id,
+        PackDomain::Payload,
+        PackLane::WholeFile,
+        8,
+        24 * 1024,
+        0x11,
+    );
+    // Pack 2: 16 groups (~160 KiB). Touch 1 & Touch 2 each read 1 tiny group (~6.25% each, ~12.5% total) -> must stay Range!
+    let (p2, r2, b2) = build_pack(
+        resv.first_pack_id + 1,
+        PackDomain::Payload,
+        PackLane::WholeFile,
+        16,
+        10 * 1024,
+        0x22,
+    );
+    let i1 = p1.info();
+    let i2 = p2.info();
+    handles_a
+        .storage
+        .publish(&Publication {
+            packs: vec![p1, p2],
+            ..Publication::default()
+        })
+        .unwrap();
+    handles_a.close();
+
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.r2_gets = 0;
+        st.r2_whole_gets = 0;
+        st.r2_range_gets = 0;
+    }
+
+    let dir_b = TempDir::new("hi-cov-b");
+    let sel_b = make_selection(&srv, dir_b.path(), 0);
+    let handles_b =
+        CloudflareHandles::open_read_only(&sel_b, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let mut out = Vec::new();
+
+    // Pack 1 Touch 1: single contiguous merged span covering groups 0..5 (>50%, <100%) -> Range GET.
+    handles_b
+        .storage
+        .read_groups(
+            &[GroupRead {
+                pack: i1,
+                ranges: r1[0..5].to_vec(),
+            }],
+            &mut out,
+        )
+        .unwrap();
+    assert_eq!(srv.state.lock().unwrap().r2_range_gets, 1);
+    assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 0);
+
+    // Pack 1 Touch 2: group 5 -> combined coverage ~75% -> MUST promote to Whole GET + PackCache!
+    handles_b
+        .storage
+        .read_groups(
+            &[GroupRead {
+                pack: i1,
+                ranges: vec![r1[5]],
+            }],
+            &mut out,
+        )
+        .unwrap();
+    match &out[0] {
+        GroupReadAnswer::Ranges(s) => assert_eq!(s[0].as_slice(), &b1[r1[5].offset..r1[5].offset + r1[5].length]),
+        other => panic!("expected Ranges, got {other:?}"),
+    }
+    assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 1);
+    assert_eq!(pack_disk_count(dir_b.path()), 1);
+    assert_eq!(handles_b.storage.read_metrics().fg_range_to_whole_promotions, 1);
+
+    // Pack 2 Touch 1 & Touch 2: tiny sparse reads (~6.25% + ~6.25%) MUST both stay Range GETs!
+    handles_b
+        .storage
+        .read_groups(
+            &[GroupRead {
+                pack: i2,
+                ranges: vec![r2[0]],
+            }],
+            &mut out,
+        )
+        .unwrap();
+    handles_b
+        .storage
+        .read_groups(
+            &[GroupRead {
+                pack: i2,
+                ranges: vec![r2[8]],
+            }],
+            &mut out,
+        )
+        .unwrap();
+    match &out[0] {
+        GroupReadAnswer::Ranges(s) => assert_eq!(s[0].as_slice(), &b2[r2[8].offset..r2[8].offset + r2[8].length]),
+        other => panic!("expected Ranges, got {other:?}"),
+    }
+    assert_eq!(srv.state.lock().unwrap().r2_range_gets, 3);
+    assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 1);
+    assert_eq!(pack_disk_count(dir_b.path()), 1);
+    handles_b.close();
+}
+
+#[test]
+fn singleton_pack_above_pack_limit_coalesced_range_does_not_promote_whole() {
+    let srv = TestServers::start();
+    let dir_a = TempDir::new("big-range-a");
+    let sel_a = make_selection(&srv, dir_a.path(), 0);
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"coord-big-range".to_vec(),
+        cursor_key: [0x89; 32],
+    };
+    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).unwrap();
+    let resv = handles_a
+        .storage
+        .reserve(Reserve {
+            packs: 1,
+            ordinals: 0,
+        })
+        .unwrap();
+    let (pack, ranges, body) = build_pack(
+        resv.first_pack_id,
+        PackDomain::Payload,
+        PackLane::Singleton,
+        1,
+        264 * 1024,
+        0xb2,
+    );
+    assert!(body.len() > layerfs_storage::policy::PACK_LIMIT);
+    let info = pack.info();
+    handles_a
+        .storage
+        .publish(&Publication {
+            packs: vec![pack],
+            ..Publication::default()
+        })
+        .unwrap();
+    handles_a.close();
+
+    // Test 1: With disk cache enabled, an in-flight whole read coalesces a concurrent >PACK_LIMIT GroupRead
+    // via PackCache OnDisk WITHOUT promoting it or issuing a duplicate GET.
+    let arrived = Gate::new();
+    let release = Gate::new();
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.r2_gets = 0;
+        st.r2_whole_gets = 0;
+        st.r2_range_gets = 0;
+        st.block_get_once = Some((hex_enc(info.key.as_bytes()), arrived.clone(), release.clone()));
+    }
+    let dir_b = TempDir::new("big-range-b");
+    let sel_b = make_selection(&srv, dir_b.path(), 0);
+    let handles_b =
+        CloudflareHandles::open_read_only(&sel_b, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let slice_range = PackRange {
+        offset: ranges[0].offset,
+        length: 4096,
+    };
+    let st1 = Arc::clone(&handles_b.storage);
+    let st2 = Arc::clone(&handles_b.storage);
+    let leader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        st1.read_packs(&[info.pack_id], &mut out).unwrap();
+        out
+    });
+    arrived.wait(Duration::from_secs(3));
+    let waiter = std::thread::spawn(move || {
+        let mut gout = Vec::new();
+        st2.read_groups(
+            &[GroupRead {
+                pack: info,
+                ranges: vec![slice_range],
+            }],
+            &mut gout,
+        )
+        .unwrap();
+        gout
+    });
+    wait_for_coalesced_waits(&handles_b.storage, 1);
+    release.release();
+    leader.join().unwrap();
+    let gout = waiter.join().unwrap();
+    match &gout[0] {
+        GroupReadAnswer::Ranges(s) => assert_eq!(
+            s[0].as_slice(),
+            &body[slice_range.offset..slice_range.offset + slice_range.length]
+        ),
+        other => panic!("expected Ranges, got {other:?}"),
+    }
+    assert_eq!(srv.state.lock().unwrap().r2_gets, 1);
+    assert_eq!(handles_b.storage.read_metrics().fg_coalesced_hits, 1);
+    assert_eq!(handles_b.storage.read_metrics().fg_range_to_whole_promotions, 0);
+    handles_b.close();
+
+    // Test 2: With cache disabled (pack_cache_max_bytes = 0), leader completes with CompletedNoCache;
+    // concurrent >PACK_LIMIT GroupRead MUST NOT promote to Whole GET on fallback — it falls back to a Range GET!
+    let arrived2 = Gate::new();
+    let release2 = Gate::new();
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.r2_gets = 0;
+        st.r2_whole_gets = 0;
+        st.r2_range_gets = 0;
+        st.block_get_once = Some((hex_enc(info.key.as_bytes()), arrived2.clone(), release2.clone()));
+    }
+    let dir_c = TempDir::new("big-range-nocache");
+    let mut sel_c = make_selection(&srv, dir_c.path(), 0);
+    sel_c.pack_cache_max_bytes = 0;
+    let handles_c =
+        CloudflareHandles::open_read_only(&sel_c, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let st3 = Arc::clone(&handles_c.storage);
+    let st4 = Arc::clone(&handles_c.storage);
+    let leader2 = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        st3.read_packs(&[info.pack_id], &mut out).unwrap();
+        out
+    });
+    arrived2.wait(Duration::from_secs(3));
+    let waiter2 = std::thread::spawn(move || {
+        let mut gout = Vec::new();
+        st4.read_groups(
+            &[GroupRead {
+                pack: info,
+                ranges: vec![slice_range],
+            }],
+            &mut gout,
+        )
+        .unwrap();
+        gout
+    });
+    wait_for_coalesced_waits(&handles_c.storage, 1);
+    release2.release();
+    leader2.join().unwrap();
+    let gout2 = waiter2.join().unwrap();
+    match &gout2[0] {
+        GroupReadAnswer::Ranges(s) => assert_eq!(
+            s[0].as_slice(),
+            &body[slice_range.offset..slice_range.offset + slice_range.length]
+        ),
+        other => panic!("expected Ranges, got {other:?}"),
+    }
+    let st = srv.state.lock().unwrap();
+    assert_eq!(st.r2_whole_gets, 1, "must NOT issue a 2nd whole GET for >PACK_LIMIT range fallback");
+    assert_eq!(st.r2_range_gets, 1, "fallback for >PACK_LIMIT range must use Range GET");
+    drop(st);
+    assert_eq!(handles_c.storage.read_metrics().fg_coalesced_hits, 0);
+    assert_eq!(handles_c.storage.read_metrics().fg_coalesced_fallbacks, 1);
+    handles_c.close();
+}
+
+#[test]
+fn pack_cache_eviction_resets_access_tracker_epoch() {
+    let srv = TestServers::start();
+    let dir_a = TempDir::new("evict-reset-a");
+    let sel_a = make_selection(&srv, dir_a.path(), 0);
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"coord-evict-reset".to_vec(),
+        cursor_key: [0x8a; 32],
+    };
+    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).unwrap();
+    let resv = handles_a
+        .storage
+        .reserve(Reserve {
+            packs: 2,
+            ordinals: 0,
+        })
+        .unwrap();
+    let (p1, r1, b1) = build_pack(
+        resv.first_pack_id,
+        PackDomain::Payload,
+        PackLane::WholeFile,
+        6,
+        20 * 1024,
+        0xc1,
+    );
+    let (p2, _, b2) = build_pack(
+        resv.first_pack_id + 1,
+        PackDomain::Payload,
+        PackLane::WholeFile,
+        1,
+        120 * 1024,
+        0xc2,
+    );
+    let i1 = p1.info();
+    let i2 = p2.info();
+    handles_a
+        .storage
+        .publish(&Publication {
+            packs: vec![p1, p2],
+            ..Publication::default()
+        })
+        .unwrap();
+    handles_a.close();
+
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.r2_gets = 0;
+        st.r2_whole_gets = 0;
+        st.r2_range_gets = 0;
+    }
+    let dir_b = TempDir::new("evict-reset-b");
+    let mut sel_b = make_selection(&srv, dir_b.path(), 0);
+    sel_b.pack_cache_max_bytes = 150 * 1024; // Fits 1 pack (~120 KiB), so inserting p2 evicts p1!
+    let handles_b =
+        CloudflareHandles::open_read_only(&sel_b, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let mut out = Vec::new();
+    let mut packs_out = Vec::new();
+
+    // Touch 1 & Touch 2 on Pack 1 -> promotes Pack 1 into PackCache (~120 KiB).
+    handles_b
+        .storage
+        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[0]] }], &mut out)
+        .unwrap();
+    handles_b
+        .storage
+        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[1]] }], &mut out)
+        .unwrap();
+    assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 1);
+    assert_eq!(pack_disk_count(dir_b.path()), 1);
+
+    // Reading Pack 2 whole (~120 KiB) evicts Pack 1 from PackCache.
+    handles_b
+        .storage
+        .read_packs(&[i2.pack_id], &mut packs_out)
+        .unwrap();
+    assert_eq!(packs_out[0].body(), b2.as_slice());
+    assert_eq!(srv.state.lock().unwrap().r2_whole_gets, 2);
+    assert_eq!(pack_disk_count(dir_b.path()), 1);
+
+    // Sparse post-eviction read on Pack 1 (1 group ~16%) MUST start at access_count=1 and stay Range!
+    let whole_before = srv.state.lock().unwrap().r2_whole_gets;
+    let range_before = srv.state.lock().unwrap().r2_range_gets;
+    handles_b
+        .storage
+        .read_groups(&[GroupRead { pack: i1, ranges: vec![r1[2]] }], &mut out)
+        .unwrap();
+    match &out[0] {
+        GroupReadAnswer::Ranges(s) => assert_eq!(s[0].as_slice(), &b1[r1[2].offset..r1[2].offset + r1[2].length]),
+        other => panic!("expected Ranges, got {other:?}"),
+    }
+    assert_eq!(srv.state.lock().unwrap().r2_whole_gets, whole_before);
+    assert_eq!(srv.state.lock().unwrap().r2_range_gets, range_before + 1);
+    handles_b.close();
+}
+
+#[test]
+fn cache_disabled_prefetch_skip_and_direct_cache_hit_metrics() {
+    let srv = TestServers::start();
+    let dir_a = TempDir::new("metrics-hit-a");
+    let sel_a = make_selection(&srv, dir_a.path(), 0);
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"coord-metrics-hit".to_vec(),
+        cursor_key: [0x8b; 32],
+    };
+    let handles_a = CloudflareHandles::create(&sel_a, StoragePolicy::default(), &cfg).unwrap();
+    let resv = handles_a
+        .storage
+        .reserve(Reserve {
+            packs: 1,
+            ordinals: 0,
+        })
+        .unwrap();
+    let (pack, ranges, body) = build_pack(
+        resv.first_pack_id,
+        PackDomain::Metadata,
+        PackLane::Ordinary,
+        2,
+        16 * 1024,
+        0xd3,
+    );
+    let info = pack.info();
+    handles_a
+        .storage
+        .publish(&Publication {
+            packs: vec![pack],
+            ..Publication::default()
+        })
+        .unwrap();
+    handles_a.close();
+
+    // 1. With cache budget smaller than pack size, pre-flight skip must NOT count as integrity_rejection or R2 GET.
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.r2_gets = 0;
+    }
+    let dir_nocache = TempDir::new("metrics-nocache");
+    let mut sel_nc = make_selection(&srv, dir_nocache.path(), 16);
+    sel_nc.pack_cache_max_bytes = 8 * 1024;
+    let handles_nc =
+        CloudflareHandles::open_read_only(&sel_nc, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while handles_nc.storage.read_metrics().bg_prefetch_skipped_active < 1
+        && Instant::now() < deadline
+    {
+        std::thread::yield_now();
+    }
+    let nc_metrics = handles_nc.storage.read_metrics();
+    assert!(nc_metrics.bg_prefetch_skipped_active >= 1);
+    assert_eq!(nc_metrics.integrity_rejections, 0);
+    assert_eq!(srv.state.lock().unwrap().r2_gets, 0);
+    handles_nc.close();
+
+    // 2. Warm PackCache cleanly, then reopen 3 fresh handles on the warm cache dir and verify
+    // direct cache hits in read_packs, read_groups, and read_scoped_pack populate fg_first_read_ns > 0.
+    let dir_warm = TempDir::new("metrics-warm");
+    let sel_warm = make_selection(&srv, dir_warm.path(), 0);
+    let h_warm = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let mut tmp = Vec::new();
+    h_warm.storage.read_packs(&[info.pack_id], &mut tmp).unwrap();
+    h_warm.close();
+
+    srv.state.lock().unwrap().r2_gets = 0;
+
+    let h_packs = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let mut packs_out = Vec::new();
+    h_packs.storage.read_packs(&[info.pack_id], &mut packs_out).unwrap();
+    assert_eq!(packs_out[0].body(), body.as_slice());
+    assert!(h_packs.storage.read_metrics().fg_first_read_ns > 0);
+    assert_eq!(h_packs.storage.read_metrics().fg_read_ops, 1);
+    h_packs.close();
+
+    let h_groups = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let mut g_out = Vec::new();
+    h_groups
+        .storage
+        .read_groups(&[GroupRead { pack: info, ranges: vec![ranges[0]] }], &mut g_out)
+        .unwrap();
+    assert!(h_groups.storage.read_metrics().fg_first_read_ns > 0);
+    assert_eq!(h_groups.storage.read_metrics().fg_read_ops, 1);
+    h_groups.close();
+
+    let h_scoped = CloudflareHandles::open_read_only(&sel_warm, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let mut plan = SelectWholePlan;
+    let acq = h_scoped.storage.read_scoped_pack(info.pack_id, &mut plan).unwrap();
+    match acq {
+        layerfs_storage::port::AcquiredPackRead::Whole(pack) => {
+            assert_eq!(pack.body(), body.as_slice());
+        }
+        _ => panic!("expected AcquiredPackRead::Whole"),
+    }
+    assert!(h_scoped.storage.read_metrics().fg_first_read_ns > 0);
+    assert_eq!(h_scoped.storage.read_metrics().fg_read_ops, 1);
+    assert_eq!(srv.state.lock().unwrap().r2_gets, 0);
+    h_scoped.close();
 }

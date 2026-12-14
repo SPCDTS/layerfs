@@ -22,13 +22,25 @@ CloudflareSelection --open--> CloudflareHandles
    |     POST /v1/lane/{hold,pass}|
    |     POST /v1/commit/fused    |
    |                              |
-   +-- LocalCatalog (SQLite WAL) -+---> <cache_dir>/cloudflare/<store_hash>/catalog.sqlite
-   |                              |       * incremental /v1/sync & /v1/snapshot rehydration
+   +-- LocalCatalog (SQLite WAL) -+---> <cache_dir>/cloudflare/<hash>/catalog.sqlite
+   |                              |       * incremental /v1/sync & /v1/snapshot
    |                              |
-   +-- PackCache + S3Client ------+---> R2 Pack Bucket (<r2_prefix>/packs/<pack_hex>)
-         * ranged & whole GET     |       * dynamic disk budget (min(cfg, floor(avail*0.25)))
-         * parallel R2 PUT        |       * atomic .part -> .pack rename
+   +-- InFlightCoordinator -------+---> R2 Packs (<prefix>/packs/<pack_hex>)
+   |     + PackAccessTracker      |       * singleflight + fg-priority gate
+   |     + PackCache + Prefetch   |       * adaptive Range -> whole promotion
+   |     + S3Client + ReadMetrics |       * SHA-256 + length auth before cache
 ```
+
+## Read Coordination and Prefetch
+
+`CloudflareSelection` exposes `read_policy: CloudflareReadPolicy` (`Coordinated` by
+default, or `Legacy` rollback) and `enable_read_metrics: bool` for per-mount
+`CloudflareReadMetrics` telemetry via `CloudflareStorage::read_metrics()`:
+
+1. **In-flight singleflight (`InFlightCoordinator`):** [`coordination.rs`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare/coordination.rs) tracks up to `MAX_INFLIGHT_ENTRIES = 128` active whole-pack downloads keyed by `(digest, length)` (overflow bypasses safely without dropping safety). Waiters bound waits to `COALESCE_WAIT_TIMEOUT = 400 ms` and abort immediately via `signal_close` on unmount (`BackendUnavailable`). Small packs (`<= PACK_LIMIT`) hand off an `Arc<Vec<u8>>`; larger packs hand off `OnDisk` once `PackCache::put_pack` succeeds, or fall back cleanly via `CompletedNoCache` / `Failed`.
+2. **Foreground-priority prefetch:** [`prefetch.rs`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare/prefetch.rs) throttles background closure prefetch under `Coordinated` mode (`MAX_PREFETCH_PARALLEL_COORDINATED = 4`), yields (`BG_YIELD_AFTER_FG_NS = 40_000_000`, 40 ms) while foreground reads are active or recently ran, skips already-cached/in-flight/over-budget packs pre-flight, and streams origin bytes into `.part` files authenticated via SHA-256 + length before `.pack` rename.
+3. **Adaptive Range-to-whole promotion:** [`objects_read.rs`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare/objects_read.rs) keeps one-off sparse reads on `Range` GETs and uses bounded `PackAccessTracker` (`MAX_TRACKED_PACKS = 2048`) plus cache admission eligibility (`read.pack.length <= PACK_LIMIT && can_cache_len`) to promote only dense (`> 2` spans covering `>= 50%`), second-touch high-coverage (`>= 25%` cumulative), `>= 3`-touch, or actively in-flight `<= PACK_LIMIT` reads to whole-pack cache-backed fetches. `PackCache` evictions drain into `PackAccessTracker::invalidate` so post-eviction misses reset cleanly.
+4. **Telemetry (`CloudflareReadMetrics`):** [`read_metrics.rs`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare/read_metrics.rs) records whole/range GETs, cache hits, coalesced waits/hits/timeouts/fallbacks, Range-to-whole promotions, prefetch admissions vs foreground use (`prefetched_packs_used`), duplicate downloads, `fg_first_read_ns`, and a 24-bucket foreground latency histogram (direct cache hits and R2 fetches alike).
 
 ## Key Invariants
 

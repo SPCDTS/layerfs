@@ -3,7 +3,7 @@
 use super::coordination::{InFlightCoordinator, JoinResult, FlightKey};
 use super::local_catalog::LocalCatalog;
 use super::objects::s3_to_persistence;
-use super::pack_cache::PackCache;
+use super::pack_cache::{PackCache, StreamPutOutcome};
 use super::read_metrics::ReadMetricsRecorder;
 use crate::backend::sqlite::session::rows;
 use crate::config::cloudflare::CloudflareReadPolicy;
@@ -217,9 +217,11 @@ fn prefetch_one_pack(
     };
 
     let key = format!("packs/{}", super::codec::hex_encode(&digest));
-    metrics.record_download_fingerprint(&digest);
     let mut downloaded_bytes = 0u64;
+    let mut fetched = false;
     let res = cache.put_pack_streaming_origin(&digest, expected, true, |out| {
+        fetched = true;
+        metrics.record_download_fingerprint(&digest);
         match r2.download_file_observed(&key, None, out, Some(observer)) {
             Ok(n) => {
                 downloaded_bytes = n;
@@ -231,31 +233,41 @@ fn prefetch_one_pack(
             Err(e) => Err(s3_to_persistence(e)),
         }
     });
-    if downloaded_bytes > 0 || res.is_err() {
+    if fetched {
         metrics.note_bg_prefetch_request(downloaded_bytes);
     }
     match res {
-        Ok(true) => {
+        Ok(StreamPutOutcome::Admitted) => {
             if let Some(guard) = leader_guard {
                 guard.complete_disk();
             }
             metrics.note_bg_completed();
             metrics.note_cache_bytes(cache.cached_bytes());
         }
-        Ok(false) => {
+        Ok(StreamPutOutcome::AlreadyCached) => {
+            if let Some(guard) = leader_guard {
+                guard.complete_disk();
+            }
+            metrics.note_bg_skipped_active();
+        }
+        Ok(StreamPutOutcome::SkippedBudget) => {
+            if let Some(guard) = leader_guard {
+                guard.complete_no_cache();
+            }
+            metrics.note_bg_skipped_active();
+        }
+        Ok(StreamPutOutcome::IntegrityRejected) => {
             if let Some(guard) = leader_guard {
                 guard.fail();
             }
             if cancel.load(Ordering::Acquire) || coordinator.is_closed() {
                 metrics.note_bg_cancelled();
-            } else if cache.has_pack(&digest) {
-                metrics.note_bg_skipped_active();
             } else {
                 metrics.note_integrity_rejection();
                 metrics.note_bg_failed();
             }
         }
-        Err(_) => {
+        Ok(StreamPutOutcome::IoFailed) | Err(_) => {
             if let Some(guard) = leader_guard {
                 guard.fail();
             }

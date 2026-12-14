@@ -35,6 +35,7 @@ enum FlightState {
     InFlight,
     ReadyBytes(Arc<Vec<u8>>),
     ReadyDisk,
+    CompletedNoCache,
     Failed,
 }
 
@@ -97,6 +98,12 @@ impl LeaderGuard {
             .finish_slot(&self.key, &self.slot, FlightState::ReadyDisk);
     }
 
+    pub(crate) fn complete_no_cache(mut self) {
+        self.finished = true;
+        self.coordinator
+            .finish_slot(&self.key, &self.slot, FlightState::CompletedNoCache);
+    }
+
     pub(crate) fn fail(mut self) {
         self.finished = true;
         self.coordinator
@@ -142,10 +149,16 @@ impl InFlightCoordinator {
 
     pub(crate) fn signal_close(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Ok(guard) = self.slots.lock() {
-            for slot in guard.values() {
-                slot.cvar.notify_all();
-            }
+        let active: Vec<Arc<FlightSlot>> = self
+            .slots
+            .lock()
+            .map(|guard| guard.values().cloned().collect())
+            .unwrap_or_default();
+        for slot in active {
+            // Acquire slot.state before notify_all so waiters between is_closed()
+            // and cvar.wait_timeout never miss the abort signal.
+            let _state = slot.state.lock();
+            slot.cvar.notify_all();
         }
     }
 
@@ -222,31 +235,49 @@ impl InFlightCoordinator {
         let Ok(mut guard) = slot.state.lock() else {
             return WaitOutcome::Fallback;
         };
+        let mut counted_wait = false;
         loop {
             if self.is_closed() {
-                self.metrics.note_coalesced_wait(started.elapsed());
+                if counted_wait {
+                    self.metrics.note_coalesced_wait_elapsed(started.elapsed());
+                }
                 return WaitOutcome::Aborted;
             }
             match &*guard {
                 FlightState::ReadyBytes(bytes) => {
-                    self.metrics.note_coalesced_wait(started.elapsed());
-                    self.metrics.note_coalesced_hit();
+                    if counted_wait {
+                        self.metrics.note_coalesced_wait_elapsed(started.elapsed());
+                    }
                     return WaitOutcome::Bytes(Arc::clone(bytes));
                 }
                 FlightState::ReadyDisk => {
-                    self.metrics.note_coalesced_wait(started.elapsed());
-                    self.metrics.note_coalesced_hit();
+                    if counted_wait {
+                        self.metrics.note_coalesced_wait_elapsed(started.elapsed());
+                    }
                     return WaitOutcome::OnDisk;
                 }
+                FlightState::CompletedNoCache => {
+                    if counted_wait {
+                        self.metrics.note_coalesced_wait_elapsed(started.elapsed());
+                    }
+                    self.metrics.note_coalesced_fallback();
+                    return WaitOutcome::Fallback;
+                }
                 FlightState::Failed => {
-                    self.metrics.note_coalesced_wait(started.elapsed());
+                    if counted_wait {
+                        self.metrics.note_coalesced_wait_elapsed(started.elapsed());
+                    }
                     self.metrics.note_coalesced_fallback();
                     return WaitOutcome::Fallback;
                 }
                 FlightState::InFlight => {
+                    if !counted_wait {
+                        self.metrics.note_coalesced_wait_start();
+                        counted_wait = true;
+                    }
                     let now = Instant::now();
                     if now >= deadline {
-                        self.metrics.note_coalesced_wait(started.elapsed());
+                        self.metrics.note_coalesced_wait_elapsed(started.elapsed());
                         self.metrics.note_coalesced_timeout();
                         return WaitOutcome::Timeout;
                     }
@@ -332,6 +363,10 @@ impl PackAccessTracker {
         self.entries.insert(digest, entry);
         let covered_est = (entry.coverage_mask.count_ones() as usize * pack_len).div_ceil(64);
         (1, 0, covered_est)
+    }
+
+    pub(crate) fn invalidate(&mut self, digest: &[u8; 32]) {
+        self.entries.remove(digest);
     }
 }
 

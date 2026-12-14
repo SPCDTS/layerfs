@@ -5,8 +5,7 @@ mod objects_read;
 use super::client::{parse_change_entries, DoClient, DoError};
 use super::codec::{hex_encode, JsonValue};
 use super::coordination::{
-    check_not_closed, FlightKey, InFlightCoordinator, JoinResult, PackAccessTracker, WaitOutcome,
-    COALESCE_WAIT_TIMEOUT,
+    check_not_closed, InFlightCoordinator, PackAccessTracker,
 };
 use super::lease::LeaseHandle;
 use super::local_catalog::LocalCatalog;
@@ -22,7 +21,7 @@ pub(crate) use super::objects_sql::{
 use crate::backend::error::BackendError;
 use crate::backend::sqlite::session::rows;
 use crate::config::cloudflare::CloudflareReadPolicy;
-use crate::s3::{RemoteError, S3Client, Span, TransferObserver};
+use crate::s3::{RemoteError, S3Client};
 use crate::SqlWork;
 use layerfs_content::ObjectId;
 use layerfs_storage::location::{
@@ -64,14 +63,6 @@ pub struct CloudflareStorage {
     pub(crate) access_tracker: Mutex<PackAccessTracker>,
     pub(crate) closed: Arc<AtomicBool>,
     pub(crate) read_policy: CloudflareReadPolicy,
-}
-
-struct StorageCancelObserver<'a>(&'a AtomicBool);
-
-impl TransferObserver for StorageCancelObserver<'_> {
-    fn stopped(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
 }
 
 impl std::fmt::Debug for CloudflareStorage {
@@ -188,127 +179,7 @@ impl CloudflareStorage {
     }
 
     pub(crate) fn fetch_whole_pack(&self, info: PackInfo) -> Result<PersistedPack, PersistenceError> {
-        let started = std::time::Instant::now();
-        if self.read_policy == CloudflareReadPolicy::Coordinated {
-            check_not_closed(&self.closed)?;
-        }
-        if let Some(bytes) = self.cache.get_whole(info.key.as_bytes(), info.length)? {
-            self.metrics.note_fg_cache_hit_whole();
-            if let Some(used_bytes) = self.cache.mark_fg_use(info.key.as_bytes()) {
-                self.metrics.note_prefetched_pack_used(used_bytes);
-            }
-            self.metrics.record_fg_latency(started.elapsed());
-            return PersistedPack::authenticate(info, bytes);
-        }
-        if self.read_policy == CloudflareReadPolicy::Legacy {
-            return self.download_whole_pack_direct(info, started, false);
-        }
-
-        let fkey = FlightKey {
-            digest: *info.key.as_bytes(),
-            expected_len: info.length,
-        };
-        match self.coordinator.join_or_start(fkey) {
-            JoinResult::Wait(slot) => {
-                match self.coordinator.wait_slot(&slot, COALESCE_WAIT_TIMEOUT) {
-                    WaitOutcome::Bytes(arc) => {
-                        if let Ok(pack) = PersistedPack::authenticate(info, (*arc).clone()) {
-                            self.metrics.record_fg_latency(started.elapsed());
-                            return Ok(pack);
-                        }
-                    }
-                    WaitOutcome::OnDisk => {
-                        if let Some(bytes) = self.cache.get_whole(info.key.as_bytes(), info.length)? {
-                            self.metrics.note_fg_cache_hit_whole();
-                            if let Some(used_bytes) = self.cache.mark_fg_use(info.key.as_bytes()) {
-                                self.metrics.note_prefetched_pack_used(used_bytes);
-                            }
-                            self.metrics.record_fg_latency(started.elapsed());
-                            return PersistedPack::authenticate(info, bytes);
-                        }
-                    }
-                    WaitOutcome::Aborted => {
-                        self.metrics.note_fg_cancellation();
-                        return Err(PersistenceError::BackendUnavailable);
-                    }
-                    WaitOutcome::Fallback | WaitOutcome::Timeout => {}
-                }
-                self.download_whole_pack_direct(info, started, true)
-            }
-            JoinResult::Leader(guard) => {
-                match self.download_whole_pack_direct(info, started, true) {
-                    Ok(pack) => {
-                        if info.length <= PACK_LIMIT {
-                            guard.complete_bytes(Arc::new(pack.body().to_vec()));
-                        } else {
-                            guard.complete_disk();
-                        }
-                        Ok(pack)
-                    }
-                    Err(e) => {
-                        guard.fail();
-                        Err(e)
-                    }
-                }
-            }
-            JoinResult::Bypass => self.download_whole_pack_direct(info, started, true),
-        }
-    }
-
-    fn download_whole_pack_direct(
-        &self,
-        info: PackInfo,
-        started: std::time::Instant,
-        coordinated: bool,
-    ) -> Result<PersistedPack, PersistenceError> {
-        let _fg_guard = coordinated.then(|| self.coordinator.enter_fg());
-        let key = pack_r2_key(&info);
-        self.r2_ops.fetch_add(1, Ordering::Relaxed);
-        self.metrics.record_download_fingerprint(info.key.as_bytes());
-        let mut bytes = Vec::with_capacity(info.length);
-        let obs = StorageCancelObserver(&self.closed);
-        let dl_res = if coordinated {
-            self.r2
-                .download_file_observed(&key, None, &mut bytes, Some(&obs))
-        } else {
-            self.r2.download_file(&key, None, &mut bytes)
-        };
-        if let Err(err) = dl_res {
-            self.metrics.note_fg_whole(bytes.len() as u64);
-            if matches!(err, RemoteError::Cancelled | RemoteError::Stopped)
-                || (coordinated && self.closed.load(Ordering::Acquire))
-            {
-                self.metrics.note_fg_cancellation();
-                return Err(PersistenceError::BackendUnavailable);
-            }
-            self.metrics.note_fg_failure();
-            self.metrics.record_fg_latency(started.elapsed());
-            return Err(s3_to_persistence(err));
-        }
-        self.metrics.note_fg_whole(bytes.len() as u64);
-        if coordinated && self.closed.load(Ordering::Acquire) {
-            self.metrics.note_fg_cancellation();
-            return Err(PersistenceError::BackendUnavailable);
-        }
-        if bytes.len() != info.length {
-            self.metrics.note_integrity_rejection();
-            self.metrics.note_fg_failure();
-            self.metrics.record_fg_latency(started.elapsed());
-            return Err(PersistenceError::Malformed);
-        }
-        let pack = match PersistedPack::authenticate(info, bytes) {
-            Ok(p) => p,
-            Err(e) => {
-                self.metrics.note_integrity_rejection();
-                self.metrics.note_fg_failure();
-                self.metrics.record_fg_latency(started.elapsed());
-                return Err(e);
-            }
-        };
-        self.cache.put_pack(info.key.as_bytes(), pack.body());
-        self.metrics.note_cache_bytes(self.cache.cached_bytes());
-        self.metrics.record_fg_latency(started.elapsed());
-        Ok(pack)
+        objects_read::fetch_whole_pack_impl(self, info)
     }
 
     pub(super) fn fetch_pack_range_raw(
@@ -317,108 +188,7 @@ impl CloudflareStorage {
         offset: usize,
         len: usize,
     ) -> Result<Vec<u8>, PersistenceError> {
-        let started = std::time::Instant::now();
-        if self.read_policy == CloudflareReadPolicy::Coordinated {
-            check_not_closed(&self.closed)?;
-        }
-        if let Some(bytes) = self
-            .cache
-            .get_range(info.key.as_bytes(), info.length, offset, len)?
-        {
-            self.metrics.note_fg_cache_hit_range();
-            if let Some(used_bytes) = self.cache.mark_fg_use(info.key.as_bytes()) {
-                self.metrics.note_prefetched_pack_used(used_bytes);
-            }
-            self.metrics.record_fg_latency(started.elapsed());
-            return Ok(bytes);
-        }
-        if self.read_policy == CloudflareReadPolicy::Coordinated {
-            let fkey = FlightKey {
-                digest: *info.key.as_bytes(),
-                expected_len: info.length,
-            };
-            if let Some(slot) = self.coordinator.find_active(&fkey) {
-                match self.coordinator.wait_slot(&slot, COALESCE_WAIT_TIMEOUT) {
-                    WaitOutcome::Bytes(arc) => {
-                        if let Some(end) = offset.checked_add(len) {
-                            if let Some(slice) = arc.get(offset..end) {
-                                self.metrics.record_fg_latency(started.elapsed());
-                                return Ok(slice.to_vec());
-                            }
-                        }
-                    }
-                    WaitOutcome::OnDisk => {
-                        if let Some(bytes) = self
-                            .cache
-                            .get_range(info.key.as_bytes(), info.length, offset, len)?
-                        {
-                            self.metrics.note_fg_cache_hit_range();
-                            if let Some(used_bytes) = self.cache.mark_fg_use(info.key.as_bytes()) {
-                                self.metrics.note_prefetched_pack_used(used_bytes);
-                            }
-                            self.metrics.record_fg_latency(started.elapsed());
-                            return Ok(bytes);
-                        }
-                    }
-                    WaitOutcome::Aborted => {
-                        self.metrics.note_fg_cancellation();
-                        return Err(PersistenceError::BackendUnavailable);
-                    }
-                    WaitOutcome::Fallback | WaitOutcome::Timeout => {}
-                }
-            }
-        }
-        let coordinated = self.read_policy == CloudflareReadPolicy::Coordinated;
-        let _fg_guard = coordinated.then(|| self.coordinator.enter_fg());
-        let key = pack_r2_key(&info);
-        self.r2_ops.fetch_add(1, Ordering::Relaxed);
-        let mut bytes = Vec::with_capacity(len.min(4 * 1024 * 1024));
-        let obs = StorageCancelObserver(&self.closed);
-        let dl_res = if coordinated {
-            self.r2.download_file_observed(
-                &key,
-                Some(Span {
-                    offset: offset as u64,
-                    length: len as u64,
-                }),
-                &mut bytes,
-                Some(&obs),
-            )
-        } else {
-            self.r2.download_file(
-                &key,
-                Some(Span {
-                    offset: offset as u64,
-                    length: len as u64,
-                }),
-                &mut bytes,
-            )
-        };
-        if let Err(err) = dl_res {
-            self.metrics.note_fg_range(bytes.len() as u64);
-            if matches!(err, RemoteError::Cancelled | RemoteError::Stopped)
-                || (coordinated && self.closed.load(Ordering::Acquire))
-            {
-                self.metrics.note_fg_cancellation();
-                return Err(PersistenceError::BackendUnavailable);
-            }
-            self.metrics.note_fg_failure();
-            self.metrics.record_fg_latency(started.elapsed());
-            return Err(s3_to_persistence(err));
-        }
-        self.metrics.note_fg_range(bytes.len() as u64);
-        if coordinated && self.closed.load(Ordering::Acquire) {
-            self.metrics.note_fg_cancellation();
-            return Err(PersistenceError::BackendUnavailable);
-        }
-        if bytes.len() != len {
-            self.metrics.note_integrity_rejection();
-            self.metrics.note_fg_failure();
-            self.metrics.record_fg_latency(started.elapsed());
-            return Err(PersistenceError::Malformed);
-        }
-        self.metrics.record_fg_latency(started.elapsed());
-        Ok(bytes)
+        objects_read::fetch_pack_range_raw_impl(self, info, offset, len)
     }
 }
 
@@ -524,12 +294,15 @@ impl PackPersistence for CloudflareStorage {
         let mut results: Vec<Option<PersistedPack>> = vec![None; infos.len()];
         let mut misses: Vec<(usize, PackInfo)> = Vec::new();
         for (idx, (info, _)) in infos.iter().enumerate() {
+            let hit_started = std::time::Instant::now();
             if let Some(bytes) = self.cache.get_whole(info.key.as_bytes(), info.length)? {
+                let pack = PersistedPack::authenticate(*info, bytes)?;
                 self.metrics.note_fg_cache_hit_whole();
                 if let Some(used_bytes) = self.cache.mark_fg_use(info.key.as_bytes()) {
                     self.metrics.note_prefetched_pack_used(used_bytes);
                 }
-                results[idx] = Some(PersistedPack::authenticate(*info, bytes)?);
+                self.metrics.record_fg_latency(hit_started.elapsed());
+                results[idx] = Some(pack);
             } else {
                 misses.push((idx, *info));
             }
@@ -592,16 +365,27 @@ impl PackPersistence for CloudflareStorage {
         let mut tasks: Vec<(usize, GroupRead)> = Vec::new();
 
         for (idx, read) in reads.iter().enumerate() {
+            let hit_started = std::time::Instant::now();
             if read.ranges.is_empty() {
                 if let Some(cached) = self
                     .cache
                     .get_whole(read.pack.key.as_bytes(), read.pack.length)?
                 {
-                    self.metrics.note_fg_cache_hit_whole();
-                    if let Some(used_bytes) = self.cache.mark_fg_use(read.pack.key.as_bytes()) {
-                        self.metrics.note_prefetched_pack_used(used_bytes);
+                    match PersistedPack::authenticate(read.pack, cached) {
+                        Ok(pack) => {
+                            self.metrics.note_fg_cache_hit_whole();
+                            if let Some(used_bytes) =
+                                self.cache.mark_fg_use(read.pack.key.as_bytes())
+                            {
+                                self.metrics.note_prefetched_pack_used(used_bytes);
+                            }
+                            self.metrics.record_fg_latency(hit_started.elapsed());
+                            answers[idx] = Some(Ok(GroupReadAnswer::Whole(pack)));
+                        }
+                        Err(e) => {
+                            answers[idx] = Some(Err(e));
+                        }
                     }
-                    answers[idx] = Some(PersistedPack::authenticate(read.pack, cached).map(GroupReadAnswer::Whole));
                     continue;
                 }
             } else if let Some(hit) =
@@ -612,6 +396,7 @@ impl PackPersistence for CloudflareStorage {
                 if let Some(used_bytes) = self.cache.mark_fg_use(read.pack.key.as_bytes()) {
                     self.metrics.note_prefetched_pack_used(used_bytes);
                 }
+                self.metrics.record_fg_latency(hit_started.elapsed());
                 answers[idx] = Some(Ok(GroupReadAnswer::Ranges(hit)));
                 continue;
             }
@@ -882,7 +667,7 @@ pub(crate) fn upload_packs_parallel(
     Ok(())
 }
 
-fn pack_r2_key(info: &PackInfo) -> String {
+pub(super) fn pack_r2_key(info: &PackInfo) -> String {
     format!("packs/{}", hex_encode(info.key.as_bytes()))
 }
 

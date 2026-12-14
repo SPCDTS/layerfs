@@ -273,9 +273,15 @@ impl ReadMetricsRecorder {
     }
 
     #[inline]
-    pub(crate) fn note_coalesced_wait(&self, waited: Duration) {
+    pub(crate) fn note_coalesced_wait_start(&self) {
         if self.is_enabled() {
             self.fg_coalesced_waits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_coalesced_wait_elapsed(&self, waited: Duration) {
+        if self.is_enabled() {
             self.fg_coalesced_wait_ns.fetch_add(
                 waited.as_nanos().min(u64::MAX as u128) as u64,
                 Ordering::Relaxed,
