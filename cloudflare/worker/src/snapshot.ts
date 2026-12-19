@@ -3,6 +3,7 @@ import { getCfStoreMeta, requireInitialized } from "./schema";
 import { bytesToB64, bytesToHex, StoreHttpError, toBytes, toOptBytes, toSqlBlob } from "./types";
 
 const TEXT_ENCODER = new TextEncoder();
+const EMPTY_BYTES = new Uint8Array(0);
 const SNAPSHOT_PAGE_ROWS = 256;
 const SNAPSHOT_CHUNK_CHARS = 64 * 1024;
 const R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
@@ -414,6 +415,7 @@ export async function createSnapshot(
   ctx: DurableObjectState,
   bucket: R2Bucket,
   compact: boolean,
+  onSqlReadComplete?: () => void,
 ): Promise<{
   snapshot_seq: number;
   snapshot_key: string;
@@ -423,11 +425,78 @@ export async function createSnapshot(
   incarnation: number;
 }> {
   const sql = ctx.storage.sql;
-  const { cfMeta, historyMeta } = requireInitialized(sql);
-  const snapshotSeq = cfMeta.head_seq;
-  const incarnation = historyMeta.catalog_incarnation;
-  const snapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.ndjson.gz`;
+  // Read all point-in-time SQLite snapshot pages synchronously into ~64 KiB UTF-8
+  // chunks BEFORE the very first await so concurrent mutations do not wait on R2 upload.
+  const collected = ctx.storage.transactionSync(() => {
+    const { cfMeta, historyMeta } = requireInitialized(sql);
+    const snapshotSeq = cfMeta.head_seq;
+    const incarnation = historyMeta.catalog_incarnation;
+    const snapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.ndjson.gz`;
 
+    const rawChunks: Uint8Array[] = [];
+    let rowCount = 0;
+    let chunkBuf = `${JSON.stringify({
+      type: "header",
+      schema_version: cfMeta.schema_version,
+      catalog_id: bytesToHex(historyMeta.catalog_id),
+      incarnation,
+      snapshot_seq: snapshotSeq,
+      r2_prefix: cfMeta.r2_prefix,
+    })}\n`;
+
+    const flushSyncChunk = (force: boolean): void => {
+      if (chunkBuf.length === 0 || (!force && chunkBuf.length < SNAPSHOT_CHUNK_CHARS)) {
+        return;
+      }
+      rawChunks.push(TEXT_ENCODER.encode(chunkBuf));
+      chunkBuf = "";
+    };
+
+    for (const spec of SNAPSHOT_TABLES) {
+      let lastKeys: SqlStorageValue[] | null = null;
+      while (true) {
+        const rows = readTablePage(sql, spec, lastKeys);
+        if (rows.length === 0) {
+          break;
+        }
+        for (const row of rows) {
+          chunkBuf += `${JSON.stringify({
+            type: "row",
+            table: spec.table,
+            row: spec.mapRow(row),
+          })}\n`;
+          rowCount += 1;
+          if (chunkBuf.length >= SNAPSHOT_CHUNK_CHARS) {
+            flushSyncChunk(true);
+          }
+        }
+        if (spec.orderCols.length === 0 || rows.length < SNAPSHOT_PAGE_ROWS) {
+          break;
+        }
+        const tail = rows[rows.length - 1];
+        lastKeys = spec.orderCols.map((col) => toBindKey(tail[col]));
+      }
+    }
+
+    chunkBuf += `${JSON.stringify({
+      type: "footer",
+      snapshot_seq: snapshotSeq,
+      row_count: rowCount,
+    })}\n`;
+    flushSyncChunk(true);
+
+    return {
+      snapshotSeq,
+      incarnation,
+      snapshotKey,
+      rowCount,
+      rawChunks,
+    };
+  });
+
+  onSqlReadComplete?.();
+
+  const { snapshotSeq, incarnation, snapshotKey, rowCount, rawChunks } = collected;
   const r2PutOptions: R2PutOptions = {
     httpMetadata: {
       contentType: "application/x-ndjson",
@@ -493,58 +562,12 @@ export async function createSnapshot(
   // Prevent unhandled-rejection noise if producer throws before awaiting consumeCompressed
   consumeCompressed.catch(() => {});
 
-  let rowCount = 0;
   try {
-    let chunkBuf = `${JSON.stringify({
-      type: "header",
-      schema_version: cfMeta.schema_version,
-      catalog_id: bytesToHex(historyMeta.catalog_id),
-      incarnation,
-      snapshot_seq: snapshotSeq,
-      r2_prefix: cfMeta.r2_prefix,
-    })}\n`;
-
-    const flushChunk = async (force: boolean): Promise<void> => {
-      if (chunkBuf.length === 0 || (!force && chunkBuf.length < SNAPSHOT_CHUNK_CHARS)) {
-        return;
-      }
-      const encoded = TEXT_ENCODER.encode(chunkBuf);
-      chunkBuf = "";
-      await writer.write(encoded);
-    };
-
-    for (const spec of SNAPSHOT_TABLES) {
-      let lastKeys: SqlStorageValue[] | null = null;
-      while (true) {
-        const rows = readTablePage(sql, spec, lastKeys);
-        if (rows.length === 0) {
-          break;
-        }
-        for (const row of rows) {
-          chunkBuf += `${JSON.stringify({
-            type: "row",
-            table: spec.table,
-            row: spec.mapRow(row),
-          })}\n`;
-          rowCount += 1;
-          if (chunkBuf.length >= SNAPSHOT_CHUNK_CHARS) {
-            await flushChunk(true);
-          }
-        }
-        if (spec.orderCols.length === 0 || rows.length < SNAPSHOT_PAGE_ROWS) {
-          break;
-        }
-        const tail = rows[rows.length - 1];
-        lastKeys = spec.orderCols.map((col) => toBindKey(tail[col]));
-      }
+    for (let i = 0; i < rawChunks.length; i++) {
+      const chunk = rawChunks[i];
+      rawChunks[i] = EMPTY_BYTES;
+      await writer.write(chunk);
     }
-
-    chunkBuf += `${JSON.stringify({
-      type: "footer",
-      snapshot_seq: snapshotSeq,
-      row_count: rowCount,
-    })}\n`;
-    await flushChunk(true);
     await writer.close();
     await consumeCompressed;
   } catch (err) {
@@ -590,12 +613,42 @@ export async function createSnapshot(
   };
 }
 
+export function acceptsGzipEncoding(acceptEncoding: string | null | undefined): boolean {
+  if (!acceptEncoding) {
+    return false;
+  }
+  for (const part of acceptEncoding.split(",")) {
+    const [codingRaw, ...params] = part.trim().split(";");
+    const coding = codingRaw.trim().toLowerCase();
+    if (coding !== "gzip" && coding !== "x-gzip") {
+      continue;
+    }
+    let q = 1;
+    for (const param of params) {
+      const eq = param.indexOf("=");
+      if (eq !== -1 && param.slice(0, eq).trim().toLowerCase() === "q") {
+        const parsed = Number.parseFloat(param.slice(eq + 1).trim());
+        if (Number.isFinite(parsed)) {
+          q = parsed;
+        }
+      }
+    }
+    if (q > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function fetchSnapshotStream(
   sql: SqlStorage,
   bucket: R2Bucket,
   seqParam: number | null,
+  acceptGzip: boolean | Headers | Request = false,
 ): Promise<{
   stream: ReadableStream<Uint8Array>;
+  compressed: boolean;
+  compressedBytes: number;
   snapshotSeq: number;
   snapshotKey: string;
   headSeq: number;
@@ -623,9 +676,35 @@ export async function fetchSnapshotStream(
     throw new StoreHttpError(404, "not_found", "snapshot object missing from R2");
   }
 
+  const wantsGzip =
+    typeof acceptGzip === "boolean"
+      ? acceptGzip
+      : acceptGzip instanceof Request
+        ? acceptsGzipEncoding(
+            acceptGzip.headers.get("X-Layerfs-Accept-Encoding") ??
+              acceptGzip.headers.get("Accept-Encoding"),
+          )
+        : acceptsGzipEncoding(
+            acceptGzip.get("X-Layerfs-Accept-Encoding") ?? acceptGzip.get("Accept-Encoding"),
+          );
+
+  if (wantsGzip) {
+    return {
+      stream: obj.body as ReadableStream<Uint8Array>,
+      compressed: true,
+      compressedBytes: obj.size,
+      snapshotSeq: targetSeq,
+      snapshotKey: targetKey,
+      headSeq: cfMeta.head_seq,
+      incarnation,
+    };
+  }
+
   const decompressed = obj.body.pipeThrough(new DecompressionStream("gzip"));
   return {
     stream: decompressed,
+    compressed: false,
+    compressedBytes: obj.size,
     snapshotSeq: targetSeq,
     snapshotKey: targetKey,
     headSeq: cfMeta.head_seq,

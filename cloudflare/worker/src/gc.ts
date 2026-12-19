@@ -27,8 +27,8 @@ import {
 } from "./types";
 
 const TEXT_ENCODER = new TextEncoder();
-const MARK_PACK_BATCH = 50;
-const ORPHAN_LIST_LIMIT = 25;
+const MARK_PACK_BATCH = 200;
+const ORPHAN_LIST_LIMIT = 250;
 
 export function heartbeatLease(
   sql: SqlStorage,
@@ -446,38 +446,83 @@ export async function runGcAlarmStep(
 
       let sweptNow = 0;
       let lastId = cursor.last_pack_id;
-      for (const c of candidates) {
-        lastId = c.pack_id;
-        const digestBytes = toBytes(c.digest);
-        const otherActive = sql
-          .exec<{ cnt: number }>(
-            `SELECT COUNT(*) AS cnt FROM pack p
-             WHERE p.digest = ?
-               AND p.pack_id != ?
+      if (candidates.length > 0) {
+        lastId = candidates[candidates.length - 1].pack_id;
+        const sweepingPackIds = new Set(candidates.map((c) => c.pack_id));
+        const uniqueDigests = new Map<string, ArrayBuffer>();
+        for (const c of candidates) {
+          const digestBytes = toBytes(c.digest);
+          const digestHex = bytesToHex(digestBytes);
+          if (!uniqueDigests.has(digestHex)) {
+            uniqueDigests.set(digestHex, toSqlBlob(digestBytes));
+          }
+        }
+
+        const activeRows = selectByKeysChunked<
+          ArrayBuffer,
+          { digest: ArrayBuffer; pack_id: number }
+        >(
+          sql,
+          (placeholders) =>
+            `SELECT p.digest, p.pack_id FROM pack p
+             WHERE p.digest IN (${placeholders})
                AND NOT EXISTS (
                  SELECT 1 FROM pack_gc g WHERE g.pack_id = p.pack_id AND g.deleted_at_ms IS NOT NULL
                )`,
-            digestBytes,
-            c.pack_id,
-          )
-          .one().cnt;
-        if (otherActive === 0) {
-          const digestHex = bytesToHex(digestBytes);
-          const key = `${cfMeta.r2_prefix}packs/${digestHex}`;
-          await bucket.delete(key);
-        }
-        sql.exec("UPDATE pack_gc SET deleted_at_ms = ? WHERE pack_id = ?", nowMs, c.pack_id);
-        sweptNow += 1;
-      }
-
-      if (candidates.length === MARK_PACK_BATCH) {
-        const nextCursor: GcMarkCursor = { ...cursor, last_pack_id: lastId };
-        sql.exec(
-          "UPDATE gc_run SET mark_cursor = ?, swept_packs = swept_packs + ?, updated_ms = ? WHERE id = 1",
-          JSON.stringify(nextCursor),
-          sweptNow,
-          nowMs,
+          Array.from(uniqueDigests.values()),
         );
+        const retainedDigests = new Set<string>();
+        for (const r of activeRows) {
+          if (!sweepingPackIds.has(r.pack_id)) {
+            retainedDigests.add(bytesToHex(toBytes(r.digest)));
+          }
+        }
+
+        const keysToDelete: string[] = [];
+        for (const digestHex of uniqueDigests.keys()) {
+          if (!retainedDigests.has(digestHex)) {
+            keysToDelete.push(`${cfMeta.r2_prefix}packs/${digestHex}`);
+          }
+        }
+        if (keysToDelete.length > 0) {
+          await bucket.delete(keysToDelete);
+        }
+
+        sweptNow = candidates.length;
+        ctx.storage.transactionSync(() => {
+          const chunkLimit = MAX_BOUND_PARAMS - 1;
+          for (let start = 0; start < candidates.length; start += chunkLimit) {
+            const slice = candidates.slice(start, start + chunkLimit);
+            const placeholders = slice.map(() => "?").join(",");
+            sql.exec(
+              `UPDATE pack_gc SET deleted_at_ms = ? WHERE pack_id IN (${placeholders})`,
+              nowMs,
+              ...slice.map((c) => c.pack_id),
+            );
+          }
+          if (candidates.length === MARK_PACK_BATCH) {
+            const nextCursor: GcMarkCursor = { ...cursor, last_pack_id: lastId };
+            sql.exec(
+              "UPDATE gc_run SET mark_cursor = ?, swept_packs = swept_packs + ?, updated_ms = ? WHERE id = 1",
+              JSON.stringify(nextCursor),
+              sweptNow,
+              nowMs,
+            );
+          } else {
+            const nextCursor: GcMarkCursor = {
+              ...cursor,
+              phase: "sweep_orphans",
+              last_pack_id: 0,
+              r2_cursor: null,
+            };
+            sql.exec(
+              "UPDATE gc_run SET state = 'sweep_orphans', mark_cursor = ?, swept_packs = swept_packs + ?, updated_ms = ? WHERE id = 1",
+              JSON.stringify(nextCursor),
+              sweptNow,
+              nowMs,
+            );
+          }
+        });
       } else {
         const nextCursor: GcMarkCursor = {
           ...cursor,
@@ -486,9 +531,8 @@ export async function runGcAlarmStep(
           r2_cursor: null,
         };
         sql.exec(
-          "UPDATE gc_run SET state = 'sweep_orphans', mark_cursor = ?, swept_packs = swept_packs + ?, updated_ms = ? WHERE id = 1",
+          "UPDATE gc_run SET state = 'sweep_orphans', mark_cursor = ?, updated_ms = ? WHERE id = 1",
           JSON.stringify(nextCursor),
-          sweptNow,
           nowMs,
         );
       }
@@ -505,7 +549,8 @@ export async function runGcAlarmStep(
       });
 
       const orphanCutoff = nowMs - cursor.grace_ms;
-      let orphanSwept = 0;
+      const eligible: Array<{ key: string; digestHex: string }> = [];
+      const uniqueDigests = new Map<string, ArrayBuffer>();
 
       for (const obj of listed.objects) {
         if (!obj.key.startsWith(prefix)) {
@@ -519,20 +564,34 @@ export async function runGcAlarmStep(
         if (obj.uploaded.getTime() >= orphanCutoff) {
           continue;
         }
-        const digestBytes = hexToBytes(suffix);
-        const activeRef = sql
-          .exec<{ cnt: number }>(
-            `SELECT COUNT(*) AS cnt FROM pack p
-             WHERE p.digest = ?
+        eligible.push({ key: obj.key, digestHex: suffix });
+        if (!uniqueDigests.has(suffix)) {
+          uniqueDigests.set(suffix, toSqlBlob(hexToBytes(suffix)));
+        }
+      }
+
+      let orphanSwept = 0;
+      if (eligible.length > 0) {
+        const activeRows = selectByKeysChunked<ArrayBuffer, { digest: ArrayBuffer }>(
+          sql,
+          (placeholders) =>
+            `SELECT p.digest FROM pack p
+             WHERE p.digest IN (${placeholders})
                AND NOT EXISTS (
                  SELECT 1 FROM pack_gc g WHERE g.pack_id = p.pack_id AND g.deleted_at_ms IS NOT NULL
                )`,
-            digestBytes,
-          )
-          .one().cnt;
-        if (activeRef === 0) {
-          await bucket.delete(obj.key);
-          orphanSwept += 1;
+          Array.from(uniqueDigests.values()),
+        );
+        const activeDigests = new Set(activeRows.map((r) => bytesToHex(toBytes(r.digest))));
+        const keysToDelete: string[] = [];
+        for (const item of eligible) {
+          if (!activeDigests.has(item.digestHex)) {
+            keysToDelete.push(item.key);
+          }
+        }
+        if (keysToDelete.length > 0) {
+          await bucket.delete(keysToDelete);
+          orphanSwept = keysToDelete.length;
         }
       }
 

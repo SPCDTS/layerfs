@@ -1,5 +1,9 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { runGcAlarmStep, startGcRun } from "../src/gc";
+import { markObjectsBatch } from "../src/gc_mark";
+import { createSnapshot, fetchSnapshotStream } from "../src/snapshot";
+import { hexToBytes, toSqlBlob } from "../src/types";
 import { apiRequest, bytesToB64, initStore, makeHex, makeIdHex, makePackDirectoryB64, makeTaggedHex } from "./helpers";
 
 describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
@@ -25,6 +29,18 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
           query: `SELECT COUNT(*) AS cnt FROM pack p
                   WHERE p.digest = X'0000000000000000000000000000000000000000000000000000000000000000'
                     AND p.pack_id != 1`,
+          params: [],
+        },
+        {
+          name: "pack_by_digest_batched_gc",
+          query: `SELECT p.digest, p.pack_id FROM pack p
+                  WHERE p.digest IN (
+                    X'0000000000000000000000000000000000000000000000000000000000000000',
+                    X'1111111111111111111111111111111111111111111111111111111111111111'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM pack_gc g WHERE g.pack_id = p.pack_id AND g.deleted_at_ms IS NOT NULL
+                  )`,
           params: [],
         },
         {
@@ -570,5 +586,578 @@ describe("LayerfsStoreDO SQLite query-plan & performance audit", () => {
     expect(arm240.sqlCalls).toBeLessThan(80);
     // 10x payload growth must add <= ~10x/12 sql.exec overhead (chunked ~12 rows/stmt vs 240x1)
     expect(arm240.sqlCalls - arm24.sqlCalls).toBeLessThan(50);
+  });
+
+  it("captures snapshot SQLite pages synchronously before R2 upload (0ms write stall) and supports raw gzip passthrough", async () => {
+    const storeKey = "perf-snapshot-nonblocking-gzip";
+    await initStore(storeKey, makeHex(0xa2, 32), "snap-fast/");
+    const stub = env.STORE_DO.get(env.STORE_DO.idFromName(storeKey));
+
+    const uniqueId = (ns: number, idx: number): string => {
+      const b = new Uint8Array(32);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(0, ns, false);
+      dv.setUint32(4, idx, false);
+      return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    };
+
+    await apiRequest(storeKey, "/v1/reserve", { body: { packs: 1, ordinals: 600 } });
+    const objects = Array.from({ length: 350 }, (_, i) => ({
+      object_id: uniqueId(100, i),
+      role: 1,
+      canonical_length: 128 + i,
+      pack_id: 1,
+      group_number: 0,
+      record_number: i,
+    }));
+    const pub = await apiRequest(storeKey, "/v1/publish", {
+      body: {
+        packs: [
+          {
+            pack_id: 1,
+            domain: 0,
+            digest: uniqueId(101, 1),
+            length: 256,
+            directory_b64: makePackDirectoryB64(0, 256, 1),
+          },
+        ],
+        objects,
+        inode_values: [],
+        signatures: [],
+      },
+    });
+    expect(pub.status).toBe(200);
+
+    const audit = await runInDurableObject(stub, async (instance, state) => {
+      let r2PutStarted = false;
+      let r2PutFinished = false;
+      let sqlReadDoneBeforePutStart = false;
+      let reserveFinishedBeforePutEnd = false;
+      let reserveLatencyMs = -1;
+
+      const slowBucket = new Proxy(env.PACKS_BUCKET, {
+        get(target, prop, receiver) {
+          if (prop === "put") {
+            return async (...args: Parameters<R2Bucket["put"]>) => {
+              r2PutStarted = true;
+              await new Promise((resolve) => setTimeout(resolve, 140));
+              const res = await target.put(...args);
+              r2PutFinished = true;
+              return res;
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+
+      const t0 = performance.now();
+      const snapPromise = createSnapshot(state, slowBucket, true, () => {
+        sqlReadDoneBeforePutStart = !r2PutStarted;
+        releaseGate();
+      });
+
+      // Concurrent writer waits ONLY on SQL snapshot capture, NOT on 140ms R2 upload!
+      await gate;
+      const reserveResp = await instance.fetch(
+        new Request("https://do.internal/v1/reserve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ packs: 5 }),
+        }),
+      );
+      reserveLatencyMs = performance.now() - t0;
+      reserveFinishedBeforePutEnd = !r2PutFinished;
+      const reserveJson = (await reserveResp.json()) as Record<string, unknown>;
+
+      const snap = await snapPromise;
+
+      // Test fetchSnapshotStream with acceptGzip=false, acceptGzip=true, and Request headers
+      const uncompressed = await fetchSnapshotStream(state.storage.sql, env.PACKS_BUCKET, null, false);
+      const uncompressedText = await new Response(uncompressed.stream).text();
+
+      const compressed = await fetchSnapshotStream(state.storage.sql, env.PACKS_BUCKET, null, true);
+      const gzBytes = new Uint8Array(await new Response(compressed.stream).arrayBuffer());
+      const gunzippedText = await new Response(
+        new Blob([gzBytes]).stream().pipeThrough(new DecompressionStream("gzip")),
+      ).text();
+
+      const viaHeader = await fetchSnapshotStream(
+        state.storage.sql,
+        env.PACKS_BUCKET,
+        null,
+        new Headers({ "Accept-Encoding": "deflate, gzip;q=0.9" }),
+      );
+      const viaHeaderBytes = new Uint8Array(await new Response(viaHeader.stream).arrayBuffer());
+
+      return {
+        sqlReadDoneBeforePutStart,
+        reserveFinishedBeforePutEnd,
+        reserveLatencyMs,
+        reserveHeadSeq: reserveJson.head_seq as number,
+        snap,
+        uncompressedFlag: uncompressed.compressed,
+        compressedFlag: compressed.compressed,
+        viaHeaderFlag: viaHeader.compressed,
+        compressedBytesMeta: compressed.compressedBytes,
+        gzMagic: [gzBytes[0], gzBytes[1]],
+        gzByteLen: gzBytes.byteLength,
+        viaHeaderByteLen: viaHeaderBytes.byteLength,
+        rawByteLen: new TextEncoder().encode(uncompressedText).byteLength,
+        identicalContent: gunzippedText === uncompressedText,
+        uncompressedText,
+      };
+    });
+
+    expect(audit.sqlReadDoneBeforePutStart).toBe(true);
+    expect(audit.reserveFinishedBeforePutEnd).toBe(true);
+    // Reserve completed well before the 140ms simulated R2 PUT finished
+    expect(audit.reserveLatencyMs).toBeLessThan(90);
+    // Concurrent reserve got snapshot_seq + 1, and snapshot remained exact point-in-time at snapshot_seq
+    expect(audit.reserveHeadSeq).toBe(audit.snap.snapshot_seq + 1);
+    expect(audit.snap.head_seq).toBe(audit.snap.snapshot_seq + 1);
+
+    const snapLines = audit.uncompressedText
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { type: string; table?: string; row?: Record<string, unknown> });
+    const policyRow = snapLines.find((l) => l.table === "store_policy")!.row!;
+    // Before concurrent reserve(5), next_pack_id was 2 (not 7!)
+    expect(policyRow.next_pack_id).toBe(2);
+
+    // Gzip passthrough verification
+    expect(audit.uncompressedFlag).toBe(false);
+    expect(audit.compressedFlag).toBe(true);
+    expect(audit.viaHeaderFlag).toBe(true);
+    expect(audit.gzMagic).toEqual([0x1f, 0x8b]);
+    expect(audit.gzByteLen).toBe(audit.compressedBytesMeta);
+    expect(audit.viaHeaderByteLen).toBe(audit.gzByteLen);
+    expect(audit.identicalContent).toBe(true);
+    // Gzip passthrough transfers >5x fewer wire bytes than uncompressed NDJSON
+    expect(audit.rawByteLen / audit.gzByteLen).toBeGreaterThan(5);
+  });
+
+  it("fetches 16 R2 pack groups concurrently via Promise.all with coalesced byte ranges and batched delta-base SQL lookups", async () => {
+    const storeKey = "perf-gc-parallel-r2";
+    await initStore(storeKey, makeHex(0xb3, 32), "gc-par/");
+    const stub = env.STORE_DO.get(env.STORE_DO.idFromName(storeKey));
+
+    const hexToU8 = (hex: string): Uint8Array => hexToBytes(hex);
+    const wrapLfso = (value: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(13 + value.length);
+      out.set([0x4c, 0x46, 0x53, 0x4f, 1], 0);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(5, value.length + 4, false);
+      dv.setUint32(9, value.length, false);
+      out.set(value, 13);
+      return out;
+    };
+    const makeExtentLeaf = (chunkHex: string): Uint8Array => {
+      const exVal = new Uint8Array(31 + 40);
+      exVal.set(new TextEncoder().encode("LFS4MAP\0"), 0);
+      const exDv = new DataView(exVal.buffer);
+      exDv.setUint16(8, 3, false);
+      exVal[10] = 0x08;
+      exDv.setUint16(13, 1, false);
+      exDv.setBigUint64(15, 8n, false);
+      exDv.setBigUint64(23, 1n, false);
+      exVal.set(hexToU8(chunkHex), 31);
+      exDv.setUint32(31 + 36, 8, false);
+      return wrapLfso(exVal);
+    };
+    const tagFull = (b: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(1 + b.length);
+      out[0] = 0;
+      out.set(b, 1);
+      return out;
+    };
+    const tagCopyDelta = (baseIdHex: string, baseCanon: Uint8Array): Uint8Array => {
+      const rec = new Uint8Array(41 + 9);
+      rec[0] = 1;
+      rec.set(hexToU8(baseIdHex), 1);
+      const dv = new DataView(rec.buffer);
+      dv.setUint32(33, baseCanon.length, true);
+      dv.setUint32(37, 1, true);
+      rec[41] = 0;
+      dv.setUint32(42, 0, true);
+      dv.setUint32(46, baseCanon.length, true);
+      return rec;
+    };
+    const buildMultiGroupOrdinaryPack = (groups: Uint8Array[]): { packBytes: Uint8Array; dirB64: string } => {
+      const framed = groups.map((rec) => {
+        const g = new Uint8Array(8 + rec.length);
+        const dv = new DataView(g.buffer);
+        dv.setUint32(0, 1, true);
+        dv.setUint32(4, rec.length, true);
+        g.set(rec, 8);
+        return g;
+      });
+      const dirLen = 24 + 16 * framed.length;
+      const totalLen = dirLen + framed.reduce((a, b) => a + b.length, 0);
+      const packBytes = new Uint8Array(totalLen);
+      packBytes.set([0x4c, 0x46, 0x50, 0x41, 0x43, 0x4b, 0x00, 0x00], 0);
+      const dv = new DataView(packBytes.buffer);
+      dv.setUint32(8, 24, true);
+      dv.setUint32(12, framed.length, true);
+      dv.setUint32(16, totalLen, true);
+      dv.setUint32(20, 0, true);
+      let off = dirLen;
+      for (let i = 0; i < framed.length; i++) {
+        const e = 24 + 16 * i;
+        dv.setUint32(e, off, true);
+        dv.setUint32(e + 4, framed[i].length, true);
+        dv.setUint32(e + 8, framed[i].length, true);
+        dv.setUint32(e + 12, 0, true);
+        packBytes.set(framed[i], off);
+        off += framed[i].length;
+      }
+      return { packBytes, dirB64: bytesToB64(packBytes.subarray(0, dirLen)) };
+    };
+
+    // Create 17 packs:
+    // - Pack 1..15: 15 distinct large multi-group packs (~80 KiB padding in unused group 0, target record in group 1)
+    //   where Packs 13..15 are delta records ALL sharing the same base object in Pack 17!
+    // - Pack 16: 2 needed groups (group 0 and group 1, adjacent) -> must coalesce into 1 single R2 range GET!
+    // - Pack 17: shared delta base object for Packs 13..15 -> fetched in Wave 1 with 1 batched SQLite query!
+    await apiRequest(storeKey, "/v1/reserve", { body: { packs: 17 } });
+    const paddingGroup = tagFull(new Uint8Array(70_000).fill(0x55));
+    const sharedBaseId = makeIdHex(12_900);
+    const sharedBaseChildChunk = makeIdHex(12_999);
+    const sharedBaseCanon = makeExtentLeaf(sharedBaseChildChunk);
+
+    const packsPayload = [];
+    const objectsPayload = [];
+    const queuedRootIds: string[] = [];
+
+    // Publish Pack 17 (shared base) first so Packs 13..15 can reference it
+    const p17 = buildMultiGroupOrdinaryPack([paddingGroup, tagFull(sharedBaseCanon)]);
+    const d17 = makeIdHex(12_017);
+    await env.PACKS_BUCKET.put(`gc-par/packs/${d17}`, p17.packBytes);
+    packsPayload.push({
+      pack_id: 17,
+      domain: 0,
+      digest: d17,
+      length: p17.packBytes.length,
+      directory_b64: p17.dirB64,
+    });
+    objectsPayload.push({
+      object_id: sharedBaseId,
+      role: 3,
+      canonical_length: sharedBaseCanon.length,
+      pack_id: 17,
+      group_number: 1,
+      record_number: 0,
+      base: null,
+    });
+
+    for (let i = 1; i <= 15; i++) {
+      const objId = makeIdHex(12_100 + i);
+      const isSharedDelta = i >= 13;
+      const rec = isSharedDelta
+        ? tagCopyDelta(sharedBaseId, sharedBaseCanon)
+        : tagFull(makeExtentLeaf(makeIdHex(12_500 + i)));
+      const p = buildMultiGroupOrdinaryPack([paddingGroup, rec]);
+      const d = makeIdHex(12_000 + i);
+      await env.PACKS_BUCKET.put(`gc-par/packs/${d}`, p.packBytes);
+      packsPayload.push({
+        pack_id: i,
+        domain: 0,
+        digest: d,
+        length: p.packBytes.length,
+        directory_b64: p.dirB64,
+      });
+      objectsPayload.push({
+        object_id: objId,
+        role: 3,
+        canonical_length: sharedBaseCanon.length,
+        pack_id: i,
+        group_number: 1,
+        record_number: 0,
+        base: isSharedDelta ? sharedBaseId : null,
+      });
+      queuedRootIds.push(objId);
+    }
+
+    // Pack 16 has TWO queued objects in adjacent group 0 and group 1 (plus 70 KiB unused group 2)
+    const obj16a = makeIdHex(12_201);
+    const obj16b = makeIdHex(12_202);
+    const p16 = buildMultiGroupOrdinaryPack([
+      tagFull(makeExtentLeaf(makeIdHex(12_601))),
+      tagFull(makeExtentLeaf(makeIdHex(12_602))),
+      paddingGroup,
+    ]);
+    const d16 = makeIdHex(12_016);
+    await env.PACKS_BUCKET.put(`gc-par/packs/${d16}`, p16.packBytes);
+    packsPayload.push({
+      pack_id: 16,
+      domain: 0,
+      digest: d16,
+      length: p16.packBytes.length,
+      directory_b64: p16.dirB64,
+    });
+    objectsPayload.push(
+      {
+        object_id: obj16a,
+        role: 3,
+        canonical_length: sharedBaseCanon.length,
+        pack_id: 16,
+        group_number: 0,
+        record_number: 0,
+        base: null,
+      },
+      {
+        object_id: obj16b,
+        role: 3,
+        canonical_length: sharedBaseCanon.length,
+        pack_id: 16,
+        group_number: 1,
+        record_number: 0,
+        base: null,
+      },
+    );
+    queuedRootIds.push(obj16a, obj16b);
+
+    const pub = await apiRequest(storeKey, "/v1/publish", {
+      body: { packs: packsPayload, objects: objectsPayload },
+    });
+    expect(pub.status).toBe(200);
+
+    const stats = await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      for (const hexId of queuedRootIds) {
+        sql.exec(
+          "INSERT INTO gc_mark_queue (object_id, state) VALUES (?, 0)",
+          toSqlBlob(hexToBytes(hexId)),
+        );
+      }
+
+      let inFlight = 0;
+      let maxConcurrentGets = 0;
+      let totalGets = 0;
+      let totalRangeBytesRequested = 0;
+      const getKeys: string[] = [];
+
+      const delayedBucket = new Proxy(env.PACKS_BUCKET, {
+        get(target, prop, receiver) {
+          if (prop === "get") {
+            return async (key: string, options?: R2GetOptions) => {
+              totalGets += 1;
+              getKeys.push(key);
+              if (options?.range && "length" in options.range && options.range.length !== undefined) {
+                totalRangeBytesRequested += options.range.length;
+              } else {
+                totalRangeBytesRequested += 70_000;
+              }
+              inFlight += 1;
+              if (inFlight > maxConcurrentGets) {
+                maxConcurrentGets = inFlight;
+              }
+              try {
+                await new Promise((resolve) => setTimeout(resolve, 40));
+                return await target.get(key, options);
+              } finally {
+                inFlight -= 1;
+              }
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+      const origExec = sql.exec.bind(sql);
+      let locationSqlQueries = 0;
+      (sql as unknown as { exec: typeof sql.exec }).exec = ((
+        query: string,
+        ...params: SqlStorageValue[]
+      ) => {
+        if (query.includes("FROM object_location o")) {
+          locationSqlQueries += 1;
+        }
+        return origExec(query, ...params);
+      }) as typeof sql.exec;
+
+      const t0 = performance.now();
+      let more: boolean;
+      try {
+        // Tick 1: Wave 0 fetches Packs 1..16 (16 concurrent R2 GETs, hitting MAX_R2_FETCHES_PER_TICK=16);
+        // items 13..15 need Pack 17 at depth 1 so they defer cleanly to Tick 2!
+        more = await markObjectsBatch(state, delayedBucket, "gc-par/");
+        const tick1ElapsedMs = performance.now() - t0;
+        const tick1MaxConcurrency = maxConcurrentGets;
+        const tick1Gets = totalGets;
+
+        // Tick 2 finishes the 3 shared-base delta objects (fetching Pack 17 once + 1 batched base query!)
+        const more2 = await markObjectsBatch(state, delayedBucket, "gc-par/");
+        const discoveredSharedChild = origExec<{ cnt: number }>(
+          "SELECT COUNT(*) AS cnt FROM gc_mark_queue WHERE object_id = ?",
+          toSqlBlob(hexToBytes(sharedBaseChildChunk)),
+        ).one().cnt;
+
+        return {
+          more,
+          more2,
+          tick1ElapsedMs,
+          tick1MaxConcurrency,
+          tick1Gets,
+          totalGets,
+          totalRangeBytesRequested,
+          pack16Fetches: getKeys.filter((k) => k.endsWith(d16)).length,
+          pack17Fetches: getKeys.filter((k) => k.endsWith(d17)).length,
+          locationSqlQueries,
+          discoveredSharedChild,
+        };
+      } finally {
+        (sql as unknown as { exec: typeof sql.exec }).exec = origExec;
+      }
+    });
+
+    // All 16 Wave-0 R2 GETs executed concurrently in Promise.all (16 * 40ms serial = 640ms vs ~45-140ms parallel!)
+    expect(stats.tick1Gets).toBe(16);
+    expect(stats.tick1MaxConcurrency).toBe(16);
+    expect(stats.tick1ElapsedMs).toBeLessThan(220);
+    // Pack 16's 2 adjacent groups coalesced into ONE single R2 range GET!
+    expect(stats.pack16Fetches).toBe(1);
+    // Shared delta base Pack 17 was fetched ONCE across all 3 delta objects!
+    expect(stats.pack17Fetches).toBe(1);
+    // Range requests skipped the 17 x 70 KiB (~1.19 MB) padding groups, downloading < 5 KiB total!
+    expect(stats.totalRangeBytesRequested).toBeLessThan(5_000);
+    // Only 3 object_location SQL queries total across both ticks (1 batch query in Tick 1 + 1 batch + 1 shared base query in Tick 2)
+    expect(stats.locationSqlQueries).toBeLessThanOrEqual(4);
+    expect(stats.discoveredSharedChild).toBe(1);
+  });
+
+  it("batches R2 bucket.delete(string[]) in sweep_packs (200/batch) and sweep_orphans (250/batch)", async () => {
+    const storeKey = "perf-gc-batched-delete";
+    await initStore(storeKey, makeHex(0xc6, 32), "gc-batch-del/");
+    const stub = env.STORE_DO.get(env.STORE_DO.idFromName(storeKey));
+
+    // Reserve 222 packs:
+    // - Pack 1: LIVE pack with sharedLiveDigest
+    // - Pack 2: DEAD pack sharing sharedLiveDigest (must NOT delete sharedLiveDigest!)
+    // - Pack 3 & Pack 4: TWO DEAD packs sharing sharedDeadDigest (MUST delete sharedDeadDigest once!)
+    // - Packs 5..222: 218 distinct DEAD packs
+    // Plus 210 aged R2 orphan keys!
+    const uniqueDigest = (ns: number, idx: number): string => {
+      const b = new Uint8Array(32);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(0, ns, false);
+      dv.setUint32(4, idx, false);
+      for (let k = 8; k < 32; k++) {
+        b[k] = ((ns * 97 + idx * 31 + k * 13) ^ (idx >> 8)) & 0xff;
+      }
+      return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    };
+
+    const TOTAL_PACKS = 222;
+    await apiRequest(storeKey, "/v1/reserve", { body: { packs: TOTAL_PACKS } });
+
+    const sharedLiveDigest = uniqueDigest(15, 1);
+    const sharedDeadDigest = uniqueDigest(15, 2);
+    const liveObjId = uniqueDigest(15, 999);
+
+    await env.PACKS_BUCKET.put(`gc-batch-del/packs/${sharedLiveDigest}`, new Uint8Array(32).fill(1));
+    await env.PACKS_BUCKET.put(`gc-batch-del/packs/${sharedDeadDigest}`, new Uint8Array(32).fill(2));
+
+    const packs = [
+      { pack_id: 1, domain: 0, digest: sharedLiveDigest, length: 64, directory_b64: makePackDirectoryB64(0, 64, 1) },
+      { pack_id: 2, domain: 0, digest: sharedLiveDigest, length: 64, directory_b64: makePackDirectoryB64(0, 64, 1) },
+      { pack_id: 3, domain: 0, digest: sharedDeadDigest, length: 64, directory_b64: makePackDirectoryB64(0, 64, 1) },
+      { pack_id: 4, domain: 0, digest: sharedDeadDigest, length: 64, directory_b64: makePackDirectoryB64(0, 64, 1) },
+    ];
+    for (let id = 5; id <= TOTAL_PACKS; id++) {
+      const d = uniqueDigest(15, 100 + id);
+      await env.PACKS_BUCKET.put(`gc-batch-del/packs/${d}`, new Uint8Array(32).fill(id & 0xff));
+      packs.push({
+        pack_id: id,
+        domain: 0,
+        digest: d,
+        length: 64,
+        directory_b64: makePackDirectoryB64(0, 64, 1),
+      });
+    }
+    const pub = await apiRequest(storeKey, "/v1/publish", {
+      body: {
+        packs,
+        objects: [
+          {
+            object_id: liveObjId,
+            role: 1,
+            canonical_length: 32,
+            pack_id: 1,
+            group_number: 0,
+            record_number: 0,
+          },
+        ],
+      },
+    });
+    expect(pub.status).toBe(200);
+
+    await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "initialize_layerstack",
+        stack: makeTaggedHex(0x31, 95, 17),
+        name: "batch-del-proj",
+        scope: uniqueDigest(15, 801),
+        profile: uniqueDigest(15, 802),
+        genesis_root: liveObjId,
+        logical: 0,
+      },
+    });
+
+    const ORPHANS = 210;
+    for (let i = 0; i < ORPHANS; i++) {
+      const od = uniqueDigest(16, i);
+      await env.PACKS_BUCKET.put(`gc-batch-del/packs/${od}`, new Uint8Array(32).fill(9));
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const deleteBatches = await runInDurableObject(stub, async (_instance, state) => {
+      const batches: number[] = [];
+      const spyBucket = new Proxy(env.PACKS_BUCKET, {
+        get(target, prop, receiver) {
+          if (prop === "delete") {
+            return async (keys: string | string[]) => {
+              batches.push(Array.isArray(keys) ? keys.length : 1);
+              return target.delete(keys);
+            };
+          }
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === "function" ? val.bind(target) : val;
+        },
+      });
+
+      const now = Date.now() + 50;
+      await startGcRun(state, { grace_ms: 0 }, 0, now);
+      for (let step = 0; step < 15; step++) {
+        await runGcAlarmStep(state, spyBucket, 0, now + 10);
+        const st = state.storage.sql
+          .exec<{ state: string }>("SELECT state FROM gc_run WHERE id = 1")
+          .one().state;
+        if (st === "idle") {
+          break;
+        }
+      }
+      return batches;
+    });
+
+    const status = await apiRequest(storeKey, "/v1/gc/status", { method: "GET" });
+    expect(status.json.state).toBe("idle");
+    // 221 dead packs (packs 2..222) and 210 orphans swept!
+    expect(status.json.swept_packs).toBe(221);
+    expect(status.json.orphan_swept).toBe(210);
+    // 429 distinct R2 keys deleted in ONLY 3 batched bucket.delete(string[]) calls (vs 429 serial deletes!)
+    expect(deleteBatches.length).toBeLessThanOrEqual(4);
+    expect(Math.max(...deleteBatches)).toBeGreaterThanOrEqual(198);
+    expect(deleteBatches.reduce((a, b) => a + b, 0)).toBe(1 + 218 + 210);
+    // Live shared-digest R2 object survived; two-dead-packs shared-digest R2 object was deleted!
+    expect(await env.PACKS_BUCKET.get(`gc-batch-del/packs/${sharedLiveDigest}`)).not.toBeNull();
+    expect(await env.PACKS_BUCKET.get(`gc-batch-del/packs/${sharedDeadDigest}`)).toBeNull();
   });
 });
