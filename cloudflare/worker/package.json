@@ -4,10 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "types": "wrangler types",
-    "check": "tsc --noEmit",
-    "test": "vitest run",
-    "deploy": "wrangler deploy"
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "types": "node scripts/build-wasm.mjs && wrangler types",
+    "check": "npm run types && tsc --noEmit",
+    "test": "node scripts/build-wasm.mjs && vitest run",
+    "deploy": "node scripts/build-wasm.mjs && wrangler deploy"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.23.0",

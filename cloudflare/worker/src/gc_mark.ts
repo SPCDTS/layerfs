@@ -3,20 +3,20 @@ import { decodeAncestors } from "./ancestors";
 import { logEvent } from "./auth";
 import { insertRowsChunked, selectByKeysChunked } from "./schema";
 import { bytesToHex, hexToBytes, toBytes, toSqlBlob } from "./types";
+import {
+  wasmApplyPooledDelta,
+  wasmDecodeInodeBlockRefs,
+  wasmExtractFramedRecord,
+  wasmExtractSparseDeltaBase,
+  wasmInspectObjectReferences,
+  wasmParsePackDirectory,
+  wasmRoleHasReferences,
+} from "./wasm";
 
 const TEXT_DECODER = new TextDecoder();
-const PACK_MAGIC = [0x4c, 0x46, 0x50, 0x41, 0x43, 0x4b, 0x00, 0x00];
-const HEADER_LEN = 24;
 const MARK_OBJECT_BATCH = 20;
 const MAX_R2_FETCHES_PER_TICK = 16;
 const MAX_DELTA_DEPTH = 64;
-
-const ORDINARY_VERSIONS = new Set([9, 19, 24, 26]);
-const CHUNK_VERSIONS = new Set([10, 15, 20, 25]);
-const WHOLE_FILE_VERSIONS = new Set([11, 14, 17, 18, 23]);
-const SINGLETON_VERSIONS = new Set([13, 16]);
-const SIZED_VERSIONS = new Set([23, 24, 25, 26]);
-const TIGHT_VERSIONS = new Set([18, 19, 20]);
 
 export function packIdKey(packId: number): Uint8Array {
   const buf = new Uint8Array(8);
@@ -25,8 +25,7 @@ export function packIdKey(packId: number): Uint8Array {
 }
 
 export function roleHasReferences(role: number): boolean {
-  // WholeFile(1), Chunk(2), DirectoryLeaf(7), Symlink(13) carry no object references.
-  return role !== 1 && role !== 2 && role !== 7 && role !== 13;
+  return wasmRoleHasReferences(role);
 }
 
 export function readRootObjectIdsFromKeptAndLeases(
@@ -94,301 +93,8 @@ export function readRootObjectIdsFromKeptAndLeases(
   return roots;
 }
 
-interface ParsedGroupView {
-  start: number;
-  end: number;
-  decodedLength: number;
-  zstd: boolean;
-}
-
-interface ParsedPackDir {
-  lane: "ordinary" | "chunk" | "whole_file" | "singleton";
-  groupCount: number;
-  used: number;
-  bodyOffset: number;
-  groups: ParsedGroupView[];
-}
-
-function u16be(b: Uint8Array, off: number): number {
-  return (b[off] << 8) | b[off + 1];
-}
-
-function u32be(b: Uint8Array, off: number): number {
-  return ((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0;
-}
-
 function u32le(b: Uint8Array, off: number): number {
   return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
-}
-
-function bytesEq(a: Uint8Array, start: number, ascii: string): boolean {
-  if (start + ascii.length > a.length) {
-    return false;
-  }
-  for (let i = 0; i < ascii.length; i++) {
-    if (a[start + i] !== ascii.charCodeAt(i)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function parsePackDirectory(dir: Uint8Array, expectedLen: number): ParsedPackDir | null {
-  if (dir.length < HEADER_LEN) {
-    return null;
-  }
-  for (let i = 0; i < 8; i++) {
-    if (dir[i] !== PACK_MAGIC[i]) {
-      return null;
-    }
-  }
-  const version = u32le(dir, 8);
-  const groupCount = u32le(dir, 12);
-  const used = u32le(dir, 16);
-  const reserved = u32le(dir, 20);
-  if (reserved !== 0 || used !== expectedLen || groupCount === 0) {
-    return null;
-  }
-
-  let lane: ParsedPackDir["lane"];
-  let entryLen = 16;
-  let slots = 256;
-  if (ORDINARY_VERSIONS.has(version)) {
-    lane = "ordinary";
-    slots = SIZED_VERSIONS.has(version) ? groupCount : TIGHT_VERSIONS.has(version) ? 16 : 256;
-  } else if (CHUNK_VERSIONS.has(version)) {
-    lane = "chunk";
-    slots = SIZED_VERSIONS.has(version) ? groupCount : TIGHT_VERSIONS.has(version) ? 16 : 256;
-  } else if (WHOLE_FILE_VERSIONS.has(version)) {
-    lane = "whole_file";
-    entryLen = 4;
-    slots = SIZED_VERSIONS.has(version) ? groupCount : TIGHT_VERSIONS.has(version) ? 16 : 256;
-  } else if (SINGLETON_VERSIONS.has(version)) {
-    lane = "singleton";
-    slots = 1;
-    if (groupCount !== 1) {
-      return null;
-    }
-  } else {
-    return null;
-  }
-
-  const bodyOffset = HEADER_LEN + entryLen * slots;
-  if (dir.length < bodyOffset || used < bodyOffset + 1) {
-    return null;
-  }
-
-  const groups: ParsedGroupView[] = [];
-  if (lane === "whole_file") {
-    let start = bodyOffset;
-    for (let i = 0; i < groupCount; i++) {
-      const declared = u32le(dir, HEADER_LEN + 4 * i);
-      if (declared !== start) {
-        return null;
-      }
-      const end = i + 1 === groupCount ? used : u32le(dir, HEADER_LEN + 4 * (i + 1));
-      if (end <= start || end > used) {
-        return null;
-      }
-      groups.push({ start, end, decodedLength: end - start, zstd: false });
-      start = end;
-    }
-  } else {
-    let offset = bodyOffset;
-    for (let i = 0; i < groupCount; i++) {
-      const eOff = HEADER_LEN + 16 * i;
-      const start = u32le(dir, eOff);
-      const encoded = u32le(dir, eOff + 4);
-      const decodedLength = u32le(dir, eOff + 8);
-      const codecByte = dir[eOff + 12];
-      if (start !== offset || encoded === 0 || decodedLength === 0) {
-        return null;
-      }
-      const end = start + encoded;
-      if (end > used) {
-        return null;
-      }
-      if (codecByte !== 0 && codecByte !== 1) {
-        return null;
-      }
-      groups.push({ start, end, decodedLength, zstd: codecByte === 1 });
-      offset = end;
-    }
-    if (offset !== used) {
-      return null;
-    }
-  }
-
-  return { lane, groupCount, used, bodyOffset, groups };
-}
-
-function extractFramedRecord(groupBody: Uint8Array, recordNumber: number): Uint8Array | null {
-  if (groupBody.length < 4) {
-    return null;
-  }
-  const count = u32le(groupBody, 0);
-  if (count === 0 || recordNumber >= count || 4 + 4 * count > groupBody.length) {
-    return null;
-  }
-  const areaStart = 4 + 4 * count;
-  const prevEnd = recordNumber === 0 ? 0 : u32le(groupBody, 4 + 4 * (recordNumber - 1));
-  const curEnd = u32le(groupBody, 4 + 4 * recordNumber);
-  const start = areaStart + prevEnd;
-  const end = areaStart + curEnd;
-  if (end <= start || end > groupBody.length) {
-    return null;
-  }
-  return groupBody.subarray(start, end);
-}
-
-function applyPooledDelta(
-  base: Uint8Array,
-  instructions: Uint8Array,
-  count: number,
-  outputLength: number,
-): Uint8Array | null {
-  const out = new Uint8Array(outputLength);
-  let cursor = 0;
-  let outPos = 0;
-  for (let i = 0; i < count; i++) {
-    if (cursor >= instructions.length) {
-      return null;
-    }
-    const opcode = instructions[cursor++];
-    if (opcode === 0) {
-      if (cursor + 8 > instructions.length) {
-        return null;
-      }
-      const off = u32le(instructions, cursor);
-      const len = u32le(instructions, cursor + 4);
-      cursor += 8;
-      if (off + len > base.length || outPos + len > outputLength) {
-        return null;
-      }
-      out.set(base.subarray(off, off + len), outPos);
-      outPos += len;
-    } else if (opcode === 1) {
-      if (cursor + 4 > instructions.length) {
-        return null;
-      }
-      const len = u32le(instructions, cursor);
-      cursor += 4;
-      if (cursor + len > instructions.length || outPos + len > outputLength) {
-        return null;
-      }
-      out.set(instructions.subarray(cursor, cursor + len), outPos);
-      cursor += len;
-      outPos += len;
-    } else {
-      return null;
-    }
-  }
-  return outPos === outputLength && cursor === instructions.length ? out : null;
-}
-
-function readLeb128U64(buf: Uint8Array, state: { at: number }): bigint | null {
-  let val = 0n;
-  for (let shift = 0n; shift < 64n; shift += 7n) {
-    if (state.at >= buf.length) {
-      return null;
-    }
-    const byte = buf[state.at++];
-    val |= BigInt(byte & 0x7f) << shift;
-    if (byte < 0x80) {
-      return val;
-    }
-  }
-  return null;
-}
-
-function decodeInodeValueBlockRefs(
-  first: number,
-  last: number,
-  body: Uint8Array,
-  wantedOrdinals: Set<number>,
-): Uint8Array[] | null {
-  if (body.length < 7 || last < first) {
-    return null;
-  }
-  // Format 1 body + 4-byte CRC32C trailer
-  const content = body.subarray(0, body.length - 4);
-  if (content[0] !== 1) {
-    return null;
-  }
-  const count = content[1];
-  const modeCount = content[2];
-  if (count === 0 || last - first + 1 !== count) {
-    return null;
-  }
-  const state = { at: 3 + modeCount * 4 };
-  if (state.at > content.length) {
-    return null;
-  }
-  const refs: Uint8Array[] = [];
-  for (let idx = 0; idx < count; idx++) {
-    const ord = first + idx;
-    const needed = wantedOrdinals.has(ord);
-    if (state.at >= content.length) {
-      return null;
-    }
-    const tag = content[state.at++];
-    if (tag === 0xff) {
-      if (state.at + 73 > content.length) {
-        return null;
-      }
-      const val = content.subarray(state.at, state.at + 73);
-      state.at += 73;
-      if (needed) {
-        refs.push(val.slice(9, 41));
-        if ((val[0] & 0x80) === 0) {
-          refs.push(val.slice(41, 73));
-        }
-      }
-      continue;
-    }
-    const refCnt = readLeb128U64(content, state);
-    if (refCnt === null || state.at + 32 > content.length) {
-      return null;
-    }
-    const contentRoot = content.slice(state.at, state.at + 32);
-    state.at += 32;
-    if ((tag & 0x80) === 0) {
-      if (state.at + 32 > content.length) {
-        return null;
-      }
-      const attrRoot = content.slice(state.at, state.at + 32);
-      state.at += 32;
-      if (needed) {
-        refs.push(contentRoot, attrRoot);
-      }
-    } else {
-      if (state.at >= content.length) {
-        return null;
-      }
-      state.at += 1; // mode index
-      const dz = readLeb128U64(content, state);
-      if (dz === null || state.at + 4 > content.length) {
-        return null;
-      }
-      state.at += 4; // nanos
-      if (needed) {
-        refs.push(contentRoot);
-      }
-    }
-  }
-  return refs;
-}
-
-function decodeCanonicalValue(canonical: Uint8Array): Uint8Array | null {
-  if (canonical.length < 13 || !bytesEq(canonical, 0, "LFSO") || canonical[4] !== 1) {
-    return null;
-  }
-  const payloadLen = u32be(canonical, 5);
-  const valueLen = u32be(canonical, 9);
-  if (payloadLen !== valueLen + 4 || 13 + valueLen !== canonical.length) {
-    return null;
-  }
-  return canonical.subarray(13);
 }
 
 function extractCanonicalReferences(
@@ -396,167 +102,42 @@ function extractCanonicalReferences(
   role: number,
   body: Uint8Array,
 ): Uint8Array[] {
+  const inspected = wasmInspectObjectReferences(role, body);
+  if (!inspected) {
+    return [];
+  }
+  if (inspected.kind === "direct") {
+    return inspected.refs;
+  }
+  const ordinals = inspected.ordinals;
+  if (ordinals.length === 0) {
+    return [];
+  }
+  const minOrd = ordinals[0];
+  const maxOrd = ordinals[ordinals.length - 1];
+  const blocks = sql
+    .exec<{ first_ordinal: number; last_ordinal: number; body: ArrayBuffer }>(
+      `SELECT first_ordinal, last_ordinal, body
+       FROM inode_value_block
+       WHERE first_ordinal BETWEEN ? AND ? AND last_ordinal >= ?
+       ORDER BY first_ordinal`,
+      Math.max(1, minOrd - 254),
+      maxOrd,
+      minOrd,
+    )
+    .toArray();
   const refs: Uint8Array[] = [];
-
-  if (role === 6) {
-    // InodeLeaf: may be physical pooled body (44 + count*12) or canonical leaf (44 + count*81)
-    if (body.length < 44 || !bytesEq(body, 0, "LFSO") || !bytesEq(body, 13, "LFS6INT\0")) {
-      return refs;
+  for (const blk of blocks) {
+    const decoded = wasmDecodeInodeBlockRefs(
+      blk.first_ordinal,
+      blk.last_ordinal,
+      ordinals,
+      toBytes(blk.body),
+    );
+    if (decoded) {
+      refs.push(...decoded);
     }
-    const count = u16be(body, 13 + 13);
-    if (body.length === 44 + count * 12) {
-      const wanted = new Set<number>();
-      for (let i = 0; i < count; i++) {
-        const off = 44 + i * 12;
-        wanted.add(u32be(body, off + 8));
-      }
-      if (wanted.size === 0) {
-        return refs;
-      }
-      const sorted = Array.from(wanted).sort((a, b) => a - b);
-      const minOrd = sorted[0];
-      const maxOrd = sorted[sorted.length - 1];
-      const blocks = sql
-        .exec<{ first_ordinal: number; last_ordinal: number; body: ArrayBuffer }>(
-          `SELECT first_ordinal, last_ordinal, body
-           FROM inode_value_block
-           WHERE first_ordinal BETWEEN ? AND ? AND last_ordinal >= ?
-           ORDER BY first_ordinal`,
-          Math.max(1, minOrd - 254),
-          maxOrd,
-          minOrd,
-        )
-        .toArray();
-      for (const blk of blocks) {
-        const decoded = decodeInodeValueBlockRefs(
-          blk.first_ordinal,
-          blk.last_ordinal,
-          toBytes(blk.body),
-          wanted,
-        );
-        if (decoded) {
-          refs.push(...decoded);
-        }
-      }
-      return refs;
-    }
-    const val = decodeCanonicalValue(body);
-    if (val && val.length === 31 + count * 81) {
-      for (let i = 0; i < count; i++) {
-        const rowOff = 31 + i * 81 + 8;
-        refs.push(val.slice(rowOff + 9, rowOff + 41));
-        if ((val[rowOff] & 0x80) === 0) {
-          refs.push(val.slice(rowOff + 41, rowOff + 73));
-        }
-      }
-    }
-    return refs;
   }
-
-  const val = decodeCanonicalValue(body);
-  if (!val || val.length < 31) {
-    return refs;
-  }
-
-  if (role === 10) {
-    // FilesystemRoot: 116-byte value, LFS6FSR\0
-    if (val.length === 116 && bytesEq(val, 0, "LFS6FSR\0")) {
-      refs.push(val.slice(84, 116));
-    }
-    return refs;
-  }
-
-  if (role === 5) {
-    // FileState: 93-byte value, LFS4MAP\0, tag 0x0a
-    if (val.length === 93 && bytesEq(val, 0, "LFS4MAP\0") && val[10] === 0x0a) {
-      refs.push(val.slice(61, 93));
-    }
-    return refs;
-  }
-
-  if (role === 3 || role === 4) {
-    // ExtentLeaf (0x08, 40B) or ExtentBranch (0x09, 48B)
-    if (!bytesEq(val, 0, "LFS4MAP\0")) {
-      return refs;
-    }
-    const tag = val[10];
-    const count = u16be(val, 13);
-    if (tag === 0x08 && val.length === 31 + count * 40) {
-      for (let i = 0; i < count; i++) {
-        const off = 31 + i * 40;
-        refs.push(val.slice(off, off + 32));
-      }
-    } else if (tag === 0x09 && val.length === 31 + count * 48) {
-      for (let i = 0; i < count; i++) {
-        const off = 31 + i * 48;
-        refs.push(val.slice(off + 16, off + 48));
-      }
-    }
-    return refs;
-  }
-
-  if (role === 9) {
-    // InodeBranch: LFS6INT\0, role 8, 40B rows (8B serial + 32B child)
-    if (!bytesEq(val, 0, "LFS6INT\0") || val[10] !== 8) {
-      return refs;
-    }
-    const count = u16be(val, 13);
-    if (val.length === 31 + count * 40) {
-      for (let i = 0; i < count; i++) {
-        const off = 31 + i * 40;
-        refs.push(val.slice(off + 8, off + 40));
-      }
-    }
-    return refs;
-  }
-
-  if (role === 8) {
-    // DirectoryBranch: LFS6NSP\0, role 2
-    if (!bytesEq(val, 0, "LFS6NSP\0") || val[10] !== 2) {
-      return refs;
-    }
-    const count = u16be(val, 13);
-    let cur = 31;
-    for (let i = 0; i < count && cur + 2 <= val.length; i++) {
-      const nameLen = u16be(val, cur);
-      cur += 2 + nameLen;
-      if (cur + 32 > val.length) {
-        break;
-      }
-      refs.push(val.slice(cur, cur + 32));
-      cur += 32;
-    }
-    return refs;
-  }
-
-  if (role === 11 || role === 12) {
-    // AttributeLeaf (9) / AttributeBranch (10): LFS4MET\0
-    if (!bytesEq(val, 0, "LFS4MET\0")) {
-      return refs;
-    }
-    const rCode = val[10];
-    const count = u16be(val, 13);
-    let cur = 31;
-    for (let i = 0; i < count && cur + 2 <= val.length; i++) {
-      const domLen = u16be(val, cur);
-      cur += 2 + domLen;
-      if (cur + 2 > val.length) {
-        break;
-      }
-      const keyLen = u16be(val, cur);
-      cur += 2 + keyLen;
-      if (rCode === 9) {
-        cur += 1; // required flag
-      }
-      if (cur + 32 > val.length) {
-        break;
-      }
-      refs.push(val.slice(cur, cur + 32));
-      cur += 32;
-    }
-    return refs;
-  }
-
   return refs;
 }
 
@@ -637,7 +218,7 @@ export async function markObjectsBatch(
     loc: LocRow,
     maxR2: number,
   ): Promise<{ ok: true; record: Uint8Array | null } | { ok: false }> => {
-    const dir = parsePackDirectory(toBytes(loc.directory), loc.pack_length);
+    const dir = wasmParsePackDirectory(loc.pack_length, toBytes(loc.directory));
     if (!dir || dir.lane !== "ordinary" || loc.group_number >= dir.groups.length) {
       return { ok: true, record: null };
     }
@@ -667,11 +248,11 @@ export async function markObjectsBatch(
     if (!groupBody) {
       return { ok: true, record: null };
     }
-    return { ok: true, record: extractFramedRecord(groupBody, loc.record_number) };
+    return { ok: true, record: wasmExtractFramedRecord(groupBody, loc.record_number) };
   };
 
   const inspectSparsePayloadBase = async (loc: LocRow, maxR2: number): Promise<Uint8Array | null> => {
-    const dir = parsePackDirectory(toBytes(loc.directory), loc.pack_length);
+    const dir = wasmParsePackDirectory(loc.pack_length, toBytes(loc.directory));
     if (!dir || dir.lane === "ordinary" || loc.group_number >= dir.groups.length) {
       return null;
     }
@@ -684,7 +265,6 @@ export async function markObjectsBatch(
       return null;
     }
     const digestHex = bytesToHex(toBytes(loc.digest));
-    // First read up to 512 bytes from group start (covers directory + header for <=100 records)
     const headLen = Math.min(groupLen, 512);
     r2Fetches += 1;
     const headObj = await bucket.get(`${r2Prefix}packs/${digestHex}`, {
@@ -736,16 +316,7 @@ export async function markObjectsBatch(
     if (!recHeaderSlice || recHeaderSlice.length === 0) {
       return null;
     }
-    if (dir.lane === "whole_file" && recHeaderSlice[0] === 1 && recHeaderSlice.length >= 33) {
-      return recHeaderSlice.slice(1, 33);
-    }
-    if (dir.lane === "chunk" && recHeaderSlice[0] === 1 && recHeaderSlice.length >= 37) {
-      return recHeaderSlice.slice(5, 37);
-    }
-    if (dir.lane === "singleton" && recHeaderSlice[0] === 1 && recHeaderSlice.length >= 41) {
-      return recHeaderSlice.slice(9, 41);
-    }
-    return null;
+    return wasmExtractSparseDeltaBase(dir.laneCode, recHeaderSlice);
   };
 
   const livePackIds = new Set<number>();
@@ -795,7 +366,6 @@ export async function markObjectsBatch(
       continue;
     }
 
-    // Reconstruct ordinary object (including delta chain if tag === 1)
     const maxR2ForThis = idx === 0 ? 45 : MAX_R2_FETCHES_PER_TICK;
     const chain: Array<{
       baseBody?: Uint8Array;
@@ -858,7 +428,7 @@ export async function markObjectsBatch(
       let body: Uint8Array | null = chain[chain.length - 1].baseBody!;
       for (let i = chain.length - 2; i >= 0 && body; i--) {
         const step = chain[i];
-        body = applyPooledDelta(body, step.instructions!, step.count!, step.outputLength!);
+        body = wasmApplyPooledDelta(body, step.instructions!, step.count!, step.outputLength!);
       }
       if (body) {
         const childRefs = extractCanonicalReferences(sql, loc.role, body);
@@ -896,7 +466,6 @@ export async function markObjectsBatch(
       "ON CONFLICT(object_id) DO NOTHING",
     );
 
-    // Mark processed items state = 1 using chunked IN clauses (<= 90 params)
     for (let start = 0; start < processedIds.length; start += 90) {
       const slice = processedIds.slice(start, start + 90);
       const placeholders = slice.map(() => "?").join(",");

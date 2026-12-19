@@ -9,6 +9,7 @@ import {
   makePackDirectoryB64,
   makeTaggedHex,
 } from "./helpers";
+import { wasmCrc32c } from "../src/wasm";
 
 describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", () => {
   it("executes full HistoryCatalog graph, counters, indexes, removals, sync & gzip snapshot roundtrip", async () => {
@@ -463,21 +464,32 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     // 1. FilesystemRoot (role 10, LFS6FSR\0) -> inodeBranchId
     const fsRootVal = new Uint8Array(116);
     fsRootVal.set(new TextEncoder().encode("LFS6FSR\0"), 0);
-    new DataView(fsRootVal.buffer).setUint16(8, 1, false);
+    const fsRootDv = new DataView(fsRootVal.buffer);
+    fsRootDv.setUint16(8, 1, false);
     fsRootVal[10] = 6;
+    fsRootVal.set(
+      hexToU8("d9bc397d578dab71b49f0816eb2d4f3bc5699cfd755addef915a303b35748ee0"),
+      12,
+    );
+    fsRootVal.set(hexToU8(makeIdHex(7099)), 44);
+    fsRootDv.setBigUint64(76, 1n, false);
     fsRootVal.set(hexToU8(inodeBranchId), 84);
     const fsRootCanon = wrapLfso(fsRootVal);
 
-    // 2. InodeBranch (role 9, LFS6INT\0, role=8, level=1, count=1) -> inodeLeafId
-    const inodeBranchVal = new Uint8Array(31 + 40);
+    // 2. InodeBranch (role 9, LFS6INT\0, role=8, level=1, count=2) -> inodeLeafId
+    const inodeBranchVal = new Uint8Array(31 + 80);
     inodeBranchVal.set(new TextEncoder().encode("LFS6INT\0"), 0);
     const ibDv = new DataView(inodeBranchVal.buffer);
     ibDv.setUint16(8, 1, false);
     inodeBranchVal[10] = 8;
     inodeBranchVal[11] = 1;
-    ibDv.setUint16(13, 1, false);
+    ibDv.setUint16(13, 2, false);
+    ibDv.setBigUint64(15, 2n, false);
+    ibDv.setBigUint64(23, 162n, false);
     ibDv.setBigUint64(31, 1n, false);
     inodeBranchVal.set(hexToU8(inodeLeafId), 31 + 8);
+    ibDv.setBigUint64(71, 2n, false);
+    inodeBranchVal.set(hexToU8(inodeLeafId), 71 + 8);
     const inodeBranchCanon = wrapLfso(inodeBranchVal);
 
     // 3. InodeLeaf (role 6, pooled physical body: 44B prefix + 1 row (serial=1, ordinal=1)) -> via inode_value_block -> fileStateId
@@ -499,7 +511,7 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     ivContent[0] = 1; // format
     ivContent[1] = 1; // count = 1
     ivContent[2] = 1; // modes = 1
-    ivContent.set([0, 0, 0x81, 0xa4], 3); // mode
+    ivContent.set([0, 0, 0x01, 0xa4], 3); // portable mode 0o644
     let ivCur = 7;
     ivContent[ivCur++] = 0x81; // inline regular file
     ivContent[ivCur++] = 1; // ref_count = 1
@@ -510,12 +522,21 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     // 4 bytes nanos stay 0
     const ivBlockBody = new Uint8Array(ivContent.length + 4);
     ivBlockBody.set(ivContent, 0);
+    new DataView(ivBlockBody.buffer).setUint32(ivContent.length, wasmCrc32c(ivContent), true);
 
     // 4. FileState (role 5, LFS4MAP\0, tag=0x0a) -> extentLeafId
     const fsVal = new Uint8Array(93);
     fsVal.set(new TextEncoder().encode("LFS4MAP\0"), 0);
-    new DataView(fsVal.buffer).setUint16(8, 3, false);
+    const fsStateDv = new DataView(fsVal.buffer);
+    fsStateDv.setUint16(8, 3, false);
     fsVal[10] = 0x0a;
+    fsStateDv.setBigUint64(12, 8n, false);
+    fsStateDv.setBigUint64(20, 1n, false);
+    fsVal[28] = 0;
+    fsVal.set(
+      hexToU8("e99288f3bc4adea6901bcbb2b14c16f5f573c9cb436309a6cc73d51deb335a72"),
+      29,
+    );
     fsVal.set(hexToU8(extentLeafId), 61);
     const fsCanon = wrapLfso(fsVal);
 
@@ -526,6 +547,8 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     exDv.setUint16(8, 3, false);
     exVal[10] = 0x08;
     exDv.setUint16(13, 1, false);
+    exDv.setBigUint64(15, 8n, false);
+    exDv.setBigUint64(23, 1n, false);
     exVal.set(hexToU8(liveChunkId), 31);
     exDv.setUint32(31 + 36, 8, false);
     const exCanon = wrapLfso(exVal);

@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "types": "wrangler types",
-    "check": "tsc --noEmit",
+    "check": "wrangler types && tsc --noEmit",
     "deploy": "wrangler deploy",
     "e2e": "node test/e2e.mjs"
   },

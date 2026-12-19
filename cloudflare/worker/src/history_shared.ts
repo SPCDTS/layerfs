@@ -2,12 +2,11 @@ import { commitRecordToJson, parseAndCheckCommitMeta } from "./commit_meta";
 import { deriveCommitId } from "./hash";
 import { nextHistorySerial, recordCommitLineage } from "./lineage";
 import { bytesToB64, bytesToHex, requireString, StoreHttpError, toBytes, toOptBytes } from "./types";
-
-const HISTORY_NAME_RE = /^[a-z0-9](?:[a-z0-9._-]{0,61}[a-z0-9])?$/;
+import { wasmCheckHistoryName } from "./wasm";
 
 export function checkHistoryName(value: unknown, field: string): string {
   const s = requireString(value, field);
-  if (s.length > 63 || !HISTORY_NAME_RE.test(s)) {
+  if (!wasmCheckHistoryName(s)) {
     throw new StoreHttpError(400, "invalid_input", `invalid history name in ${field}`);
   }
   return s;

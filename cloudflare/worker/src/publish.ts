@@ -1,5 +1,6 @@
 import { deriveAncestorsForBatch, ObjectPublishCandidate } from "./ancestors";
 import { appendChange } from "./changelog";
+import { wasmValidatePackDirectory } from "./wasm";
 import {
   insertRowsChunked,
   MAX_BOUND_PARAMS,
@@ -22,91 +23,18 @@ import {
   toSqlBlob,
 } from "./types";
 
-const PACK_MAGIC = [0x4c, 0x46, 0x50, 0x41, 0x43, 0x4b, 0x00, 0x00];
-const PACK_LIMIT = 262_144;
-const SINGLETON_PACK_LIMIT = 16_781_312;
 const CANONICAL_LIMIT = 16_777_216;
 const GROUP_COUNT_LIMIT = 256;
 const RECORD_COUNT_LIMIT = 8_191;
-
-const ORDINARY_VERSIONS = new Set([9, 19, 24, 26]);
-const CHUNK_VERSIONS = new Set([10, 15, 20, 25]);
-const WHOLE_FILE_VERSIONS = new Set([11, 14, 17, 18, 23]);
-const SINGLETON_VERSIONS = new Set([13, 16]);
-const SIZED_VERSIONS = new Set([23, 24, 25, 26]);
-const TIGHT_VERSIONS = new Set([18, 19, 20]);
 
 function validatePackDirectory(
   directory: Uint8Array,
   length: number,
   domain: number,
 ): void {
-  if (domain !== 0 && domain !== 1) {
-    throw new StoreHttpError(400, "malformed", "invalid pack domain");
-  }
-  if (length < 32 || length > SINGLETON_PACK_LIMIT) {
-    throw new StoreHttpError(400, "malformed", "pack length out of bounds");
-  }
-  if (domain === 0 && length > PACK_LIMIT) {
-    throw new StoreHttpError(400, "malformed", "metadata pack exceeds 256 KiB");
-  }
-  if (directory.length < 24 || directory.length > length) {
-    throw new StoreHttpError(400, "malformed", "pack directory length invalid");
-  }
-  for (let i = 0; i < 8; i++) {
-    if (directory[i] !== PACK_MAGIC[i]) {
-      throw new StoreHttpError(400, "malformed", "invalid pack magic");
-    }
-  }
-  const view = new DataView(directory.buffer, directory.byteOffset, 24);
-  const version = view.getUint32(8, true);
-  const groupCount = view.getUint32(12, true);
-  const used = view.getUint32(16, true);
-  const reserved = view.getUint32(20, true);
-  if (reserved !== 0 || used !== length) {
-    throw new StoreHttpError(400, "malformed", "invalid pack header length or reserved field");
-  }
-
-  let expectedDomain = -1;
-  let entryLen = 16;
-  let maxGroups = GROUP_COUNT_LIMIT;
-  let isSingleton = false;
-
-  if (ORDINARY_VERSIONS.has(version)) {
-    expectedDomain = 0;
-    maxGroups = TIGHT_VERSIONS.has(version) || SIZED_VERSIONS.has(version) ? 16 : 256;
-  } else if (CHUNK_VERSIONS.has(version)) {
-    expectedDomain = 1;
-    maxGroups = TIGHT_VERSIONS.has(version) || SIZED_VERSIONS.has(version) ? 16 : 256;
-  } else if (WHOLE_FILE_VERSIONS.has(version)) {
-    expectedDomain = 1;
-    entryLen = 4;
-    maxGroups = TIGHT_VERSIONS.has(version) || SIZED_VERSIONS.has(version) ? 16 : 256;
-  } else if (SINGLETON_VERSIONS.has(version)) {
-    expectedDomain = 1;
-    maxGroups = 1;
-    isSingleton = true;
-  } else {
-    throw new StoreHttpError(400, "malformed", `unsupported pack framing version ${version}`);
-  }
-
-  if (expectedDomain !== domain) {
-    throw new StoreHttpError(400, "malformed", "pack lane does not match domain");
-  }
-  if (groupCount < 1 || groupCount > maxGroups) {
-    throw new StoreHttpError(400, "malformed", "invalid pack group count");
-  }
-  if (isSingleton && groupCount !== 1) {
-    throw new StoreHttpError(400, "malformed", "singleton pack group count must be 1");
-  }
-  if (!isSingleton && length > PACK_LIMIT) {
-    throw new StoreHttpError(400, "malformed", "non-singleton pack exceeds 256 KiB");
-  }
-
-  const slots = SIZED_VERSIONS.has(version) ? groupCount : maxGroups;
-  const bodyOffset = 24 + entryLen * slots;
-  if (directory.length < bodyOffset || length < bodyOffset + 1) {
-    throw new StoreHttpError(400, "malformed", "pack directory truncated");
+  const err = wasmValidatePackDirectory(domain, length, directory);
+  if (err !== null) {
+    throw new StoreHttpError(400, "malformed", err);
   }
 }
 

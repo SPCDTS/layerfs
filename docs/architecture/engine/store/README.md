@@ -9,7 +9,7 @@ The one global Store: every project's history and immutable objects in one SQLit
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |
-| Crates | `layerfs-persistence` |
+| Crates | `layerfs-persistence`, `layerfs-cloudflare-wasm` |
 | Source | [`config/`](../../../../engine/crates/layerfs-persistence/src/config), [`backend/`](../../../../engine/crates/layerfs-persistence/src/backend), [`history/`](../../../../engine/crates/layerfs-persistence/src/history), [`metadata/`](../../../../engine/crates/layerfs-persistence/src/storage/metadata), [`storage/`](../../../../engine/crates/layerfs-persistence/src/storage), [`storage/`](../../../../engine/crates/layerfs-persistence/src/storage), [`blocks/`](../../../../engine/crates/layerfs-persistence/src/storage/blocks), [`sql/`](../../../../engine/crates/layerfs-persistence/sql) |
 | Uses | [Core: Physical storage](../../core/physical-storage/README.md), [Core: History](../../core/history/README.md), [Core: Telemetry](../../core/telemetry/README.md) |
 | Used by | [Store calls](../store-calls/README.md), [Project Init](../project-init/README.md), [Commit](../commit/README.md), [Daemon](../daemon/README.md), [Control: Stores and projects](../../control/stores-and-projects/README.md), [Control: Backups](../../control/backups/README.md), [Control: Doctor](../../control/doctor/README.md) |
@@ -218,6 +218,7 @@ and refuses anything else before cargo starts.
 | --- | --- |
 | [SQLite](sqlite.md) | The SQLite backend: schema, sessions, lane, profile, checkpoints, seal, snapshot, heads, acquisition and merge records. |
 | [PostgreSQL](postgresql.md) | The PostgreSQL backend: schema, open checks and authority, connections, transactions, publication, acquisition, access and status. |
+| [Cloudflare](cloudflare.md) | The Cloudflare backend: Durable Object SQLite catalog, shared Rust WASM core (`layerfs-cloudflare-wasm`), R2 pack storage and local NVMe cache. |
 | [Diagnostics](diagnostics.md) | Read-only Store audits: observations, the SQLite and PostgreSQL audits, table coverage and the structural fallback. |
 | [Testing](testing.md) | The filesystem the Store suites need, the harness that enforces it, and the PostgreSQL test server. |
 

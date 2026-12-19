@@ -7,7 +7,7 @@ A Cloudflare Store stores its authoritative history, pack index, object location
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |
-| Source | [`config/cloudflare.rs`](../../../../engine/crates/layerfs-persistence/src/config/cloudflare.rs), [`backend/cloudflare/`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare), [`layerfs-store-service/src/store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs), [`layerfs-daemon/src/application/startup/`](../../../../engine/crates/layerfs-daemon/src/application/startup) |
+| Source | [`config/cloudflare.rs`](../../../../engine/crates/layerfs-persistence/src/config/cloudflare.rs), [`backend/cloudflare/`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare), [`layerfs-cloudflare-wasm`](../../../../engine/crates/layerfs-cloudflare-wasm), [`layerfs-store-service/src/store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs), [`layerfs-daemon/src/application/startup/`](../../../../engine/crates/layerfs-daemon/src/application/startup) |
 | Worker | [`cloudflare/worker/`](../../../../cloudflare/worker) |
 
 ## Design
@@ -37,3 +37,4 @@ CloudflareSelection --open--> CloudflareHandles
 3. **Kernel guard & ext4 placement:** `StoreService::open_cloudflare`, `open_cloudflare_read_only`, and daemon startup check `kernel_guard::check(&cache_dir.join("catalog.sqlite"))` so `catalog.sqlite` always resides on a private `0700` WAL-safe local filesystem (`ext4`/`xfs`/`btrfs` on Linux, `apfs`/`hfs` on macOS — never `tmpfs`).
 4. **Mount leases & cold-start rehydration:** `LeaseHandle` heartbeats `/v1/lease/heartbeat` while mounted and releases on `close()` / drop (`CloudflareStorage::drop`). A cold container with an empty `<cache_dir>` reconnects and rehydrates from `/v1/snapshot` + `/v1/sync` automatically.
 5. **Cloudflare Containers (`HostProcess` / `--host`):** Non-root `agent` user mounts via `KernelRoute::FuseUser` (`Mounting::User` -> setuid `fusermount3`) against `chmod 0666 /dev/fuse`.
+6. **Single-source Rust WASM core (`layerfs-cloudflare-wasm`):** `cloudflare/worker/` compiles `engine/crates/layerfs-cloudflare-wasm` (`wasm32-unknown-unknown`, zero `unsafe` blocks, zero extra third-party crates) at build time so Durable Object history identity derivations, Commit/history-name checks, ancestor chain varint codecs, place-token ordering, and canonical/pooled object GC reference decoders execute the exact `layerfs-content` and `layerfs-history` Rust implementations.
