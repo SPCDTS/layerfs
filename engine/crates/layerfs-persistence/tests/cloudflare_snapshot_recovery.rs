@@ -8,7 +8,7 @@ use layerfs_history::{
     BranchId, CatalogId, CommitAttempt, CommitId, HistoryCatalog, HistoryCatalogConfig,
     HistoryName, LayerId, LayerStackId, NodeId,
 };
-use layerfs_persistence::internals::cloudflare::catalog_open_report;
+use layerfs_persistence::internals::cloudflare::{catalog_open_report, with_catalog_reader_lease};
 use layerfs_persistence::{CloudflareHandles, CloudflareR2Config, CloudflareSelection};
 use layerfs_storage::port::{PackPersistence, PersistenceError};
 use sha2::{Digest, Sha256};
@@ -63,6 +63,11 @@ struct CompactionTransition {
     changes: Vec<(u64, String, String)>,
 }
 
+struct SnapshotGate {
+    entered: std::sync::mpsc::SyncSender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 #[derive(Default)]
 struct ServerState {
     counts: BTreeMap<String, usize>,
@@ -84,6 +89,7 @@ struct ServerState {
     open_inline_limit: Option<usize>,
     open_bodies: Vec<String>,
     sync_compacted_once: Option<CompactionTransition>,
+    snapshot_gate: Option<SnapshotGate>,
     changes: Vec<(u64, String, String)>,
     stack_id_hex: String,
     genesis_layer_hex: String,
@@ -361,6 +367,12 @@ fn handle_req(method: &str, target: &str, body: &[u8], state: &Arc<Mutex<ServerS
             }
         }
         ("GET", "/v1/snapshot") => {
+            if let Some(gate) = st.snapshot_gate.take() {
+                drop(st);
+                let _ = gate.entered.send(());
+                let _ = gate.resume.recv();
+                st = state.lock().unwrap();
+            }
             if v1.contains("format=bin") {
                 match &st.bin_mode {
                     BinMode::Valid => (
@@ -1768,4 +1780,170 @@ fn ensure_current_reset_no_deadlock_and_busy_wal_sidecar_isolation() {
         "stale WAL frames must never be replayed onto rehydrated catalog"
     );
     h2.close();
+}
+
+#[test]
+fn pre_rename_concurrent_reader_lease_cannot_poison_post_rehydrate_pool() {
+    let f = build_fixture(10);
+    let f2 = build_fixture(25);
+    let srv = MockStoreServer::start();
+    setup_server(&srv, &f, 0, 1);
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.snapshot_bin.clear();
+        st.snapshot_ndjson.clear();
+        let init_payload = format!(
+            r#"{{"layer_stack":{{"id":"{}","name":"main-stack","scope":"{}","profile":"{}","head_layer":"{}"}},"genesis_layer":{{"layer_id":"{}","root_id":"{}","logical":1,"history_serial":1}}}}"#,
+            hex_enc(f.stack_id.as_slice()),
+            hex_enc(&oid_bytes(3, 1)),
+            hex_enc(&oid_bytes(4, 1)),
+            hex_enc(f.base_layer_id.as_slice()),
+            hex_enc(f.base_layer_id.as_slice()),
+            hex_enc(&oid_bytes(2, 0)),
+        );
+        st.changes = vec![(1, "initialize_layerstack".to_owned(), init_payload)];
+    }
+
+    let dir = TempDir::new("epoch-race");
+    let handles = Arc::new(
+        CloudflareHandles::open_read_only(
+            &selection(srv.port, dir.path()),
+            &f.cfg.binding_key,
+            f.cfg.cursor_key,
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        with_catalog_reader_lease(&handles, |seq, objs| (seq, objs)).unwrap(),
+        (1, 0)
+    );
+    assert!(handles.history.branch(f2.main_branch_id).unwrap().is_none());
+
+    let db_path = dir
+        .path()
+        .join("cloudflare")
+        .join(hex_enc(
+            &Sha256::digest(selection(srv.port, dir.path()).store_key.as_bytes())[..16],
+        ))
+        .join("catalog.sqlite");
+
+    // 1. Hold a pre-rename ReaderLease opened after initial reset_connections_locked()
+    //    and before fs::rename(&staging, &db_path), complete rehydration to seq=26 (32 objects),
+    //    drop the stale ReaderLease afterwards, and verify subsequent reads never see the old inode.
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.snapshot_gate = Some(SnapshotGate {
+            entered: entered_tx,
+            resume: resume_rx,
+        });
+        st.sync_compacted_once = Some(CompactionTransition {
+            use_409: false,
+            snap_seq: 25,
+            head_seq: 26,
+            snapshot_bin: f2.snapshot_bin.clone(),
+            snapshot_ndjson: f2.snapshot_ndjson.clone(),
+            changes: vec![f2.post_snapshot_change.clone()],
+        });
+    }
+
+    let h_rehydrate = Arc::clone(&handles);
+    let rehydrate_thread = std::thread::spawn(move || h_rehydrate.storage.sync_catalog().unwrap());
+
+    entered_rx.recv().unwrap();
+    {
+        let c = rusqlite::Connection::open(&db_path).unwrap();
+        c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
+            .unwrap();
+    }
+
+    let (lease_ready_tx, lease_ready_rx) = std::sync::mpsc::sync_channel(1);
+    let (drop_lease_tx, drop_lease_rx) = std::sync::mpsc::sync_channel(1);
+    let h_reader = Arc::clone(&handles);
+    let reader_thread = std::thread::spawn(move || {
+        with_catalog_reader_lease(&h_reader, |seq, objs| {
+            assert_eq!(
+                (seq, objs),
+                (1, 0),
+                "concurrent reader must open the pre-rename catalog inode"
+            );
+            lease_ready_tx.send(()).unwrap();
+            drop_lease_rx.recv().unwrap();
+            (seq, objs)
+        })
+        .unwrap()
+    });
+
+    lease_ready_rx.recv().unwrap();
+    resume_tx.send(()).unwrap();
+    assert_eq!(rehydrate_thread.join().unwrap(), 26);
+
+    // Drop the pre-rename ReaderLease AFTER rehydration has seeded pool.1.
+    drop_lease_tx.send(()).unwrap();
+    assert_eq!(reader_thread.join().unwrap(), (1, 0));
+
+    for _ in 0..8 {
+        assert_eq!(
+            with_catalog_reader_lease(&handles, |seq, objs| (seq, objs)).unwrap(),
+            (26, f2.object_ids.len() as u64),
+            "stale pre-rename reader connection must never be returned to pool.1"
+        );
+        let mut located = Vec::new();
+        handles
+            .storage
+            .locate(&f2.object_ids, &mut located)
+            .unwrap();
+        assert_eq!(located.len(), f2.object_ids.len());
+        assert_eq!(
+            handles
+                .history
+                .branch(f2.main_branch_id)
+                .unwrap()
+                .expect("post-rehydrate main branch must be visible")
+                .head_commit,
+            Some(f2.post_commit_id)
+        );
+    }
+
+    // 2. A concurrent WAL reader that finishes during snapshot download and returns its
+    //    WAL connection to pool.1 must not cause prepare_existing_catalog_for_replace to fail with Busy.
+    let f3 = build_fixture(40);
+    let (entered2_tx, entered2_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume2_tx, resume2_rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.snapshot_gate = Some(SnapshotGate {
+            entered: entered2_tx,
+            resume: resume2_rx,
+        });
+        st.sync_compacted_once = Some(CompactionTransition {
+            use_409: false,
+            snap_seq: 40,
+            head_seq: 41,
+            snapshot_bin: f3.snapshot_bin.clone(),
+            snapshot_ndjson: f3.snapshot_ndjson.clone(),
+            changes: vec![f3.post_snapshot_change.clone()],
+        });
+    }
+    let h_rehydrate2 = Arc::clone(&handles);
+    let rehydrate_thread2 =
+        std::thread::spawn(move || h_rehydrate2.storage.sync_catalog().unwrap());
+    entered2_rx.recv().unwrap();
+
+    let mut mid_located = Vec::new();
+    handles
+        .storage
+        .locate(&f2.object_ids, &mut mid_located)
+        .unwrap();
+    assert_eq!(mid_located.len(), f2.object_ids.len());
+
+    resume2_tx.send(()).unwrap();
+    assert_eq!(rehydrate_thread2.join().unwrap(), 41);
+    assert_eq!(
+        with_catalog_reader_lease(&handles, |seq, objs| (seq, objs)).unwrap(),
+        (41, f3.object_ids.len() as u64)
+    );
+
+    handles.close();
 }

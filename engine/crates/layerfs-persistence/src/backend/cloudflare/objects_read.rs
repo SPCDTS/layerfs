@@ -6,7 +6,7 @@ use super::{pack_r2_key, s3_to_persistence, CloudflareStorage, MAX_PARALLEL_R2, 
 use crate::config::cloudflare::CloudflareReadPolicy;
 use crate::s3::{RemoteError, Span, TransferObserver};
 use layerfs_storage::location::PackInfo;
-use layerfs_storage::policy::PACK_LIMIT;
+use layerfs_storage::policy::{DEPENDENCY_PACK_CACHE_BYTES, PACK_LIMIT, READ_OBJECT_LIMIT};
 use layerfs_storage::port::{
     AcquiredPackRead, GroupRead, GroupReadAnswer, PackRange, PackReadChoice, PackReadPlan,
     PersistedPack, PersistenceError,
@@ -14,6 +14,9 @@ use layerfs_storage::port::{
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+const WHOLE_CACHE_PACK_LIMIT: usize = 4 * 1024 * 1024;
+const SCOPED_SCAN_SLACK_BYTES: usize = 64 * 1024;
 
 struct StorageCancelObserver<'a>(&'a AtomicBool);
 
@@ -133,16 +136,90 @@ impl PackReadPlan for PreloadPlan<'_> {
     ) -> Result<PackReadChoice, PersistenceError> {
         let choice = self.inner.select(info, prefix)?;
         if let PackReadChoice::Ranges(ref ranges) = choice {
-            if ranges.len() > 1 {
-                if let Ok(spans) = coalesce_ranges(ranges, info.length, SPAN_FILL) {
-                    if let Ok(fetched) = fetch_pack_spans_parallel(self.storage, info, &spans) {
-                        *self.preloaded.borrow_mut() = fetched;
+            if scoped_ranges_valid(info, prefix.len(), ranges) {
+                let spans = coalesce_ranges(ranges, info.length, SPAN_FILL)?;
+                let cache_ok = self.storage.cache.can_cache_len(info.length);
+                let promote_whole = match self.storage.read_policy {
+                    CloudflareReadPolicy::Legacy => {
+                        info.length <= WHOLE_CACHE_PACK_LIMIT && cache_ok
                     }
+                    CloudflareReadPolicy::Coordinated => {
+                        if info.length <= WHOLE_CACHE_PACK_LIMIT && cache_ok {
+                            let mut evicted = Vec::new();
+                            self.storage.cache.drain_evictions(&mut evicted);
+                            let (access_count, _, covered_est) = self
+                                .storage
+                                .access_tracker
+                                .lock()
+                                .map(|mut t| {
+                                    for digest in &evicted {
+                                        t.invalidate(digest);
+                                    }
+                                    t.record_spans(*info.key.as_bytes(), info.length, &spans)
+                                })
+                                .unwrap_or((1, 0, 0));
+                            let reuse_worth_caching = (access_count == 2
+                                && covered_est >= info.length / 4)
+                                || access_count >= 3;
+                            let promote = spans.len() >= 2 || reuse_worth_caching;
+                            if promote {
+                                self.storage.metrics.note_range_to_whole_promotion();
+                            }
+                            promote
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if promote_whole {
+                    let pack = self.storage.fetch_whole_pack(info)?;
+                    *self.preloaded.borrow_mut() = vec![(0, pack.into_parts().1)];
+                } else {
+                    let fetched = fetch_pack_spans_parallel(self.storage, info, &spans)?;
+                    if info.length > WHOLE_CACHE_PACK_LIMIT || !cache_ok {
+                        for (start, bytes) in &fetched {
+                            self.storage.cache.put_span(
+                                info.key.as_bytes(),
+                                info.length,
+                                *start,
+                                bytes,
+                            );
+                        }
+                    }
+                    *self.preloaded.borrow_mut() = fetched;
                 }
             }
         }
         Ok(choice)
     }
+}
+
+fn scoped_ranges_valid(info: PackInfo, prefix: usize, ranges: &[PackRange]) -> bool {
+    if ranges.is_empty() || ranges.len() > READ_OBJECT_LIMIT || prefix > info.length {
+        return false;
+    }
+    let mut end = 0usize;
+    let Some(mut bytes) = prefix.checked_add(SCOPED_SCAN_SLACK_BYTES.min(info.length - prefix))
+    else {
+        return false;
+    };
+    for range in ranges {
+        if range.length == 0 || range.offset < end {
+            return false;
+        }
+        let Some(next_end) = range.offset.checked_add(range.length) else {
+            return false;
+        };
+        if next_end > info.length {
+            return false;
+        }
+        let Some(next_bytes) = bytes.checked_add(range.length) else {
+            return false;
+        };
+        end = next_end;
+        bytes = next_bytes;
+    }
+    bytes <= DEPENDENCY_PACK_CACHE_BYTES
 }
 
 fn fetch_pack_spans_parallel(
@@ -270,9 +347,8 @@ pub(super) fn fetch_group_reads_parallel(
         let whole_efficient = match storage.read_policy {
             CloudflareReadPolicy::Legacy => {
                 (spans.len() == 1 && spans[0] == (0, read.pack.length))
-                    || (read.pack.length <= PACK_LIMIT
-                        && spans.len() > 2
-                        && span_bytes >= read.pack.length / 2)
+                    || read.pack.length <= WHOLE_CACHE_PACK_LIMIT
+                    || (spans.len() > 2 && span_bytes >= read.pack.length / 2)
             }
             CloudflareReadPolicy::Coordinated => {
                 if spans.len() == 1 && spans[0] == (0, read.pack.length) {
@@ -296,14 +372,19 @@ pub(super) fn fetch_group_reads_parallel(
                             t.record_spans(*read.pack.key.as_bytes(), read.pack.length, &spans)
                         })
                         .unwrap_or((1, 0, span_bytes));
+                    let inflight_small = read.pack.length <= PACK_LIMIT && inflight;
+                    let multi_span_large = read.pack.length > PACK_LIMIT && spans.len() >= 2;
                     let multi_range_dense = spans.len() > 2 && span_bytes >= read.pack.length / 2;
                     let reuse_worth_caching = (access_count == 2
                         && covered_est >= read.pack.length / 4)
                         || access_count >= 3;
-                    let promote = read.pack.length <= PACK_LIMIT
+                    let promote = read.pack.length <= WHOLE_CACHE_PACK_LIMIT
                         && cache_ok
-                        && (inflight || multi_range_dense || reuse_worth_caching);
-                    if promote && (reuse_worth_caching || multi_range_dense) {
+                        && (inflight_small
+                            || multi_span_large
+                            || multi_range_dense
+                            || reuse_worth_caching);
+                    if promote && (multi_span_large || multi_range_dense || reuse_worth_caching) {
                         storage.metrics.note_range_to_whole_promotion();
                     }
                     promote
@@ -390,7 +471,17 @@ pub(super) fn fetch_group_reads_parallel(
                     return Err(err.clone());
                 }
                 match res {
-                    Ok(bytes) => task_spans[task_pos].push((start, bytes)),
+                    Ok(bytes) => {
+                        let pack = tasks[task_pos].1.pack;
+                        if pack.length > WHOLE_CACHE_PACK_LIMIT
+                            || !storage.cache.can_cache_len(pack.length)
+                        {
+                            storage
+                                .cache
+                                .put_span(pack.key.as_bytes(), pack.length, start, &bytes);
+                        }
+                        task_spans[task_pos].push((start, bytes));
+                    }
                     Err(e) => {
                         if task_answers[task_pos].is_none() {
                             task_answers[task_pos] = Some(Err(e));
