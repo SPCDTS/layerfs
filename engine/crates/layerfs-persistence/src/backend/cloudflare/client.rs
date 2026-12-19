@@ -8,7 +8,7 @@ use super::read_metrics::ReadMetricsRecorder;
 use crate::backend::error::BackendError;
 use client_wire::{
     has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
-    read_head, response_framing, FramedStream, Framing,
+    read_head, response_framing, FramedStream, Framing, GzipReader,
 };
 use layerfs_history::error::{
     GcHolder, HistoryError, HolderKind, HolderState, Missing, MountHolders, MovedState, NameHolder,
@@ -27,8 +27,100 @@ use std::time::{Duration, Instant};
 
 const SMALL_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 const IO_BUF_SIZE: usize = 64 * 1024;
-const KEPT_IDLE: Duration = Duration::from_secs(10);
+const KEPT_IDLE: Duration = Duration::from_secs(55);
 const DEFAULT_MAX_KEPT: usize = 16;
+const GLOBAL_MAX_KEPT_PER_ENDPOINT: usize = 16;
+const GLOBAL_MAX_ENDPOINTS: usize = 64;
+
+type GlobalEndpointKey = (String, u16, bool);
+type GlobalIdleMap = BTreeMap<GlobalEndpointKey, Vec<(Connection, Instant)>>;
+
+static GLOBAL_DO_KEPT: OnceLock<Mutex<GlobalIdleMap>> = OnceLock::new();
+static SHARED_TLS_CONNECTOR: OnceLock<Result<native_tls::TlsConnector, String>> = OnceLock::new();
+
+fn shared_tls_connector() -> Result<native_tls::TlsConnector, DoError> {
+    SHARED_TLS_CONNECTOR
+        .get_or_init(|| native_tls::TlsConnector::new().map_err(|e| format!("TLS: {e}")))
+        .clone()
+        .map_err(DoError::Unavailable)
+}
+
+fn global_kept_pool() -> &'static Mutex<GlobalIdleMap> {
+    GLOBAL_DO_KEPT.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn global_take(endpoint: &Endpoint, io_timeout: Duration) -> Option<Connection> {
+    let key = (endpoint.host.clone(), endpoint.port, endpoint.tls);
+    loop {
+        let mut expired = Vec::new();
+        let candidate = {
+            let mut map = global_kept_pool().lock().unwrap_or_else(|p| p.into_inner());
+            let bucket = map.get_mut(&key)?;
+            while bucket
+                .first()
+                .is_some_and(|(_, s)| s.elapsed() >= KEPT_IDLE)
+            {
+                expired.push(bucket.remove(0));
+            }
+            let popped = bucket.pop();
+            if bucket.is_empty() {
+                map.remove(&key);
+            }
+            popped
+        };
+        drop(expired);
+        let (mut conn, since) = candidate?;
+        if since.elapsed() < KEPT_IDLE
+            && conn.quiet()
+            && conn.socket().set_read_timeout(Some(io_timeout)).is_ok()
+            && conn.socket().set_write_timeout(Some(io_timeout)).is_ok()
+        {
+            return Some(conn);
+        }
+    }
+}
+
+fn global_donate(endpoint: &Endpoint, mut conns: Vec<(Connection, Instant)>) {
+    conns.retain(|(_, since)| since.elapsed() < KEPT_IDLE);
+    if conns.is_empty() {
+        return;
+    }
+    let key = (endpoint.host.clone(), endpoint.port, endpoint.tls);
+    let mut to_drop: Vec<(Connection, Instant)> = Vec::new();
+    {
+        let mut map = global_kept_pool().lock().unwrap_or_else(|p| p.into_inner());
+        map.retain(|_, bucket| {
+            let mut i = 0;
+            while i < bucket.len() {
+                if bucket[i].1.elapsed() >= KEPT_IDLE {
+                    to_drop.push(bucket.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.is_empty()
+        });
+        if !map.contains_key(&key) && map.len() >= GLOBAL_MAX_ENDPOINTS {
+            if let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, bucket)| bucket.last().map(|(_, t)| *t))
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(evicted) = map.remove(&oldest_key) {
+                    to_drop.extend(evicted);
+                }
+            }
+        }
+        let bucket = map.entry(key).or_default();
+        bucket.extend(conns);
+        bucket.sort_by_key(|(_, since)| *since);
+        if bucket.len() > GLOBAL_MAX_KEPT_PER_ENDPOINT {
+            let excess = bucket.len() - GLOBAL_MAX_KEPT_PER_ENDPOINT;
+            to_drop.extend(bucket.drain(..excess));
+        }
+    }
+    drop(to_drop);
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoint {
@@ -332,14 +424,21 @@ impl Kept {
     }
 
     fn take(&self) -> Option<Connection> {
-        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
-        idle.retain(|(_, since)| since.elapsed() < KEPT_IDLE);
-        while let Some((mut conn, since)) = idle.pop() {
+        loop {
+            let mut expired = Vec::new();
+            let candidate = {
+                let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+                while idle.first().is_some_and(|(_, s)| s.elapsed() >= KEPT_IDLE) {
+                    expired.push(idle.remove(0));
+                }
+                idle.pop()
+            };
+            drop(expired);
+            let (mut conn, since) = candidate?;
             if since.elapsed() < KEPT_IDLE && conn.quiet() {
                 return Some(conn);
             }
         }
-        None
     }
 
     fn put(&self, conn: Connection) {
@@ -351,6 +450,11 @@ impl Kept {
         if idle.len() < self.max_kept {
             idle.push((conn, Instant::now()));
         }
+    }
+
+    fn drain(&self) -> Vec<(Connection, Instant)> {
+        let mut idle = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *idle)
     }
 }
 
@@ -389,6 +493,13 @@ pub(crate) struct DoClient {
     metrics: OnceLock<Arc<ReadMetricsRecorder>>,
 }
 
+impl Drop for DoClient {
+    fn drop(&mut self) {
+        let drained = self.kept.drain();
+        global_donate(&self.endpoint, drained);
+    }
+}
+
 impl fmt::Debug for DoClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DoClient")
@@ -421,10 +532,7 @@ impl DoClient {
             return Err(DoError::Invalid("timeouts must be non-zero".to_owned()));
         }
         let tls_connector = if endpoint.tls {
-            Some(
-                native_tls::TlsConnector::new()
-                    .map_err(|e| DoError::Unavailable(format!("TLS: {e}")))?,
-            )
+            Some(shared_tls_connector()?)
         } else {
             None
         };
@@ -495,10 +603,21 @@ impl DoClient {
         Ok(conn)
     }
 
+    fn take_or_connect(&self) -> Result<Connection, DoError> {
+        if let Some(c) = self.kept.take() {
+            return Ok(c);
+        }
+        if let Some(c) = global_take(&self.endpoint, self.io_timeout) {
+            return Ok(c);
+        }
+        self.connect()
+    }
+
     fn write_head_buf(
         &self,
         method: &str,
         v1_path_and_query: &str,
+        extra_headers: &str,
         has_json_body: bool,
         payload_len: usize,
         extra_cap: usize,
@@ -509,6 +628,7 @@ impl DoClient {
             + self.store_path_prefix.len()
             + v1_path_and_query.len()
             + self.common_headers.len()
+            + extra_headers.len()
             + 64
             + extra_cap;
         let mut buf = Vec::with_capacity(cap);
@@ -517,6 +637,9 @@ impl DoClient {
         buf.extend_from_slice(self.store_path_prefix.as_bytes());
         buf.extend_from_slice(v1_path_and_query.as_bytes());
         buf.extend_from_slice(self.common_headers.as_bytes());
+        if !extra_headers.is_empty() {
+            buf.extend_from_slice(extra_headers.as_bytes());
+        }
         if has_json_body {
             buf.extend_from_slice(b"Content-Type: application/json\r\n");
         }
@@ -533,16 +656,14 @@ impl DoClient {
         let metrics = self.metrics.get().filter(|m| m.is_enabled());
         let t0 = metrics.map(|_| Instant::now());
         let res = (|| -> Result<HttpReply, DoError> {
-            let mut conn = match self.kept.take() {
-                Some(c) => c,
-                None => self.connect()?,
-            };
+            let mut conn = self.take_or_connect()?;
             self.round_trips.fetch_add(1, Ordering::Relaxed);
             let payload = body.unwrap_or(&[]);
             let coalesce = !payload.is_empty() && payload.len() <= COALESCE_BODY_LIMIT;
             let mut req_buf = self.write_head_buf(
                 method,
                 v1_path_and_query,
+                "",
                 body.is_some(),
                 payload.len(),
                 if coalesce { payload.len() } else { 0 },
@@ -647,8 +768,8 @@ impl DoClient {
         }
     }
 
-    /// Streams uncompressed NDJSON lines from `GET /v1/snapshot` without
-    /// buffering the entire snapshot body in memory.
+    /// Streams NDJSON lines from `GET /v1/snapshot` (transparently decoding
+    /// `Content-Encoding: gzip` when returned) without buffering the full snapshot.
     pub(crate) fn stream_snapshot(
         &self,
         seq: Option<u64>,
@@ -670,7 +791,8 @@ impl DoClient {
 
     /// Requests compact binary snapshot (`?format=bin`) and dispatches either
     /// binary stream (`application/vnd.layerfs.snapshot`) or NDJSON lines
-    /// (`application/x-ndjson`) in a single RTT.
+    /// (`application/x-ndjson`, transparently decoding `Content-Encoding: gzip`)
+    /// in a single RTT.
     pub(crate) fn stream_snapshot_auto(
         &self,
         seq: Option<u64>,
@@ -693,20 +815,6 @@ impl DoClient {
         if let Some(m) = metrics {
             m.do_requests.fetch_add(1, Ordering::Relaxed);
         }
-        let mut conn = match self.kept.take() {
-            Some(c) => c,
-            None => {
-                let c = self.connect();
-                if let (Err(_), Some(m), Some(started)) = (&c, metrics, t0) {
-                    m.do_failures.fetch_add(1, Ordering::Relaxed);
-                    m.do_latency.record_duration(started.elapsed());
-                }
-                c?
-            }
-        };
-        self.round_trips.fetch_add(1, Ordering::Relaxed);
-        let head = self.write_head_buf("GET", path, false, 0, 0);
-        let uncertain = |why: String| DoError::Unknown(format!("GET {path}: {why}"));
         let fail = |err: DoError| {
             if let (Some(m), Some(started)) = (metrics, t0) {
                 m.do_failures.fetch_add(1, Ordering::Relaxed);
@@ -714,6 +822,17 @@ impl DoClient {
             }
             err
         };
+        let mut conn = self.take_or_connect().map_err(fail)?;
+        self.round_trips.fetch_add(1, Ordering::Relaxed);
+        let head = self.write_head_buf(
+            "GET",
+            path,
+            "Accept-Encoding: gzip\r\nX-Layerfs-Accept-Encoding: gzip\r\n",
+            false,
+            0,
+            0,
+        );
+        let uncertain = |why: String| DoError::Unknown(format!("GET {path}: {why}"));
         conn.write_all(&head)
             .map_err(|e| fail(uncertain(format!("send: {e}"))))?;
         conn.flush()
@@ -749,17 +868,13 @@ impl DoClient {
             ct.to_ascii_lowercase()
                 .starts_with("application/vnd.layerfs.snapshot")
         });
-        let mut framed = BufReader::with_capacity(
-            IO_BUF_SIZE,
-            FramedStream {
-                reader: &mut reader,
-                framing,
-                chunk_left: 0,
-                done: false,
-            },
-        );
+        let is_gzip = !is_bin
+            && headers.get("content-encoding").is_some_and(|v| {
+                let enc = v.trim();
+                enc.eq_ignore_ascii_case("gzip") || enc.eq_ignore_ascii_case("x-gzip")
+            });
         struct CountRead<'a, R> {
-            inner: &'a mut R,
+            inner: R,
             total: &'a mut u64,
         }
         impl<R: Read> Read for CountRead<'_, R> {
@@ -770,31 +885,28 @@ impl DoClient {
             }
         }
         let mut rx_bytes = 0u64;
-        if is_bin {
-            let mut counted = CountRead {
-                inner: &mut framed,
-                total: &mut rx_bytes,
-            };
-            on_item(SnapshotItem::Binary(&mut counted)).map_err(fail)?;
+        let counted = CountRead {
+            inner: FramedStream {
+                reader: &mut reader,
+                framing,
+                chunk_left: 0,
+                done: false,
+            },
+            total: &mut rx_bytes,
+        };
+        let fully_consumed = if is_bin {
+            let mut bin_reader = BufReader::with_capacity(IO_BUF_SIZE, counted);
+            on_item(SnapshotItem::Binary(&mut bin_reader)).map_err(fail)?;
+            bin_reader.into_inner().inner.done
+        } else if is_gzip {
+            let mut line_reader = BufReader::with_capacity(IO_BUF_SIZE, GzipReader::new(counted));
+            read_snapshot_lines(&mut line_reader, path, &mut on_item).map_err(fail)?;
+            line_reader.into_inner().into_inner().inner.done
         } else {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                let n = framed
-                    .read_line(&mut line)
-                    .map_err(|e| fail(uncertain(format!("snapshot stream: {e}"))))?;
-                if n == 0 {
-                    break;
-                }
-                rx_bytes = rx_bytes.saturating_add(n as u64);
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    on_item(SnapshotItem::NdjsonLine(trimmed)).map_err(fail)?;
-                }
-            }
-        }
-        let inner = framed.into_inner();
-        let fully_consumed = inner.done;
+            let mut line_reader = BufReader::with_capacity(IO_BUF_SIZE, counted);
+            read_snapshot_lines(&mut line_reader, path, &mut on_item).map_err(fail)?;
+            line_reader.into_inner().inner.done
+        };
         let reusable = fully_consumed && is_reusable(version, until_close, &reader, &headers);
         drop(reader);
         if reusable {
@@ -805,6 +917,27 @@ impl DoClient {
             m.do_latency.record_duration(started.elapsed());
         }
         Ok(())
+    }
+}
+
+fn read_snapshot_lines(
+    line_reader: &mut impl BufRead,
+    path: &str,
+    on_item: &mut impl FnMut(SnapshotItem<'_>) -> Result<(), DoError>,
+) -> Result<(), DoError> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = line_reader
+            .read_line(&mut line)
+            .map_err(|e| DoError::Unknown(format!("GET {path}: snapshot stream: {e}")))?;
+        if n == 0 {
+            return Ok(());
+        }
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            on_item(SnapshotItem::NdjsonLine(trimmed))?;
+        }
     }
 }
 

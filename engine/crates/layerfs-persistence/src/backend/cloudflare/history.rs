@@ -25,6 +25,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static HOLDER_NONCE: AtomicU64 = AtomicU64::new(1);
+const LANE_PRERESERVE_MIN_PACKS: usize = 8;
+const LANE_PRERESERVE_MIN_ORDINALS: usize = 256;
+const LANE_PRERESERVE_PACKS: i64 = 32;
+const LANE_PRERESERVE_ORDINALS: i64 = 2048;
 
 /// Opened Cloudflare engine session backing [`crate::backend::Engine::Cloudflare`].
 #[derive(Debug)]
@@ -97,7 +101,21 @@ impl CloudflareSession {
     }
 
     pub(crate) fn current_lane_token(&self) -> Option<String> {
-        self.storage.lane_token.lock().ok().and_then(|g| g.clone())
+        self.storage
+            .lane_token
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(t, _)| t.clone()))
+    }
+
+    pub(crate) fn mark_lane_released(&self, token: &str) {
+        if let Ok(mut guard) = self.storage.lane_token.lock() {
+            if guard.as_ref().is_some_and(|(t, _)| t == token) {
+                if let Some((_, released)) = guard.take() {
+                    released.store(true, Ordering::Release);
+                }
+            }
+        }
     }
 
     pub(crate) fn post_history_op(
@@ -154,9 +172,19 @@ impl CloudflareSession {
         let mut nonce = Vec::with_capacity(16);
         nonce.extend_from_slice(&seq.to_le_bytes());
         nonce.extend_from_slice(&now.to_le_bytes());
+        let need_reserve = self
+            .storage
+            .pre_reserved
+            .lock()
+            .map(|pre| {
+                pre.rem_packs < LANE_PRERESERVE_MIN_PACKS
+                    || pre.rem_ordinals < LANE_PRERESERVE_MIN_ORDINALS
+            })
+            .unwrap_or(false);
         let mut pairs = vec![
             ("holder_nonce", JsonValue::Str(hex_encode(&nonce))),
             ("ttl_ms", JsonValue::Int(30_000)),
+            ("catalog_incarnation", JsonValue::Int(self.incarnation)),
         ];
         if let Some((branch, head, base)) = probe {
             pairs.push((
@@ -174,24 +202,61 @@ impl CloudflareSession {
                 ]),
             ));
         }
+        if need_reserve {
+            pairs.push((
+                "reserve",
+                JsonValue::object([
+                    ("packs", JsonValue::Int(LANE_PRERESERVE_PACKS)),
+                    ("ordinals", JsonValue::Int(LANE_PRERESERVE_ORDINALS)),
+                ]),
+            ));
+        }
         let reply = self
             .storage
             .client
             .post_checked("/v1/lane/hold", &JsonValue::object(pairs))
             .map_err(DoError::into_history)?;
+        self.apply_reply_changes(&reply)?;
+        if let Some(res_obj) = reply.get("reserved") {
+            if let (Some(fp), Some(np), Some(fo), Some(no)) = (
+                res_obj.get_i64("first_pack_id"),
+                res_obj.get_u64("packs"),
+                res_obj.get_u64("first_ordinal"),
+                res_obj.get_u64("ordinals"),
+            ) {
+                if let (Ok(fo_u32), Ok(np_usize), Ok(no_usize)) =
+                    (u32::try_from(fo), usize::try_from(np), usize::try_from(no))
+                {
+                    if (np_usize > 0 || no_usize > 0)
+                        && u32::try_from(no_usize)
+                            .ok()
+                            .and_then(|c| fo_u32.checked_add(c))
+                            .is_some()
+                    {
+                        if let Ok(mut pre) = self.storage.pre_reserved.lock() {
+                            pre.next_pack_id = fp;
+                            pre.rem_packs = np_usize;
+                            pre.next_ordinal = fo_u32;
+                            pre.rem_ordinals = no_usize;
+                        }
+                    }
+                }
+            }
+        }
         let token = reply
             .get_str("owner_token")
             .ok_or(HistoryError::UnknownOutcome)?
             .to_owned();
         let unmoved = reply.get_bool("unmoved").unwrap_or(false);
+        let released = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.storage.lane_token.lock() {
-            *guard = Some(token.clone());
+            *guard = Some((token.clone(), Arc::clone(&released)));
         }
         Ok((
             CloudflareLaneHold {
                 session: Arc::clone(self),
                 owner_token: token,
-                released: false,
+                released,
                 _thread: PhantomData,
             },
             unmoved,
@@ -199,40 +264,42 @@ impl CloudflareSession {
     }
 
     pub(crate) fn pass_lane(&self) -> HistoryResult<()> {
-        let token = {
+        let taken = {
             let Ok(mut guard) = self.storage.lane_token.lock() else {
                 return Ok(());
             };
             guard.take()
         };
-        if let Some(owner_token) = token {
-            let body = JsonValue::object([("owner_token", JsonValue::Str(owner_token))]);
-            let _ = self
-                .storage
-                .client
-                .post_checked("/v1/lane/pass", &body)
-                .map_err(DoError::into_history)?;
+        if let Some((owner_token, released)) = taken {
+            if !released.swap(true, Ordering::AcqRel) {
+                let body = JsonValue::object([("owner_token", JsonValue::Str(owner_token))]);
+                let _ = self
+                    .storage
+                    .client
+                    .post_checked("/v1/lane/pass", &body)
+                    .map_err(DoError::into_history)?;
+            }
         }
         Ok(())
     }
 }
 
-/// Held DO publication lane guard; releases via `POST /v1/lane/pass` on Drop.
+/// Held DO publication lane guard; releases via `POST /v1/lane/pass` on Drop
+/// unless already released atomically inside `POST /v1/commit/fused`.
 pub struct CloudflareLaneHold {
     session: Arc<CloudflareSession>,
     owner_token: String,
-    released: bool,
+    released: Arc<AtomicBool>,
     _thread: PhantomData<*const ()>,
 }
 
 impl Drop for CloudflareLaneHold {
     fn drop(&mut self) {
-        if self.released {
+        if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.released = true;
         if let Ok(mut guard) = self.session.storage.lane_token.lock() {
-            if guard.as_deref() == Some(self.owner_token.as_str()) {
+            if guard.as_ref().is_some_and(|(t, _)| t == &self.owner_token) {
                 *guard = None;
             }
         }

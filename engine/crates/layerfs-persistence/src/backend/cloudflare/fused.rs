@@ -110,8 +110,10 @@ pub(crate) fn commit_fused(
         ("tail", tail_json),
         ("binding_hint_blocks", JsonValue::Array(hints_json)),
     ];
-    if let Some(token) = session.current_lane_token() {
-        pairs.push(("lane_token", JsonValue::Str(token)));
+    let held_token = session.current_lane_token();
+    if let Some(ref token) = held_token {
+        pairs.push(("lane_token", JsonValue::Str(token.clone())));
+        pairs.push(("release_lane", JsonValue::Bool(true)));
     }
     let body = JsonValue::object(pairs);
     let (status, _headers, json) = session
@@ -122,6 +124,16 @@ pub(crate) fn commit_fused(
 
     if status == 200 {
         session.apply_reply_changes(&json).map_err(Fused::History)?;
+        if let Some(batch) = tail {
+            session
+                .storage
+                .reclaim_released_ordinals(batch.release_ordinals);
+        }
+        if json.get_bool("lane_released") == Some(true) {
+            if let Some(ref token) = held_token {
+                session.mark_lane_released(token);
+            }
+        }
         return match json.get_str("outcome") {
             Some("up_to_date") => {
                 let head = match json.opt_str("head") {
