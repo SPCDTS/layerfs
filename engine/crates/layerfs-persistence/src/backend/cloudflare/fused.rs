@@ -28,8 +28,11 @@ pub(crate) fn commit_fused(
         return Err(Fused::Race);
     }
     if let Some(batch) = tail {
-        crate::publication::validate(batch, layerfs_storage::policy::TRANSACTION_CANONICAL_BYTES_LIMIT)
-            .map_err(|_| Fused::Overflow)?;
+        crate::publication::validate(
+            batch,
+            layerfs_storage::policy::TRANSACTION_CANONICAL_BYTES_LIMIT,
+        )
+        .map_err(|_| Fused::Overflow)?;
         let encoded_blocks = crate::storage::blocks::values::encode(&batch.inode_values)
             .map_err(|e| Fused::History(persistence_to_history(e.into())))?;
         if !fits_single_do_wave(batch, encoded_blocks.len()) {
@@ -57,7 +60,10 @@ pub(crate) fn commit_fused(
 
     let mut pairs = vec![
         ("catalog_incarnation", JsonValue::Int(session.incarnation)),
-        ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+        (
+            "branch",
+            JsonValue::Str(hex_encode(request.branch.as_slice())),
+        ),
         (
             "expected_head",
             match request.expected_head {
@@ -104,8 +110,10 @@ pub(crate) fn commit_fused(
         ("tail", tail_json),
         ("binding_hint_blocks", JsonValue::Array(hints_json)),
     ];
-    if let Some(token) = session.current_lane_token() {
-        pairs.push(("lane_token", JsonValue::Str(token)));
+    let held_token = session.current_lane_token();
+    if let Some(ref token) = held_token {
+        pairs.push(("lane_token", JsonValue::Str(token.clone())));
+        pairs.push(("release_lane", JsonValue::Bool(true)));
     }
     let body = JsonValue::object(pairs);
     let (status, _headers, json) = session
@@ -115,9 +123,17 @@ pub(crate) fn commit_fused(
         .map_err(|e| Fused::History(e.into_history()))?;
 
     if status == 200 {
-        session
-            .apply_reply_changes(&json)
-            .map_err(Fused::History)?;
+        session.apply_reply_changes(&json).map_err(Fused::History)?;
+        if let Some(batch) = tail {
+            session
+                .storage
+                .reclaim_released_ordinals(batch.release_ordinals);
+        }
+        if json.get_bool("lane_released") == Some(true) {
+            if let Some(ref token) = held_token {
+                session.mark_lane_released(token);
+            }
+        }
         return match json.get_str("outcome") {
             Some("up_to_date") => {
                 let head = match json.opt_str("head") {
@@ -142,7 +158,9 @@ pub(crate) fn commit_fused(
                 let record = session
                     .read_tx(|tx| commit::commit(tx, cid))
                     .map_err(Fused::History)?
-                    .ok_or(Fused::History(HistoryError::Integrity("missing committed row")))?;
+                    .ok_or(Fused::History(HistoryError::Integrity(
+                        "missing committed row",
+                    )))?;
                 let _ = stack;
                 Ok(CommitOutcome::Committed {
                     record: Box::new(record),
@@ -158,7 +176,9 @@ pub(crate) fn commit_fused(
             (Some("conflict"), Some("missing_branch")) => {
                 Err(Fused::History(HistoryError::Missing(Missing::Branch)))
             }
-            _ => Err(Fused::History(http_error_from_json(status, json).into_history())),
+            _ => Err(Fused::History(
+                http_error_from_json(status, json).into_history(),
+            )),
         };
     }
 
@@ -167,20 +187,30 @@ pub(crate) fn commit_fused(
             Some("race") | Some("head_moved") => Err(Fused::Race),
             Some("stale_store") => Err(Fused::History(HistoryError::StaleStore)),
             Some("conflict") => match json.get_str("reason") {
-                Some("commit_context") => Err(Fused::History(HistoryError::Integrity("Commit context"))),
-                Some("expected_root_mismatch") => {
-                    Err(Fused::History(HistoryError::Integrity("expected root mismatch")))
+                Some("commit_context") => {
+                    Err(Fused::History(HistoryError::Integrity("Commit context")))
                 }
-                _ => Err(Fused::History(HistoryError::Conflict("cloudflare fused commit"))),
+                Some("expected_root_mismatch") => Err(Fused::History(HistoryError::Integrity(
+                    "expected root mismatch",
+                ))),
+                _ => Err(Fused::History(HistoryError::Conflict(
+                    "cloudflare fused commit",
+                ))),
             },
-            _ => Err(Fused::History(http_error_from_json(status, json).into_history())),
+            _ => Err(Fused::History(
+                http_error_from_json(status, json).into_history(),
+            )),
         };
     }
-    Err(Fused::History(http_error_from_json(status, json).into_history()))
+    Err(Fused::History(
+        http_error_from_json(status, json).into_history(),
+    ))
 }
 
-
-pub(crate) fn build_commit_meta_json(meta: &CommitMeta, time_ms: Option<i64>) -> Result<JsonValue, Fused> {
+pub(crate) fn build_commit_meta_json(
+    meta: &CommitMeta,
+    time_ms: Option<i64>,
+) -> Result<JsonValue, Fused> {
     let lww = facts::encode(&meta.lww, &meta.units).map_err(Fused::History)?;
     let mut pairs = vec![
         ("via", JsonValue::Int(i64::from(meta.via.code()))),

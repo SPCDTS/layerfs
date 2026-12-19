@@ -137,6 +137,7 @@ export function runFusedCommit(
   const requiredHead = optionalHexBytes(body.required_head, 33, "required_head");
   const force = body.force === true;
   const laneToken = typeof body.lane_token === "string" ? body.lane_token : null;
+  const releaseLane = body.release_lane === true;
   const clientCommitId = optionalHexBytes(body.commit_id, 33, "commit_id");
   const meta = parseAndCheckCommitMeta(body.meta);
   if (!meta.attempt) {
@@ -190,6 +191,19 @@ export function runFusedCommit(
       }
 
       enforcePublishLane(sql, laneToken, nowMs);
+
+      const releaseHeldLane = (): boolean => {
+        if (!releaseLane || !laneToken) {
+          return false;
+        }
+        const deleted = sql
+          .exec<{ owner_token: string }>(
+            "DELETE FROM publish_lane_lock WHERE id = 1 AND owner_token = ? RETURNING owner_token",
+            laneToken,
+          )
+          .toArray();
+        return deleted.length === 1;
+      };
 
       // Strict attempt uniqueness: NEVER replay committed!
       const dupAttempt = sql
@@ -359,16 +373,20 @@ export function runFusedCommit(
 
       const currentRoot = rootOfHead(actualHead);
       if (bytesEqual(candidateRoot, currentRoot)) {
+        const upToDateBody: Record<string, unknown> = {
+          outcome: "up_to_date",
+          head: actualHead ? bytesToHex(actualHead) : null,
+          root: bytesToHex(currentRoot),
+          head_seq: innerCf.head_seq,
+          incarnation: innerHist.catalog_incarnation,
+          change_entries: [],
+        };
+        if (releaseLane) {
+          upToDateBody.lane_released = releaseHeldLane();
+        }
         return {
           status: 200,
-          body: {
-            outcome: "up_to_date",
-            head: actualHead ? bytesToHex(actualHead) : null,
-            root: bytesToHex(currentRoot),
-            head_seq: innerCf.head_seq,
-            incarnation: innerHist.catalog_incarnation,
-            change_entries: [],
-          },
+          body: upToDateBody,
         };
       }
 
@@ -518,18 +536,22 @@ export function runFusedCommit(
         nowMs,
       );
 
+      const committedBody: Record<string, unknown> = {
+        outcome: "committed",
+        commit_id: bytesToHex(commitId),
+        history_serial: historySerial,
+        displaced_id: displaced ? bytesToHex(displaced) : null,
+        created_ms: createdMs,
+        head_seq: change.seq,
+        incarnation: innerHist.catalog_incarnation,
+        change_entries: [change],
+      };
+      if (releaseLane) {
+        committedBody.lane_released = releaseHeldLane();
+      }
       return {
         status: 200,
-        body: {
-          outcome: "committed",
-          commit_id: bytesToHex(commitId),
-          history_serial: historySerial,
-          displaced_id: displaced ? bytesToHex(displaced) : null,
-          created_ms: createdMs,
-          head_seq: change.seq,
-          incarnation: innerHist.catalog_incarnation,
-          change_entries: [change],
-        },
+        body: committedBody,
       };
     });
 

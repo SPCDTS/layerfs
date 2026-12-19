@@ -9,11 +9,10 @@ use crate::history::statement::transaction::Transaction as HistoryTx;
 use crate::history::Fused;
 use layerfs_content::ObjectId;
 use layerfs_history::error::{HistoryError, HistoryResult};
-use layerfs_history::identity::{
-    BranchId, CommitAttempt, CommitId, LayerId, LayerStackId,
-};
+use layerfs_history::identity::{BranchId, CommitAttempt, CommitId, LayerId, LayerStackId};
 use layerfs_history::records::{
-    AddLayerOutcome, AddLayerRequest, BindingHint, BranchMergeRequest, BranchSnapshot, CommitOutcome, CommitRecord, CommitRequest, ForkRequest, ForkSource, LayerStackRecord,
+    AddLayerOutcome, AddLayerRequest, BindingHint, BranchMergeRequest, BranchSnapshot,
+    CommitOutcome, CommitRecord, CommitRequest, ForkRequest, ForkSource, LayerStackRecord,
     MergeHead, MergeSide, PathRemovalKind, PathRemovalOutcome, PathRemovalRequest, Reservation,
     ReserveRequest, StackInitialization,
 };
@@ -24,6 +23,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static HOLDER_NONCE: AtomicU64 = AtomicU64::new(1);
+const LANE_PRERESERVE_MIN_PACKS: usize = 8;
+const LANE_PRERESERVE_MIN_ORDINALS: usize = 256;
+const LANE_PRERESERVE_PACKS: i64 = 32;
+const LANE_PRERESERVE_ORDINALS: i64 = 2048;
 
 /// Opened Cloudflare engine session backing [`crate::backend::Engine::Cloudflare`].
 #[derive(Debug)]
@@ -82,8 +85,7 @@ impl CloudflareSession {
         f: impl FnOnce(&HistoryTx<'_>) -> HistoryResult<T>,
     ) -> HistoryResult<T> {
         self.check_open()?;
-        let out = self
-            .storage
+        self.storage
             .catalog
             .with_read_tx(|tx| {
                 let stmts = CloudflareCatalogTx::new(tx, &self.storage);
@@ -93,8 +95,7 @@ impl CloudflareSession {
                     Err(err) => Ok(Err(err)),
                 }
             })
-            .map_err(|_| HistoryError::UnknownOutcome)?;
-        out
+            .map_err(|_| HistoryError::UnknownOutcome)?
     }
 
     pub(crate) fn current_lane_token(&self) -> Option<String> {
@@ -102,7 +103,17 @@ impl CloudflareSession {
             .lane_token
             .lock()
             .ok()
-            .and_then(|g| g.clone())
+            .and_then(|g| g.as_ref().map(|(t, _)| t.clone()))
+    }
+
+    pub(crate) fn mark_lane_released(&self, token: &str) {
+        if let Ok(mut guard) = self.storage.lane_token.lock() {
+            if guard.as_ref().is_some_and(|(t, _)| t == token) {
+                if let Some((_, released)) = guard.take() {
+                    released.store(true, Ordering::Release);
+                }
+            }
+        }
     }
 
     pub(crate) fn post_history_op(
@@ -159,9 +170,19 @@ impl CloudflareSession {
         let mut nonce = Vec::with_capacity(16);
         nonce.extend_from_slice(&seq.to_le_bytes());
         nonce.extend_from_slice(&now.to_le_bytes());
+        let need_reserve = self
+            .storage
+            .pre_reserved
+            .lock()
+            .map(|pre| {
+                pre.rem_packs < LANE_PRERESERVE_MIN_PACKS
+                    || pre.rem_ordinals < LANE_PRERESERVE_MIN_ORDINALS
+            })
+            .unwrap_or(false);
         let mut pairs = vec![
             ("holder_nonce", JsonValue::Str(hex_encode(&nonce))),
             ("ttl_ms", JsonValue::Int(30_000)),
+            ("catalog_incarnation", JsonValue::Int(self.incarnation)),
         ];
         if let Some((branch, head, base)) = probe {
             pairs.push((
@@ -179,24 +200,61 @@ impl CloudflareSession {
                 ]),
             ));
         }
+        if need_reserve {
+            pairs.push((
+                "reserve",
+                JsonValue::object([
+                    ("packs", JsonValue::Int(LANE_PRERESERVE_PACKS)),
+                    ("ordinals", JsonValue::Int(LANE_PRERESERVE_ORDINALS)),
+                ]),
+            ));
+        }
         let reply = self
             .storage
             .client
             .post_checked("/v1/lane/hold", &JsonValue::object(pairs))
             .map_err(DoError::into_history)?;
+        self.apply_reply_changes(&reply)?;
+        if let Some(res_obj) = reply.get("reserved") {
+            if let (Some(fp), Some(np), Some(fo), Some(no)) = (
+                res_obj.get_i64("first_pack_id"),
+                res_obj.get_u64("packs"),
+                res_obj.get_u64("first_ordinal"),
+                res_obj.get_u64("ordinals"),
+            ) {
+                if let (Ok(fo_u32), Ok(np_usize), Ok(no_usize)) =
+                    (u32::try_from(fo), usize::try_from(np), usize::try_from(no))
+                {
+                    if (np_usize > 0 || no_usize > 0)
+                        && u32::try_from(no_usize)
+                            .ok()
+                            .and_then(|c| fo_u32.checked_add(c))
+                            .is_some()
+                    {
+                        if let Ok(mut pre) = self.storage.pre_reserved.lock() {
+                            pre.next_pack_id = fp;
+                            pre.rem_packs = np_usize;
+                            pre.next_ordinal = fo_u32;
+                            pre.rem_ordinals = no_usize;
+                        }
+                    }
+                }
+            }
+        }
         let token = reply
             .get_str("owner_token")
             .ok_or(HistoryError::UnknownOutcome)?
             .to_owned();
         let unmoved = reply.get_bool("unmoved").unwrap_or(false);
+        let released = Arc::new(AtomicBool::new(false));
         if let Ok(mut guard) = self.storage.lane_token.lock() {
-            *guard = Some(token.clone());
+            *guard = Some((token.clone(), Arc::clone(&released)));
         }
         Ok((
             CloudflareLaneHold {
                 session: Arc::clone(self),
                 owner_token: token,
-                released: false,
+                released,
                 _thread: PhantomData,
             },
             unmoved,
@@ -204,45 +262,51 @@ impl CloudflareSession {
     }
 
     pub(crate) fn pass_lane(&self) -> HistoryResult<()> {
-        let token = {
+        let taken = {
             let Ok(mut guard) = self.storage.lane_token.lock() else {
                 return Ok(());
             };
             guard.take()
         };
-        if let Some(owner_token) = token {
-            let body = JsonValue::object([("owner_token", JsonValue::Str(owner_token))]);
-            let _ = self
-                .storage
-                .client
-                .post_checked("/v1/lane/pass", &body)
-                .map_err(DoError::into_history)?;
+        if let Some((owner_token, released)) = taken {
+            if !released.swap(true, Ordering::AcqRel) {
+                let body = JsonValue::object([("owner_token", JsonValue::Str(owner_token))]);
+                let _ = self
+                    .storage
+                    .client
+                    .post_checked("/v1/lane/pass", &body)
+                    .map_err(DoError::into_history)?;
+            }
         }
         Ok(())
     }
 }
 
-/// Held DO publication lane guard; releases via `POST /v1/lane/pass` on Drop.
+/// Held DO publication lane guard; releases via `POST /v1/lane/pass` on Drop
+/// unless already released atomically inside `POST /v1/commit/fused`.
 pub struct CloudflareLaneHold {
     session: Arc<CloudflareSession>,
     owner_token: String,
-    released: bool,
+    released: Arc<AtomicBool>,
     _thread: PhantomData<*const ()>,
 }
 
 impl Drop for CloudflareLaneHold {
     fn drop(&mut self) {
-        if self.released {
+        if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.released = true;
         if let Ok(mut guard) = self.session.storage.lane_token.lock() {
-            if guard.as_deref() == Some(self.owner_token.as_str()) {
+            if guard.as_ref().is_some_and(|(t, _)| t == &self.owner_token) {
                 *guard = None;
             }
         }
         let body = JsonValue::object([("owner_token", JsonValue::Str(self.owner_token.clone()))]);
-        let _ = self.session.storage.client.post_checked("/v1/lane/pass", &body);
+        let _ = self
+            .session
+            .storage
+            .client
+            .post_checked("/v1/lane/pass", &body);
     }
 }
 
@@ -380,15 +444,24 @@ pub(crate) fn initialize_layerstack(
     session: &Arc<CloudflareSession>,
     request: &StackInitialization,
 ) -> HistoryResult<LayerStackRecord> {
-    let logical = i64::try_from(request.logical)
-        .map_err(|_| HistoryError::Capacity("LayerStack logical"))?;
+    let logical =
+        i64::try_from(request.logical).map_err(|_| HistoryError::Capacity("LayerStack logical"))?;
     session.post_history_op(
         "initialize_layerstack",
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
             ("name", JsonValue::Str(request.name.as_str().to_owned())),
-            ("scope", JsonValue::Str(hex_encode(request.scope.as_bytes()))),
-            ("profile", JsonValue::Str(hex_encode(request.profile.as_bytes()))),
+            (
+                "scope",
+                JsonValue::Str(hex_encode(request.scope.as_bytes())),
+            ),
+            (
+                "profile",
+                JsonValue::Str(hex_encode(request.profile.as_bytes())),
+            ),
             (
                 "genesis_root",
                 JsonValue::Str(hex_encode(request.genesis_root.as_bytes())),
@@ -419,8 +492,14 @@ pub(crate) fn fork(
     session.post_history_op(
         "fork",
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
+            (
+                "branch",
+                JsonValue::Str(hex_encode(request.branch.as_slice())),
+            ),
             ("name", JsonValue::Str(request.name.as_str().to_owned())),
             ("source", source),
         ],
@@ -467,7 +546,10 @@ pub(crate) fn commit_branch(
     let result = session.post_history_op(
         "commit_branch",
         vec![
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+            (
+                "branch",
+                JsonValue::Str(hex_encode(request.branch.as_slice())),
+            ),
             (
                 "expected_head",
                 match request.expected_head {
@@ -516,15 +598,13 @@ pub(crate) fn commit_branch(
     match result.get_str("outcome") {
         Some("up_to_date") => {
             let head = match result.opt_str("head") {
-                Some(Some(h)) => Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?),
+                Some(Some(h)) => {
+                    Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?)
+                }
                 _ => None,
             };
-            let root = parse_object_id(
-                result
-                    .get_str("root")
-                    .ok_or(HistoryError::UnknownOutcome)?,
-            )
-            .map_err(|_| HistoryError::UnknownOutcome)?;
+            let root = parse_object_id(result.get_str("root").ok_or(HistoryError::UnknownOutcome)?)
+                .map_err(|_| HistoryError::UnknownOutcome)?;
             Ok(CommitOutcome::UpToDate { head, root })
         }
         Some("committed") => {
@@ -534,7 +614,9 @@ pub(crate) fn commit_branch(
                 .ok_or(HistoryError::UnknownOutcome)?;
             let cid = parse_commit_id(cid_hex).map_err(|_| HistoryError::UnknownOutcome)?;
             let displaced = match result.opt_str("displaced") {
-                Some(Some(h)) => Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?),
+                Some(Some(h)) => {
+                    Some(parse_commit_id(h).map_err(|_| HistoryError::UnknownOutcome)?)
+                }
                 _ => None,
             };
             let record = session
@@ -560,9 +642,18 @@ pub(crate) fn add_layer(
         "add_layer"
     };
     let mut fields = vec![
-        ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-        ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
-        ("commit", JsonValue::Str(hex_encode(request.commit.as_slice()))),
+        (
+            "stack",
+            JsonValue::Str(hex_encode(request.stack.as_slice())),
+        ),
+        (
+            "branch",
+            JsonValue::Str(hex_encode(request.branch.as_slice())),
+        ),
+        (
+            "commit",
+            JsonValue::Str(hex_encode(request.commit.as_slice())),
+        ),
         (
             "expected_stack_head",
             JsonValue::Str(hex_encode(request.expected_stack_head.as_slice())),
@@ -573,10 +664,7 @@ pub(crate) fn add_layer(
         ),
     ];
     if let Some(root) = prepared_root {
-        fields.push((
-            "prepared_root",
-            JsonValue::Str(hex_encode(root.as_bytes())),
-        ));
+        fields.push(("prepared_root", JsonValue::Str(hex_encode(root.as_bytes()))));
     }
     let result = session.post_history_op(op, fields)?;
     match result.get_str("outcome") {
@@ -589,11 +677,7 @@ pub(crate) fn add_layer(
             Ok(AddLayerOutcome::UpToDate { layer: lid })
         }
         Some("no_changes") => {
-            let lid = parse_layer_id(
-                result
-                    .get_str("head")
-                    .ok_or(HistoryError::UnknownOutcome)?,
-            )?;
+            let lid = parse_layer_id(result.get_str("head").ok_or(HistoryError::UnknownOutcome)?)?;
             Ok(AddLayerOutcome::NoChanges { head: lid })
         }
         Some("added") => {
@@ -666,8 +750,14 @@ pub(crate) fn merge_branch(
     session.post_history_op(
         op,
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
-            ("branch", JsonValue::Str(hex_encode(request.branch.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
+            (
+                "branch",
+                JsonValue::Str(hex_encode(request.branch.as_slice())),
+            ),
             ("name", JsonValue::Str(request.name.as_str().to_owned())),
             ("sides", JsonValue::Array(sides)),
             ("head", head),
@@ -697,24 +787,23 @@ pub(crate) fn reserve_inodes(
     session: &Arc<CloudflareSession>,
     request: &ReserveRequest,
 ) -> HistoryResult<Reservation> {
-    let count = i64::try_from(request.count)
-        .map_err(|_| HistoryError::Capacity("inode reservation"))?;
+    let count =
+        i64::try_from(request.count).map_err(|_| HistoryError::Capacity("inode reservation"))?;
     let result = session.post_history_op(
         "reserve_inodes",
         vec![
-            ("scope", JsonValue::Str(hex_encode(request.scope.as_bytes()))),
+            (
+                "scope",
+                JsonValue::Str(hex_encode(request.scope.as_bytes())),
+            ),
             ("count", JsonValue::Int(count)),
         ],
     )?;
     let r = result
         .get("reservation")
         .ok_or(HistoryError::UnknownOutcome)?;
-    let start = r
-        .get_u64("start")
-        .ok_or(HistoryError::UnknownOutcome)?;
-    let got_count = r
-        .get_u64("count")
-        .ok_or(HistoryError::UnknownOutcome)?;
+    let start = r.get_u64("start").ok_or(HistoryError::UnknownOutcome)?;
+    let got_count = r.get_u64("count").ok_or(HistoryError::UnknownOutcome)?;
     Ok(Reservation {
         scope: request.scope,
         start,
@@ -729,8 +818,8 @@ pub(crate) fn mark_path_removed(
     frontier_serial: u64,
     removed_ms: i64,
 ) -> HistoryResult<()> {
-    let frontier = i64::try_from(frontier_serial)
-        .map_err(|_| HistoryError::Capacity("path frontier"))?;
+    let frontier =
+        i64::try_from(frontier_serial).map_err(|_| HistoryError::Capacity("path frontier"))?;
     session.post_history_op(
         "mark_path_removed",
         vec![
@@ -750,7 +839,10 @@ pub(crate) fn remove_path(
     let result = session.post_history_op(
         "remove_path",
         vec![
-            ("stack", JsonValue::Str(hex_encode(request.stack.as_slice()))),
+            (
+                "stack",
+                JsonValue::Str(hex_encode(request.stack.as_slice())),
+            ),
             ("path_b64", JsonValue::Str(b64_encode(&request.path))),
             ("removed_ms", JsonValue::Int(request.removed_ms)),
         ],
@@ -800,4 +892,3 @@ pub(crate) fn decode_path_removal_outcome(
         removed_ms,
     })
 }
-

@@ -469,15 +469,30 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         const body = asRecord(await readJsonBody(request), "snapshot");
         const compact = body.compact === true;
         await this.waitForSnapshotGate();
-        let releaseGate!: () => void;
-        this.snapshotMutationGate = new Promise<void>((resolve) => {
-          releaseGate = resolve;
+        let unlockGate!: () => void;
+        const gatePromise = new Promise<void>((resolve) => {
+          unlockGate = resolve;
         });
+        this.snapshotMutationGate = gatePromise;
+        let released = false;
+        const releaseGate = (): void => {
+          if (!released) {
+            released = true;
+            if (this.snapshotMutationGate === gatePromise) {
+              this.snapshotMutationGate = null;
+            }
+            unlockGate();
+          }
+        };
         try {
-          const snap = await createSnapshot(this.ctx, this.env.PACKS_BUCKET, compact);
+          const snap = await createSnapshot(
+            this.ctx,
+            this.env.PACKS_BUCKET,
+            compact,
+            releaseGate,
+          );
           return jsonResponse(200, snap, snap.head_seq, snap.incarnation);
         } finally {
-          this.snapshotMutationGate = null;
           releaseGate();
         }
       }
@@ -493,15 +508,27 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
           this.ctx.storage.sql,
           this.env.PACKS_BUCKET,
           seqParam,
+          request,
         );
+        const headers: Record<string, string> = {
+          "Content-Type": "application/x-ndjson",
+          "X-Layerfs-Seq": String(res.headSeq),
+          "X-Layerfs-Incarnation": String(res.incarnation),
+          "X-Layerfs-Snapshot-Seq": String(res.snapshotSeq),
+          "X-Layerfs-Snapshot-Compressed-Bytes": String(res.compressedBytes),
+        };
+        if (res.compressed) {
+          headers["Content-Encoding"] = "gzip";
+          headers["Content-Length"] = String(res.compressedBytes);
+          return new Response(res.stream, {
+            status: 200,
+            encodeBody: "manual",
+            headers,
+          } as ResponseInit);
+        }
         return new Response(res.stream, {
           status: 200,
-          headers: {
-            "Content-Type": "application/x-ndjson",
-            "X-Layerfs-Seq": String(res.headSeq),
-            "X-Layerfs-Incarnation": String(res.incarnation),
-            "X-Layerfs-Snapshot-Seq": String(res.snapshotSeq),
-          },
+          headers,
         });
       }
 
