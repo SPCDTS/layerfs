@@ -291,8 +291,7 @@ fn dispatch_do(
             let cid = layerfs_history::identity::CatalogId::derive(&b_bytes).unwrap();
             st.catalog_id_hex = hex_enc(&cid.to_bytes());
             st.r2_prefix = json_str(body_str, "r2_prefix").unwrap_or_default();
-            st.trace_salt_hex =
-                json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
+            st.trace_salt_hex = json_str(body_str, "trace_salt").unwrap_or_else(|| "00".repeat(32));
             let resp = format!(
                 r#"{{"ok":true,"catalog_id":"{}","incarnation":{},"head_seq":0}}"#,
                 st.catalog_id_hex, st.incarnation
@@ -341,7 +340,9 @@ fn dispatch_do(
                 .iter()
                 .filter(|(seq, _, _)| *seq > after)
                 .map(|(seq, kind, payload)| {
-                    format!(r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#)
+                    format!(
+                        r#"{{"seq":{seq},"kind":"{kind}","payload":{payload},"created_ms":100}}"#
+                    )
                 })
                 .collect();
             let resp = format!(
@@ -352,7 +353,12 @@ fn dispatch_do(
             );
             (200, "application/json", Vec::new(), resp.into_bytes())
         }
-        "/v1/lease/heartbeat" => (200, "application/json", Vec::new(), br#"{"ok":true}"#.to_vec()),
+        "/v1/lease/heartbeat" => (
+            200,
+            "application/json",
+            Vec::new(),
+            br#"{"ok":true}"#.to_vec(),
+        ),
         "/v1/lease/release" => (
             200,
             "application/json",
@@ -425,7 +431,12 @@ fn json_int(src: &str, key: &str) -> Option<i64> {
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 fn hex_dec(hex: &str) -> Vec<u8> {
@@ -792,13 +803,27 @@ fn perf_cold_r2_singleton_and_multi_range_reads() {
         let GroupReadAnswer::Ranges(slices) = ans.unwrap() else {
             panic!("expected Ranges");
         };
-        assert_eq!(slices[0].as_slice(), &body[ranges[0].offset..ranges[0].offset + ranges[0].length]);
-        assert_eq!(slices[1].as_slice(), &body[ranges[3].offset..ranges[3].offset + ranges[3].length]);
+        assert_eq!(
+            slices[0].as_slice(),
+            &body[ranges[0].offset..ranges[0].offset + ranges[0].length]
+        );
+        assert_eq!(
+            slices[1].as_slice(),
+            &body[ranges[3].offset..ranges[3].offset + ranges[3].length]
+        );
     }
 
-    assert_eq!(g1 - g0, 1, "singleton > PACK_LIMIT must take 1 R2 GET using cached directory");
+    assert_eq!(
+        g1 - g0,
+        1,
+        "singleton > PACK_LIMIT must take 1 R2 GET using cached directory"
+    );
     assert_eq!(rg1 - rg0, 1, "singleton > PACK_LIMIT must take 1 range GET");
-    assert_eq!(g2 - g1, 0, "rewarm read of singleton > PACK_LIMIT must hit PackCache");
+    assert_eq!(
+        g2 - g1,
+        0,
+        "rewarm read of singleton > PACK_LIMIT must hit PackCache"
+    );
     eprintln!(
         "[perf cold 15ms RTT] singleton_gets={} (range_gets={}) singleton_ms={singleton_ms:?} singleton_rewarm_gets={} multi_range_gets={} multi_range_ms={multi_ms:?} 16pack_group_gets={} 16pack_group_ms={grp_ms:?}",
         g1 - g0,
@@ -932,7 +957,12 @@ fn perf_s3_client_32_way_keepalive_wave() {
     let a1 = srv.state.lock().unwrap().r2_accepts;
     run_wave();
     let a2 = srv.state.lock().unwrap().r2_accepts;
-    assert!(DEFAULT_MAX_KEPT >= 32, "DEFAULT_MAX_KEPT must cover MAX_PARALLEL_R2 (32)");
+    const {
+        assert!(
+            DEFAULT_MAX_KEPT >= 32,
+            "DEFAULT_MAX_KEPT must cover MAX_PARALLEL_R2 (32)"
+        );
+    }
     assert_eq!(
         a2 - a1,
         0,
@@ -943,4 +973,431 @@ fn perf_s3_client_32_way_keepalive_wave() {
         a1 - a0,
         a2 - a1
     );
+}
+
+#[test]
+fn perf_large_singleton_repeated_range_reads_hit_pack_cache() {
+    let srv = PerfServers::start();
+    let dir_pub = TempDir::new("large-range-pub");
+    let sel_pub = make_selection(&srv, dir_pub.path(), 0);
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"perf-large-range-binding".to_vec(),
+        cursor_key: [0x44; 32],
+    };
+    let handles_pub = CloudflareHandles::create(&sel_pub, StoragePolicy::default(), &cfg).unwrap();
+
+    let resv = handles_pub
+        .storage
+        .reserve(Reserve {
+            packs: 2,
+            ordinals: 0,
+        })
+        .unwrap();
+
+    // 384 KiB Singleton (> PACK_LIMIT = 256 KiB, <= WHOLE_CACHE_PACK_LIMIT = 4 MiB)
+    let (pack_384k, _, body_384k) = build_multi_group_pack(
+        resv.first_pack_id,
+        PackDomain::Payload,
+        PackLane::Singleton,
+        1,
+        384 * 1024,
+        0x71,
+    );
+    let info_384k = pack_384k.info();
+    assert!(info_384k.length > layerfs_storage::policy::PACK_LIMIT);
+
+    // 5 MiB Singleton (> WHOLE_CACHE_PACK_LIMIT = 4 MiB)
+    let (pack_5m, _, body_5m) = build_multi_group_pack(
+        resv.first_pack_id + 1,
+        PackDomain::Payload,
+        PackLane::Singleton,
+        1,
+        5 * 1024 * 1024,
+        0x83,
+    );
+    let info_5m = pack_5m.info();
+    assert!(info_5m.length > 4 * 1024 * 1024);
+
+    handles_pub
+        .storage
+        .publish(&Publication {
+            packs: vec![pack_384k, pack_5m],
+            ..Publication::default()
+        })
+        .unwrap();
+    handles_pub.close();
+
+    let r_a = PackRange {
+        offset: 32 * 1024,
+        length: 32 * 1024,
+    };
+    let r_b = PackRange {
+        offset: 256 * 1024,
+        length: 32 * 1024,
+    };
+    let r_c = PackRange {
+        offset: 128 * 1024,
+        length: 32 * 1024,
+    };
+
+    // 1. Cold read_scoped_pack with disjoint Ranges on 384 KiB Singleton promotes whole pack to PackCache.
+    let dir_scoped = TempDir::new("large-range-scoped");
+    let sel_scoped = make_selection(&srv, dir_scoped.path(), 0);
+    let handles_s =
+        CloudflareHandles::open_read_only(&sel_scoped, &cfg.binding_key, cfg.cursor_key).unwrap();
+
+    let g0 = srv.state.lock().unwrap().r2_gets;
+    let mut plan = SelectRangesPlan(Some(vec![r_a, r_b]));
+    let res = handles_s
+        .storage
+        .read_scoped_pack(resv.first_pack_id, &mut plan)
+        .unwrap();
+    let AcquiredPackRead::Units(units) = res else {
+        panic!("expected Units");
+    };
+    let parts = units.into_parts().2;
+    assert_eq!(
+        parts[0].1.as_slice(),
+        &body_384k[r_a.offset..r_a.offset + r_a.length]
+    );
+    assert_eq!(
+        parts[1].1.as_slice(),
+        &body_384k[r_b.offset..r_b.offset + r_b.length]
+    );
+    let g1 = srv.state.lock().unwrap().r2_gets;
+    assert_eq!(
+        g1 - g0,
+        1,
+        "cold range read on 384 KiB singleton must take 1 whole R2 GET"
+    );
+
+    // 5 repeated range reads (including unseen range r_c) via read_scoped_pack + read_groups_classified: 0 R2 GETs.
+    for _ in 0..5 {
+        let mut p_rep = SelectRangesPlan(Some(vec![r_a, r_c, r_b]));
+        let rep = handles_s
+            .storage
+            .read_scoped_pack(resv.first_pack_id, &mut p_rep)
+            .unwrap();
+        let AcquiredPackRead::Units(u_rep) = rep else {
+            panic!("expected Units");
+        };
+        let rep_parts = u_rep.into_parts().2;
+        assert_eq!(
+            rep_parts[1].1.as_slice(),
+            &body_384k[r_c.offset..r_c.offset + r_c.length]
+        );
+
+        let mut grp_ans = Vec::new();
+        handles_s
+            .storage
+            .read_groups_classified(
+                &[GroupRead {
+                    pack: info_384k,
+                    ranges: vec![r_a, r_b],
+                }],
+                &mut grp_ans,
+            )
+            .unwrap();
+        let GroupReadAnswer::Ranges(slices) = grp_ans.pop().unwrap().unwrap() else {
+            panic!("expected Ranges");
+        };
+        assert_eq!(
+            slices[0].as_slice(),
+            &body_384k[r_a.offset..r_a.offset + r_a.length]
+        );
+        assert_eq!(
+            slices[1].as_slice(),
+            &body_384k[r_b.offset..r_b.offset + r_b.length]
+        );
+    }
+    assert_eq!(
+        srv.state.lock().unwrap().r2_gets - g1,
+        0,
+        "repeated range reads on 384 KiB singleton must hit PackCache with 0 R2 GETs"
+    );
+    handles_s.close();
+
+    // Reopened handle on same cache_dir still hits persisted on-disk PackCache with 0 R2 GETs.
+    let handles_reopen =
+        CloudflareHandles::open_read_only(&sel_scoped, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let g_re0 = srv.state.lock().unwrap().r2_gets;
+    let mut grp_re = Vec::new();
+    handles_reopen
+        .storage
+        .read_groups_classified(
+            &[GroupRead {
+                pack: info_384k,
+                ranges: vec![r_c],
+            }],
+            &mut grp_re,
+        )
+        .unwrap();
+    assert_eq!(srv.state.lock().unwrap().r2_gets - g_re0, 0);
+    handles_reopen.close();
+
+    // 2. Cold read_groups_classified on 384 KiB Singleton + 5 MiB (> 4 MiB) Singleton.
+    let dir_grp = TempDir::new("large-range-groups");
+    let sel_grp = make_selection(&srv, dir_grp.path(), 0);
+    let handles_g =
+        CloudflareHandles::open_read_only(&sel_grp, &cfg.binding_key, cfg.cursor_key).unwrap();
+
+    let r_5m_a = PackRange {
+        offset: 64 * 1024,
+        length: 32 * 1024,
+    };
+    let r_5m_b = PackRange {
+        offset: 3 * 1024 * 1024,
+        length: 32 * 1024,
+    };
+
+    let g_cold0 = srv.state.lock().unwrap().r2_gets;
+    let mut cold_ans = Vec::new();
+    handles_g
+        .storage
+        .read_groups_classified(
+            &[
+                GroupRead {
+                    pack: info_384k,
+                    ranges: vec![r_a, r_b],
+                },
+                GroupRead {
+                    pack: info_5m,
+                    ranges: vec![r_5m_a, r_5m_b],
+                },
+            ],
+            &mut cold_ans,
+        )
+        .unwrap();
+    assert_eq!(cold_ans.len(), 2);
+    let g_cold1 = srv.state.lock().unwrap().r2_gets;
+    assert_eq!(
+        g_cold1 - g_cold0,
+        3,
+        "cold group read: 1 whole GET for 384 KiB + 2 range GETs for 5 MiB"
+    );
+
+    // Repeated reads on BOTH 384 KiB (disk PackCache) and 5 MiB (in-memory span cache) take 0 R2 GETs.
+    for _ in 0..5 {
+        let mut warm_ans = Vec::new();
+        handles_g
+            .storage
+            .read_groups_classified(
+                &[
+                    GroupRead {
+                        pack: info_384k,
+                        ranges: vec![r_a, r_b],
+                    },
+                    GroupRead {
+                        pack: info_5m,
+                        ranges: vec![r_5m_a, r_5m_b],
+                    },
+                ],
+                &mut warm_ans,
+            )
+            .unwrap();
+        let GroupReadAnswer::Ranges(s5) = warm_ans.pop().unwrap().unwrap() else {
+            panic!("expected Ranges");
+        };
+        assert_eq!(
+            s5[0].as_slice(),
+            &body_5m[r_5m_a.offset..r_5m_a.offset + r_5m_a.length]
+        );
+        assert_eq!(
+            s5[1].as_slice(),
+            &body_5m[r_5m_b.offset..r_5m_b.offset + r_5m_b.length]
+        );
+
+        let mut p5 = SelectRangesPlan(Some(vec![r_5m_a, r_5m_b]));
+        let acq5 = handles_g
+            .storage
+            .read_scoped_pack(resv.first_pack_id + 1, &mut p5)
+            .unwrap();
+        let AcquiredPackRead::Units(u5) = acq5 else {
+            panic!("expected Units");
+        };
+        let u5_parts = u5.into_parts().2;
+        assert_eq!(
+            u5_parts[0].1.as_slice(),
+            &body_5m[r_5m_a.offset..r_5m_a.offset + r_5m_a.length]
+        );
+    }
+    assert_eq!(
+        srv.state.lock().unwrap().r2_gets - g_cold1,
+        0,
+        "repeated range reads on both 384 KiB and 5 MiB singletons must hit PackCache with 0 R2 GETs"
+    );
+    handles_g.close();
+}
+
+#[test]
+fn perf_concurrent_local_catalog_8way_readers() {
+    let srv = PerfServers::start();
+    let dir = TempDir::new("concurrent-catalog");
+    let sel = make_selection(&srv, dir.path(), 0);
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"perf-concurrent-cat-binding".to_vec(),
+        cursor_key: [0x55; 32],
+    };
+    let handles =
+        Arc::new(CloudflareHandles::create(&sel, StoragePolicy::default(), &cfg).unwrap());
+
+    let num_packs = 20usize;
+    let groups_per_pack = 8usize;
+    let total_objs = num_packs * groups_per_pack;
+    let resv = handles
+        .storage
+        .reserve(Reserve {
+            packs: num_packs,
+            ordinals: 16,
+        })
+        .unwrap();
+
+    let mut packs = Vec::with_capacity(num_packs);
+    let mut objects = Vec::with_capacity(total_objs);
+    let mut all_oids = Vec::with_capacity(total_objs);
+    for p_idx in 0..num_packs {
+        let pid = resv.first_pack_id + p_idx as i64;
+        let (pack, _, _) = build_multi_group_pack(
+            pid,
+            PackDomain::Metadata,
+            PackLane::Ordinary,
+            groups_per_pack,
+            2048,
+            (p_idx + 1) as u8,
+        );
+        for g in 0..groups_per_pack {
+            let oid = ObjectId::for_bytes(format!("conc-obj-{p_idx}-{g}").as_bytes());
+            let base = if g > 0 {
+                Some(all_oids[all_oids.len() - 1])
+            } else {
+                None
+            };
+            all_oids.push(oid);
+            objects.push(ObjectLocation {
+                object_id: oid,
+                role: ObjectRole::InodeLeaf,
+                canonical_length: 2048,
+                pack_id: pid,
+                group_number: g,
+                record_number: 0,
+                base,
+            });
+        }
+        packs.push(pack);
+    }
+
+    handles
+        .storage
+        .publish(&Publication {
+            packs,
+            objects,
+            ..Publication::default()
+        })
+        .unwrap();
+
+    let (do0, r20) = {
+        let st = srv.state.lock().unwrap();
+        (st.do_requests, st.r2_gets)
+    };
+    let barrier = Arc::new(Barrier::new(8));
+    let t0 = Instant::now();
+    std::thread::scope(|s| {
+        for tid in 0..8usize {
+            let h = Arc::clone(&handles);
+            let bar = Arc::clone(&barrier);
+            let oids = &all_oids;
+            s.spawn(move || {
+                bar.wait();
+                let mut rows = Vec::new();
+                let mut chains = layerfs_storage::location::LocatedChains::default();
+                for iter in 0..25usize {
+                    let single = &oids[(tid * 17 + iter) % oids.len()..][..1];
+                    h.storage.locate(single, &mut rows).unwrap();
+                    assert_eq!(rows.len(), 1);
+
+                    let batch7 = &oids[(tid * 11 + iter) % (oids.len() - 7)..][..7];
+                    h.storage.locate(batch7, &mut rows).unwrap();
+                    assert_eq!(rows.len(), 7);
+
+                    let batch37 = &oids[(tid * 5 + iter) % (oids.len() - 37)..][..37];
+                    h.storage
+                        .locate_chains(batch37, &mut rows, &mut chains)
+                        .unwrap();
+                    assert_eq!(rows.len(), 37);
+                }
+            });
+        }
+    });
+    let elapsed = t0.elapsed();
+    let (do1, r21) = {
+        let st = srv.state.lock().unwrap();
+        (st.do_requests, st.r2_gets)
+    };
+    assert_eq!(do1 - do0, 0);
+    assert_eq!(r21 - r20, 0);
+    eprintln!("[perf 8-way concurrent LocalCatalog 600 tx] elapsed={elapsed:?}");
+    handles.close();
+}
+
+#[test]
+fn perf_s3_client_global_pool_reuses_across_client_drops() {
+    let srv1 = PerfServers::start();
+    let srv2 = PerfServers::start();
+    let make_cfg = |endpoint: &str| S3Config {
+        endpoint: endpoint.to_owned(),
+        bucket: "layerfs-packs".to_owned(),
+        prefix: String::new(),
+        region: "auto".to_owned(),
+        credentials: Credentials {
+            access_key: "ak".to_owned(),
+            secret_key: "sk".to_owned(),
+        },
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        part_size: 16 * 1024 * 1024,
+        limits: Limits {
+            max_file: 16 * 1024 * 1024 * 1024,
+            max_request: 16 * 1024 * 1024,
+            piece_size: 16 * 1024 * 1024,
+        },
+        allow_endpoint_path: true,
+        max_kept: DEFAULT_MAX_KEPT,
+        allow_tls: false,
+    };
+
+    {
+        let c1 = S3Client::new(make_cfg(&srv1.r2_endpoint)).unwrap();
+        c1.put_bytes("global-warm", b"warm-across-drops").unwrap();
+        assert_eq!(
+            c1.get_bytes("global-warm", None).unwrap(),
+            b"warm-across-drops"
+        );
+    }
+    let accepts_after_c1 = srv1.state.lock().unwrap().r2_accepts;
+    assert_eq!(accepts_after_c1, 1);
+
+    // 4 consecutive S3Client lifecycles against srv1 must reuse the warm socket from GLOBAL_KEPT.
+    for _ in 0..4 {
+        let client = S3Client::new(make_cfg(&srv1.r2_endpoint)).unwrap();
+        assert_eq!(
+            client.get_bytes("global-warm", None).unwrap(),
+            b"warm-across-drops"
+        );
+    }
+    assert_eq!(
+        srv1.state.lock().unwrap().r2_accepts,
+        accepts_after_c1,
+        "sequential S3Client instances must reuse GLOBAL_KEPT socket with 0 new accepts"
+    );
+
+    // Endpoint isolation: srv2 on a distinct port opens its own socket without stealing srv1's.
+    {
+        let c_other = S3Client::new(make_cfg(&srv2.r2_endpoint)).unwrap();
+        c_other.put_bytes("other", b"srv2").unwrap();
+        assert_eq!(c_other.get_bytes("other", None).unwrap(), b"srv2");
+    }
+    assert_eq!(srv2.state.lock().unwrap().r2_accepts, 1);
+    assert_eq!(srv1.state.lock().unwrap().r2_accepts, accepts_after_c1);
 }

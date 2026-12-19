@@ -31,7 +31,14 @@ impl S3Client {
     /// Checks `config`; sends nothing.
     pub fn new(config: S3Config) -> Result<Self, RemoteError> {
         config.validate()?;
-        let kept = Kept::new(config.max_kept);
+        let endpoint = config.parse_endpoint()?;
+        let kept = Kept::for_endpoint(
+            config.max_kept,
+            config.io_timeout,
+            endpoint.host,
+            endpoint.port,
+            endpoint.tls,
+        );
         Ok(Self {
             config,
             kept,

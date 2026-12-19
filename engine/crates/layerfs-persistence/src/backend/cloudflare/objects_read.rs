@@ -1,12 +1,15 @@
 //! Parallel R2 pack/range read execution and `read_scoped_pack` helpers for [`CloudflareStorage`].
 use super::{CloudflareStorage, MAX_PARALLEL_R2, SPAN_FILL};
 use layerfs_storage::location::PackInfo;
-use layerfs_storage::policy::PACK_LIMIT;
+use layerfs_storage::policy::{DEPENDENCY_PACK_CACHE_BYTES, PACK_LIMIT, READ_OBJECT_LIMIT};
 use layerfs_storage::port::{
     AcquiredPackRead, GroupRead, GroupReadAnswer, PackRange, PackReadChoice, PackReadPlan,
     PersistedPack, PersistenceError,
 };
 use std::cell::RefCell;
+
+const WHOLE_CACHE_PACK_LIMIT: usize = 4 * 1024 * 1024;
+const SCOPED_SCAN_SLACK_BYTES: usize = 64 * 1024;
 
 pub(super) fn read_scoped_pack_impl(
     storage: &CloudflareStorage,
@@ -39,7 +42,9 @@ pub(super) fn read_scoped_pack_impl(
         let pack = storage.fetch_whole_pack(info)?;
         let whole = pack.body();
         return AcquiredPackRead::acquire(info, plan, &mut |offset: usize, dst: &mut [u8]| {
-            let end = offset.checked_add(dst.len()).ok_or(PersistenceError::Malformed)?;
+            let end = offset
+                .checked_add(dst.len())
+                .ok_or(PersistenceError::Malformed)?;
             let slice = whole.get(offset..end).ok_or(PersistenceError::Malformed)?;
             dst.copy_from_slice(slice);
             Ok(())
@@ -79,9 +84,7 @@ pub(super) fn read_scoped_pack_impl(
         },
     )?;
     if let AcquiredPackRead::Whole(ref pack) = acquired {
-        storage
-            .cache
-            .put_pack(info.key.as_bytes(), pack.body());
+        storage.cache.put_pack(info.key.as_bytes(), pack.body());
     }
     Ok(acquired)
 }
@@ -100,16 +103,55 @@ impl PackReadPlan for PreloadPlan<'_> {
     ) -> Result<PackReadChoice, PersistenceError> {
         let choice = self.inner.select(info, prefix)?;
         if let PackReadChoice::Ranges(ref ranges) = choice {
-            if ranges.len() > 1 {
-                if let Ok(spans) = coalesce_ranges(ranges, info.length, SPAN_FILL) {
-                    if let Ok(fetched) = fetch_pack_spans_parallel(self.storage, info, &spans) {
-                        *self.preloaded.borrow_mut() = fetched;
+            if scoped_ranges_valid(info, prefix.len(), ranges) {
+                if info.length <= WHOLE_CACHE_PACK_LIMIT {
+                    let pack = self.storage.fetch_whole_pack(info)?;
+                    *self.preloaded.borrow_mut() = vec![(0, pack.into_parts().1)];
+                } else {
+                    let spans = coalesce_ranges(ranges, info.length, SPAN_FILL)?;
+                    let fetched = fetch_pack_spans_parallel(self.storage, info, &spans)?;
+                    for (start, bytes) in &fetched {
+                        self.storage.cache.put_span(
+                            info.key.as_bytes(),
+                            info.length,
+                            *start,
+                            bytes,
+                        );
                     }
+                    *self.preloaded.borrow_mut() = fetched;
                 }
             }
         }
         Ok(choice)
     }
+}
+
+fn scoped_ranges_valid(info: PackInfo, prefix: usize, ranges: &[PackRange]) -> bool {
+    if ranges.is_empty() || ranges.len() > READ_OBJECT_LIMIT || prefix > info.length {
+        return false;
+    }
+    let mut end = 0usize;
+    let Some(mut bytes) = prefix.checked_add(SCOPED_SCAN_SLACK_BYTES.min(info.length - prefix))
+    else {
+        return false;
+    };
+    for range in ranges {
+        if range.length == 0 || range.offset < end {
+            return false;
+        }
+        let Some(next_end) = range.offset.checked_add(range.length) else {
+            return false;
+        };
+        if next_end > info.length {
+            return false;
+        }
+        let Some(next_bytes) = bytes.checked_add(range.length) else {
+            return false;
+        };
+        end = next_end;
+        bytes = next_bytes;
+    }
+    bytes <= DEPENDENCY_PACK_CACHE_BYTES
 }
 
 fn fetch_pack_spans_parallel(
@@ -206,10 +248,12 @@ enum JobOutput {
     Span(usize, usize, Result<Vec<u8>, PersistenceError>),
 }
 
+type GroupReadResults = Vec<(usize, Result<GroupReadAnswer, PersistenceError>)>;
+
 pub(super) fn fetch_group_reads_parallel(
     storage: &CloudflareStorage,
     tasks: &[(usize, GroupRead)],
-) -> Result<Vec<(usize, Result<GroupReadAnswer, PersistenceError>)>, PersistenceError> {
+) -> Result<GroupReadResults, PersistenceError> {
     let mut task_answers: Vec<Option<Result<GroupReadAnswer, PersistenceError>>> =
         (0..tasks.len()).map(|_| None).collect();
     let mut task_spans: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); tasks.len()];
@@ -233,9 +277,8 @@ pub(super) fn fetch_group_reads_parallel(
         };
         let span_bytes: usize = spans.iter().map(|(s, e)| e - s).sum();
         let whole_efficient = (spans.len() == 1 && spans[0] == (0, read.pack.length))
-            || (read.pack.length <= PACK_LIMIT
-                && spans.len() > 2
-                && span_bytes >= read.pack.length / 2);
+            || read.pack.length <= WHOLE_CACHE_PACK_LIMIT
+            || (spans.len() > 2 && span_bytes >= read.pack.length / 2);
         if whole_efficient {
             jobs.push(FetchJob::WholeForRanges {
                 task_pos,
@@ -280,16 +323,18 @@ pub(super) fn fetch_group_reads_parallel(
     for out in job_outputs {
         match out {
             JobOutput::Whole(task_pos, res) => {
-                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
-                    &res
+                if let Err(
+                    err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain),
+                ) = &res
                 {
                     return Err(err.clone());
                 }
                 task_answers[task_pos] = Some(res.map(GroupReadAnswer::Whole));
             }
             JobOutput::WholeForRanges(task_pos, res) => {
-                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
-                    &res
+                if let Err(
+                    err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain),
+                ) = &res
                 {
                     return Err(err.clone());
                 }
@@ -307,13 +352,20 @@ pub(super) fn fetch_group_reads_parallel(
                 }));
             }
             JobOutput::Span(task_pos, start, res) => {
-                if let Err(err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain)) =
-                    &res
+                if let Err(
+                    err @ (PersistenceError::BackendUnavailable | PersistenceError::Uncertain),
+                ) = &res
                 {
                     return Err(err.clone());
                 }
                 match res {
-                    Ok(bytes) => task_spans[task_pos].push((start, bytes)),
+                    Ok(bytes) => {
+                        let pack = tasks[task_pos].1.pack;
+                        storage
+                            .cache
+                            .put_span(pack.key.as_bytes(), pack.length, start, &bytes);
+                        task_spans[task_pos].push((start, bytes));
+                    }
                     Err(e) => {
                         if task_answers[task_pos].is_none() {
                             task_answers[task_pos] = Some(Err(e));

@@ -9,11 +9,14 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const WAL_HEADROOM_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_OPEN_FDS: usize = 32;
+const MAX_OPEN_FDS: usize = 256;
 const STREAM_BUF_BYTES: usize = 64 * 1024;
+const STATVFS_TTL: Duration = Duration::from_secs(1);
+const STATVFS_MAX_WRITES: u16 = 16;
+const MAX_SPAN_CACHE_BYTES: usize = 8 * 1024 * 1024;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug)]
@@ -33,6 +36,22 @@ struct OpenFdEntry {
     digest: [u8; 32],
     file: Arc<CachedFile>,
     last_used: u64,
+}
+
+#[derive(Debug)]
+struct CachedSpan {
+    digest: [u8; 32],
+    pack_len: usize,
+    offset: usize,
+    bytes: Arc<[u8]>,
+    last_used: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StatvfsCache {
+    sampled_at: Instant,
+    writes_since_sample: u16,
+    avail: u64,
 }
 
 #[derive(Debug)]
@@ -58,6 +77,8 @@ struct CacheIndex {
     pinned: HashMap<[u8; 32], usize>,
     total_bytes: u64,
     open_fds: Vec<OpenFdEntry>,
+    spans: Vec<CachedSpan>,
+    span_bytes: usize,
     fd_tick: u64,
 }
 
@@ -72,6 +93,8 @@ impl CacheIndex {
             pinned: HashMap::new(),
             total_bytes: 0,
             open_fds: Vec::with_capacity(MAX_OPEN_FDS),
+            spans: Vec::new(),
+            span_bytes: 0,
             fd_tick: 0,
         }
     }
@@ -160,7 +183,10 @@ impl CacheIndex {
             let prev_size = existing.size;
             let slot = existing.slot;
             existing.size = size;
-            self.total_bytes = self.total_bytes.saturating_sub(prev_size).saturating_add(size);
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(prev_size)
+                .saturating_add(size);
             if self.tail != Some(slot) {
                 self.unlink_slot(slot);
                 self.push_back_slot(slot);
@@ -220,6 +246,100 @@ impl CacheIndex {
         }
     }
 
+    fn remove_spans(&mut self, digest: &[u8; 32]) {
+        let mut removed = 0usize;
+        self.spans.retain(|s| {
+            if &s.digest == digest {
+                removed = removed.saturating_add(s.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.span_bytes = self.span_bytes.saturating_sub(removed);
+    }
+
+    fn get_span_slice(
+        &mut self,
+        digest: &[u8; 32],
+        expected_pack_len: usize,
+        offset: usize,
+        end: usize,
+    ) -> Option<Vec<u8>> {
+        let pos = self.spans.iter().position(|s| {
+            &s.digest == digest
+                && s.pack_len == expected_pack_len
+                && offset >= s.offset
+                && end <= s.offset + s.bytes.len()
+        })?;
+        self.fd_tick = self.fd_tick.wrapping_add(1);
+        self.spans[pos].last_used = self.fd_tick;
+        let rel = offset - self.spans[pos].offset;
+        Some(self.spans[pos].bytes[rel..rel + (end - offset)].to_vec())
+    }
+
+    fn get_span_ranges(
+        &mut self,
+        digest: &[u8; 32],
+        expected_pack_len: usize,
+        ranges: &[PackRange],
+    ) -> Option<Vec<Vec<u8>>> {
+        let mut out = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            let end = r.offset + r.length;
+            let slice = self.get_span_slice(digest, expected_pack_len, r.offset, end)?;
+            out.push(slice);
+        }
+        Some(out)
+    }
+
+    fn insert_span(
+        &mut self,
+        digest: [u8; 32],
+        pack_len: usize,
+        offset: usize,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) {
+        if bytes.is_empty() || bytes.len() > max_bytes || self.entries.contains_key(&digest) {
+            return;
+        }
+        let end = offset.saturating_add(bytes.len());
+        self.fd_tick = self.fd_tick.wrapping_add(1);
+        let tick = self.fd_tick;
+        if let Some(existing) = self.spans.iter_mut().find(|s| {
+            s.digest == digest
+                && s.pack_len == pack_len
+                && offset >= s.offset
+                && end <= s.offset + s.bytes.len()
+        }) {
+            existing.last_used = tick;
+            return;
+        }
+        while self.span_bytes.saturating_add(bytes.len()) > max_bytes && !self.spans.is_empty() {
+            let Some((evict_pos, _)) = self
+                .spans
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| s.last_used)
+            else {
+                break;
+            };
+            let evicted = self.spans.swap_remove(evict_pos);
+            self.span_bytes = self.span_bytes.saturating_sub(evicted.bytes.len());
+        }
+        if self.span_bytes.saturating_add(bytes.len()) <= max_bytes {
+            self.span_bytes += bytes.len();
+            self.spans.push(CachedSpan {
+                digest,
+                pack_len,
+                offset,
+                bytes: Arc::from(bytes),
+                last_used: tick,
+            });
+        }
+    }
+
     fn pop_evictable(&mut self) -> Option<[u8; 32]> {
         let mut cursor = self.head;
         while let Some(slot) = cursor {
@@ -243,19 +363,46 @@ pub(crate) struct PackCache {
     packs_dir: PathBuf,
     configured_max_bytes: u64,
     index: Mutex<CacheIndex>,
+    statvfs_cache: Mutex<Option<StatvfsCache>>,
+    shard_ready: [AtomicU64; 4],
 }
 
 impl PackCache {
-    pub(crate) fn open(store_dir: &Path, configured_max_bytes: u64) -> Result<Self, PersistenceError> {
+    pub(crate) fn open(
+        store_dir: &Path,
+        configured_max_bytes: u64,
+    ) -> Result<Self, PersistenceError> {
         let packs_dir = store_dir.join("packs");
         fs::create_dir_all(&packs_dir).map_err(|_| PersistenceError::BackendUnavailable)?;
         let cache = Self {
             packs_dir,
             configured_max_bytes,
             index: Mutex::new(CacheIndex::new()),
+            statvfs_cache: Mutex::new(None),
+            shard_ready: std::array::from_fn(|_| AtomicU64::new(0)),
         };
         cache.scan_existing();
         Ok(cache)
+    }
+
+    fn mark_shard_ready(&self, shard: u8) {
+        self.shard_ready[(shard >> 6) as usize].fetch_or(1u64 << (shard & 63), Ordering::Release);
+    }
+
+    fn clear_shard_ready(&self, shard: u8) {
+        self.shard_ready[(shard >> 6) as usize]
+            .fetch_and(!(1u64 << (shard & 63)), Ordering::Release);
+    }
+
+    fn is_shard_ready(&self, shard: u8) -> bool {
+        (self.shard_ready[(shard >> 6) as usize].load(Ordering::Acquire) & (1u64 << (shard & 63)))
+            != 0
+    }
+
+    fn invalidate_statvfs_cache(&self) {
+        if let Ok(mut guard) = self.statvfs_cache.lock() {
+            *guard = None;
+        }
     }
 
     fn pack_path(&self, digest: &[u8; 32]) -> PathBuf {
@@ -273,6 +420,15 @@ impl PackCache {
             let shard_path = shard.path();
             if !shard_path.is_dir() {
                 continue;
+            }
+            if let Some(shard_name) = shard_path.file_name().and_then(|n| n.to_str()) {
+                if shard_name.len() == 2 {
+                    if let Some(raw) = super::codec::hex_decode(shard_name) {
+                        if raw.len() == 1 {
+                            self.mark_shard_ready(raw[0]);
+                        }
+                    }
+                }
             }
             let Ok(files) = fs::read_dir(&shard_path) else {
                 continue;
@@ -318,10 +474,37 @@ impl PackCache {
     }
 
     pub(crate) fn effective_budget_bytes(&self) -> (u64, u64) {
+        self.sample_budget_bytes(0, false)
+    }
+
+    fn sample_budget_bytes(&self, reserve_write_bytes: u64, count_write: bool) -> (u64, u64) {
+        if let Ok(mut guard) = self.statvfs_cache.lock() {
+            if let Some(st) = guard.as_mut() {
+                if st.sampled_at.elapsed() < STATVFS_TTL
+                    && st.writes_since_sample < STATVFS_MAX_WRITES
+                {
+                    let avail = st.avail;
+                    if count_write {
+                        st.writes_since_sample += 1;
+                        st.avail = st.avail.saturating_sub(reserve_write_bytes);
+                    }
+                    let cap = self.configured_max_bytes.min(avail / 4);
+                    return (cap, avail);
+                }
+            }
+        }
         let Ok(st) = statvfs(&self.packs_dir) else {
             return (self.configured_max_bytes, u64::MAX);
         };
+        #[allow(clippy::unnecessary_cast)]
         let avail = (st.fragment_size() as u64).saturating_mul(st.blocks_available() as u64);
+        if let Ok(mut guard) = self.statvfs_cache.lock() {
+            *guard = Some(StatvfsCache {
+                sampled_at: Instant::now(),
+                writes_since_sample: u16::from(count_write),
+                avail: avail.saturating_sub(reserve_write_bytes),
+            });
+        }
         let cap = self.configured_max_bytes.min(avail / 4);
         (cap, avail)
     }
@@ -402,7 +585,10 @@ impl PackCache {
             }
             return None;
         }
-        let cached = Arc::new(CachedFile { file, len: file_len });
+        let cached = Arc::new(CachedFile {
+            file,
+            len: file_len,
+        });
         if let Ok(mut idx) = self.index.lock() {
             idx.record_insert(*digest, file_len);
             idx.insert_open_fd(*digest, Arc::clone(&cached));
@@ -444,15 +630,27 @@ impl PackCache {
         let Some(end) = offset.checked_add(len).filter(|e| *e <= expected_pack_len) else {
             return Err(PersistenceError::Malformed);
         };
-        let Some(cached) = self.get_cached_file(digest, Some(end), None) else {
-            return Ok(None);
-        };
-        let mut buf = vec![0u8; len];
-        if cached.read_exact_at(&mut buf, offset as u64).is_err() {
-            self.invalidate_open_fd(digest);
-            return Ok(None);
+        if let Ok(mut idx) = self.index.lock() {
+            if !idx.entries.contains_key(digest) {
+                if let Some(slice) = idx.get_span_slice(digest, expected_pack_len, offset, end) {
+                    return Ok(Some(slice));
+                }
+            }
         }
-        Ok(Some(buf))
+        if let Some(cached) = self.get_cached_file(digest, Some(end), None) {
+            let mut buf = vec![0u8; len];
+            if cached.read_exact_at(&mut buf, offset as u64).is_err() {
+                self.invalidate_open_fd(digest);
+                return Ok(None);
+            }
+            return Ok(Some(buf));
+        }
+        if let Ok(mut idx) = self.index.lock() {
+            if let Some(slice) = idx.get_span_slice(digest, expected_pack_len, offset, end) {
+                return Ok(Some(slice));
+            }
+        }
+        Ok(None)
     }
 
     pub(crate) fn get_ranges(
@@ -470,26 +668,54 @@ impl PackCache {
                 .ok_or(PersistenceError::Malformed)?;
             max_end = max_end.max(end);
         }
-        let Some(cached) = self.get_cached_file(digest, Some(max_end), None) else {
-            return Ok(None);
-        };
-        let mut out = Vec::with_capacity(ranges.len());
-        for r in ranges {
-            let mut buf = vec![0u8; r.length];
-            if cached.read_exact_at(&mut buf, r.offset as u64).is_err() {
-                self.invalidate_open_fd(digest);
-                return Ok(None);
+        if let Ok(mut idx) = self.index.lock() {
+            if !idx.entries.contains_key(digest) {
+                if let Some(out) = idx.get_span_ranges(digest, expected_pack_len, ranges) {
+                    return Ok(Some(out));
+                }
             }
-            out.push(buf);
         }
-        Ok(Some(out))
+        if let Some(cached) = self.get_cached_file(digest, Some(max_end), None) {
+            let mut out = Vec::with_capacity(ranges.len());
+            for r in ranges {
+                let mut buf = vec![0u8; r.length];
+                if cached.read_exact_at(&mut buf, r.offset as u64).is_err() {
+                    self.invalidate_open_fd(digest);
+                    return Ok(None);
+                }
+                out.push(buf);
+            }
+            return Ok(Some(out));
+        }
+        if let Ok(mut idx) = self.index.lock() {
+            if let Some(out) = idx.get_span_ranges(digest, expected_pack_len, ranges) {
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
     }
 
-    fn prepare_write_slot(&self, digest: &[u8; 32], len: u64) -> Option<(PathBuf, PathBuf)> {
+    pub(crate) fn put_span(
+        &self,
+        digest: &[u8; 32],
+        expected_pack_len: usize,
+        offset: usize,
+        bytes: &[u8],
+    ) {
+        let max_bytes = (MAX_SPAN_CACHE_BYTES as u64).min(self.configured_max_bytes) as usize;
+        if max_bytes == 0 || bytes.is_empty() {
+            return;
+        }
+        if let Ok(mut idx) = self.index.lock() {
+            idx.insert_span(*digest, expected_pack_len, offset, bytes, max_bytes);
+        }
+    }
+
+    fn prepare_write_slot(&self, digest: &[u8; 32], len: u64) -> Option<(File, PathBuf, PathBuf)> {
         if self.configured_max_bytes == 0 || len == 0 {
             return None;
         }
-        let (budget, avail) = self.effective_budget_bytes();
+        let (budget, avail) = self.sample_budget_bytes(len, true);
         if avail < WAL_HEADROOM_BYTES || budget < len {
             return None;
         }
@@ -541,8 +767,13 @@ impl PackCache {
         }
 
         let parent = dest.parent()?;
-        if fs::create_dir_all(parent).is_err() {
-            return None;
+        let shard = digest[0];
+        if !self.is_shard_ready(shard) {
+            if fs::create_dir_all(parent).is_err() {
+                self.invalidate_statvfs_cache();
+                return None;
+            }
+            self.mark_shard_ready(shard);
         }
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let hex = super::codec::hex_encode(digest);
@@ -551,40 +782,58 @@ impl PackCache {
             std::process::id(),
             thread_hash()
         ));
-        Some((temp, dest))
+        let file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.clear_shard_ready(shard);
+                if fs::create_dir_all(parent).is_err() {
+                    self.invalidate_statvfs_cache();
+                    return None;
+                }
+                self.mark_shard_ready(shard);
+                match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                    Ok(f) => f,
+                    Err(_) => {
+                        self.invalidate_statvfs_cache();
+                        return None;
+                    }
+                }
+            }
+            Err(_) => {
+                self.invalidate_statvfs_cache();
+                return None;
+            }
+        };
+        Some((file, temp, dest))
     }
 
     /// Best-effort write-through into local pack cache. Silently skips caching
     /// if the disk falls below WAL headroom or budget even after LRU eviction.
     pub(crate) fn put_pack(&self, digest: &[u8; 32], bytes: &[u8]) {
-        let Some((temp, dest)) = self.prepare_write_slot(digest, bytes.len() as u64) else {
+        let Some((mut f, temp, dest)) = self.prepare_write_slot(digest, bytes.len() as u64) else {
             return;
         };
-        let Ok(mut f) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        else {
-            return;
-        };
-        if f.write_all(bytes).is_err() || f.sync_data().is_err() {
+        if f.write_all(bytes).is_err() {
             drop(f);
+            self.invalidate_statvfs_cache();
             let _ = fs::remove_file(&temp);
             return;
         }
         drop(f);
         if fs::rename(&temp, &dest).is_err() {
+            self.invalidate_statvfs_cache();
             let _ = fs::remove_file(&temp);
             return;
         }
         if let Ok(mut idx) = self.index.lock() {
             idx.remove_open_fd(digest);
+            idx.remove_spans(digest);
             idx.record_insert(*digest, bytes.len() as u64);
         }
     }
 
     /// Streams an immutable pack into a temp `.part` file while hashing SHA-256,
-    /// then syncs and atomically promotes it into `PackCache`.
+    /// flushes, verifies length/SHA-256, and atomically promotes it into `PackCache`.
     pub(crate) fn put_pack_streaming<F>(
         &self,
         digest: &[u8; 32],
@@ -594,14 +843,7 @@ impl PackCache {
     where
         F: FnOnce(&mut dyn Write) -> Result<u64, PersistenceError>,
     {
-        let Some((temp, dest)) = self.prepare_write_slot(digest, expected_len as u64) else {
-            return Ok(false);
-        };
-        let Ok(file) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)
-        else {
+        let Some((file, temp, dest)) = self.prepare_write_slot(digest, expected_len as u64) else {
             return Ok(false);
         };
         let mut writer = HashingWriter {
@@ -611,6 +853,9 @@ impl PackCache {
         };
         let res = fetch(&mut writer);
         if res.is_err() || writer.inner.flush().is_err() {
+            if res.is_ok() {
+                self.invalidate_statvfs_cache();
+            }
             drop(writer);
             let _ = fs::remove_file(&temp);
             return match res {
@@ -621,21 +866,24 @@ impl PackCache {
         let actual_hash: [u8; 32] = writer.hasher.finalize().into();
         let written = writer.written;
         let Ok(file) = writer.inner.into_inner() else {
+            self.invalidate_statvfs_cache();
             let _ = fs::remove_file(&temp);
             return Ok(false);
         };
-        if written != expected_len as u64 || actual_hash != *digest || file.sync_data().is_err() {
+        if written != expected_len as u64 || actual_hash != *digest {
             drop(file);
             let _ = fs::remove_file(&temp);
             return Ok(false);
         }
         drop(file);
         if fs::rename(&temp, &dest).is_err() {
+            self.invalidate_statvfs_cache();
             let _ = fs::remove_file(&temp);
             return Ok(false);
         }
         if let Ok(mut idx) = self.index.lock() {
             idx.remove_open_fd(digest);
+            idx.remove_spans(digest);
             idx.record_insert(*digest, expected_len as u64);
         }
         Ok(true)

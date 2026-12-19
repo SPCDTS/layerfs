@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 static REHYDRATE_NONCE: AtomicU64 = AtomicU64::new(1);
+const MAX_READER_CONNS: usize = 8;
 
 #[derive(Clone, Debug)]
 pub(crate) struct InlineSync {
@@ -103,7 +104,7 @@ pub(crate) struct LocalCatalog {
     db_path: PathBuf,
     sync_lock: Mutex<()>,
     writer: Mutex<Option<Connection>>,
-    reader: Mutex<Option<Connection>>,
+    readers: Mutex<(u64, Vec<Connection>)>,
     applied_seq: AtomicU64,
 }
 
@@ -121,7 +122,7 @@ impl LocalCatalog {
             db_path,
             sync_lock: Mutex::new(()),
             writer: Mutex::new(None),
-            reader: Mutex::new(None),
+            readers: Mutex::new((1, Vec::with_capacity(MAX_READER_CONNS))),
             applied_seq: AtomicU64::new(0),
         };
         catalog.ensure_current(client, meta)?;
@@ -148,7 +149,8 @@ impl LocalCatalog {
             .optional()
             .ok()?;
         let (seq_i64, cid, prefix) = row?;
-        if seq_i64 < 0 || (prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix)) {
+        if seq_i64 < 0 || (prefix != raw_r2_prefix && prefix != normalize_r2_prefix(raw_r2_prefix))
+        {
             return None;
         }
         if let Some(expected_cid) = expected_catalog_id {
@@ -176,6 +178,7 @@ impl LocalCatalog {
                 if seq < meta.head_seq {
                     self.finish_sync_from_open(client, meta)?;
                 }
+                self.seed_reader_pool_if_empty()?;
                 return Ok(());
             }
         }
@@ -187,6 +190,7 @@ impl LocalCatalog {
                 if seq < meta.head_seq {
                     self.finish_sync_from_open(client, meta)?;
                 }
+                self.seed_reader_pool_if_empty()?;
                 drop(lock);
                 return Ok(());
             }
@@ -254,9 +258,28 @@ impl LocalCatalog {
         if let Ok(mut w) = self.writer.lock() {
             *w = None;
         }
-        if let Ok(mut r) = self.reader.lock() {
-            *r = None;
+        if let Ok(mut r) = self.readers.lock() {
+            r.0 = r.0.wrapping_add(1);
+            r.1.clear();
         }
+    }
+
+    fn seed_reader_pool_if_empty(&self) -> Result<(), BackendError> {
+        let needs_seed = self
+            .readers
+            .lock()
+            .map_err(|_| BackendError::Integrity)?
+            .1
+            .is_empty();
+        if needs_seed {
+            let conn = open_reader_connection(&self.db_path)?;
+            if let Ok(mut r) = self.readers.lock() {
+                if r.1.len() < MAX_READER_CONNS {
+                    r.1.push(conn);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn rehydrate_without_sync_locked(
@@ -266,9 +289,10 @@ impl LocalCatalog {
     ) -> Result<u64, BackendError> {
         self.reset_connections_locked();
         let nonce = REHYDRATE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let staging = self
-            .store_dir
-            .join(format!("catalog.staging.{}.{nonce}.sqlite", std::process::id()));
+        let staging = self.store_dir.join(format!(
+            "catalog.staging.{}.{nonce}.sqlite",
+            std::process::id()
+        ));
         cleanup_sqlite_files(&staging);
         let mut staging_guard = StagingGuard {
             path: staging.clone(),
@@ -281,9 +305,9 @@ impl LocalCatalog {
         let base_seq: u64 = if meta.snapshot_seq > 0 {
             let tx = stage_conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             tx.execute_batch("PRAGMA defer_foreign_keys = ON;")
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             let mut snapshot_seq_seen = meta.snapshot_seq;
             let mut totals_row: Option<JsonValue> = None;
             let mut snapshot_err: Option<BackendError> = None;
@@ -340,12 +364,12 @@ impl LocalCatalog {
                 apply_store_totals(&tx, totals)?;
             }
             write_sync_state(&tx, snapshot_seq_seen, meta)?;
-            tx.commit().map_err(|e| rows::error(e))?;
+            tx.commit().map_err(rows::error)?;
             snapshot_seq_seen
         } else {
             let tx = stage_conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             if let Some(sp) = meta.store_policy.as_ref() {
                 let _ = apply_snapshot_row(&tx, "store_policy", sp)?;
             }
@@ -353,13 +377,13 @@ impl LocalCatalog {
                 let _ = apply_snapshot_row(&tx, "history_meta", hm)?;
             }
             write_sync_state(&tx, 0, meta)?;
-            tx.commit().map_err(|e| rows::error(e))?;
+            tx.commit().map_err(rows::error)?;
             0
         };
 
         stage_conn
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-            .map_err(|e| rows::error(e))?;
+            .map_err(rows::error)?;
         drop(stage_conn);
 
         cleanup_sidecars(&self.db_path);
@@ -368,9 +392,10 @@ impl LocalCatalog {
         cleanup_sidecars(&staging);
         // Switch newly renamed catalog.sqlite into WAL mode while still holding
         // `catalog.rehydrate.lock` so concurrent openers never contend on WAL init.
-        let reader_conn = open_connection(&self.db_path, false)?;
-        if let Ok(mut r) = self.reader.lock() {
-            *r = Some(reader_conn);
+        let reader_conn = open_reader_connection(&self.db_path)?;
+        if let Ok(mut r) = self.readers.lock() {
+            r.1.clear();
+            r.1.push(reader_conn);
         }
 
         self.applied_seq.store(base_seq, Ordering::Release);
@@ -421,7 +446,7 @@ impl LocalCatalog {
         self.with_writer_conn_locked(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             let mut seq = read_seq_in_tx(&tx)?;
             let mut gap = false;
             for entry in entries {
@@ -439,10 +464,10 @@ impl LocalCatalog {
                 seq = entry.seq;
             }
             tx.prepare_cached("UPDATE cf_sync_state SET applied_seq = ?1 WHERE id = 1")
-                .map_err(|e| rows::error(e))?
+                .map_err(rows::error)?
                 .execute(params![seq as i64])
-                .map_err(|e| rows::error(e))?;
-            tx.commit().map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
+            tx.commit().map_err(rows::error)?;
             Ok((seq, gap))
         })
     }
@@ -480,24 +505,30 @@ impl LocalCatalog {
     ) -> Result<u64, BackendError> {
         let mut after_seq = self.read_applied_seq_locked()?;
         loop {
-            let reply = match client.get_checked(&format!("/v1/sync?after_seq={after_seq}&limit=256")) {
-                Ok(v) => v,
-                Err(DoError::Http { status: 409, ref code, .. })
-                    if code == "compacted" || code == "stale_store" || code == "incarnation_mismatch" =>
-                {
-                    if reset_budget == 0 {
-                        return Err(BackendError::Stale);
+            let reply =
+                match client.get_checked(&format!("/v1/sync?after_seq={after_seq}&limit=256")) {
+                    Ok(v) => v,
+                    Err(DoError::Http {
+                        status: 409,
+                        ref code,
+                        ..
+                    }) if code == "compacted"
+                        || code == "stale_store"
+                        || code == "incarnation_mismatch" =>
+                    {
+                        if reset_budget == 0 {
+                            return Err(BackendError::Stale);
+                        }
+                        reset_budget -= 1;
+                        let (seq, head_seq) = self.reset_from_open_locked(client)?;
+                        after_seq = seq;
+                        if after_seq >= head_seq {
+                            break;
+                        }
+                        continue;
                     }
-                    reset_budget -= 1;
-                    let (seq, head_seq) = self.reset_from_open_locked(client)?;
-                    after_seq = seq;
-                    if after_seq >= head_seq {
-                        break;
-                    }
-                    continue;
-                }
-                Err(err) => return Err(err.into_backend()),
-            };
+                    Err(err) => return Err(err.into_backend()),
+                };
             if reply.get_bool("reset_required") == Some(true) {
                 if reset_budget == 0 {
                     return Err(BackendError::Stale);
@@ -539,9 +570,9 @@ impl LocalCatalog {
         self.with_reader_conn(|conn| {
             let seq: i64 = conn
                 .prepare_cached("SELECT applied_seq FROM cf_sync_state WHERE id = 1")
-                .map_err(|e| rows::error(e))?
+                .map_err(rows::error)?
                 .query_row([], |r| r.get(0))
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             Ok(seq.max(0) as u64)
         })
     }
@@ -558,12 +589,21 @@ impl LocalCatalog {
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        let mut guard = self.reader.lock().map_err(|_| BackendError::Integrity)?;
-        if guard.is_none() {
-            *guard = Some(open_connection(&self.db_path, false)?);
-        }
-        let conn = guard.as_mut().ok_or(BackendError::Integrity)?;
-        f(conn)
+        let (epoch, maybe_conn) = {
+            let mut pool = self.readers.lock().map_err(|_| BackendError::Integrity)?;
+            (pool.0, pool.1.pop())
+        };
+        let conn = match maybe_conn {
+            Some(c) => c,
+            None => open_reader_connection(&self.db_path)?,
+        };
+        let mut lease = ReaderLease {
+            catalog: self,
+            epoch,
+            conn: Some(conn),
+        };
+        let conn_ref = lease.conn.as_mut().ok_or(BackendError::Integrity)?;
+        f(conn_ref)
     }
 
     fn with_writer_conn_locked<T>(
@@ -585,9 +625,9 @@ impl LocalCatalog {
         self.with_reader_conn(|conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Deferred)
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             let out = f(&tx)?;
-            tx.commit().map_err(|e| rows::error(e))?;
+            tx.commit().map_err(rows::error)?;
             Ok(out)
         })
     }
@@ -596,21 +636,50 @@ impl LocalCatalog {
         self.with_read_tx(|tx| {
             let page_count: i64 = tx
                 .query_row("PRAGMA page_count", [], |r| r.get(0))
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             let page_size: i64 = tx
                 .query_row("PRAGMA page_size", [], |r| r.get(0))
-                .map_err(|e| rows::error(e))?;
+                .map_err(rows::error)?;
             Ok((page_count.max(0) as u64) * (page_size.max(0) as u64))
         })
+    }
+}
+
+fn open_reader_connection(path: &Path) -> Result<Connection, BackendError> {
+    let conn = open_connection(path, false)?;
+    conn.execute_batch("PRAGMA query_only = ON;")
+        .map_err(rows::error)?;
+    Ok(conn)
+}
+
+struct ReaderLease<'a> {
+    catalog: &'a LocalCatalog,
+    epoch: u64,
+    conn: Option<Connection>,
+}
+
+impl Drop for ReaderLease<'_> {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if !conn.is_autocommit() {
+            return;
+        }
+        if let Ok(mut pool) = self.catalog.readers.lock() {
+            if pool.0 == self.epoch && pool.1.len() < MAX_READER_CONNS {
+                pool.1.push(conn);
+            }
+        }
     }
 }
 
 fn read_seq_in_tx(tx: &Transaction<'_>) -> Result<u64, BackendError> {
     let seq: i64 = tx
         .prepare_cached("SELECT applied_seq FROM cf_sync_state WHERE id = 1")
-        .map_err(|e| rows::error(e))?
+        .map_err(rows::error)?
         .query_row([], |r| r.get(0))
-        .map_err(|e| rows::error(e))?;
+        .map_err(rows::error)?;
     Ok(seq.max(0) as u64)
 }
 
@@ -623,14 +692,14 @@ fn write_sync_state(
         "INSERT OR REPLACE INTO cf_sync_state (id, applied_seq, catalog_id, catalog_incarnation, r2_prefix)
          VALUES (1, ?1, ?2, ?3, ?4)",
     )
-    .map_err(|e| rows::error(e))?
+    .map_err(rows::error)?
     .execute(params![
         seq as i64,
         meta.catalog_id.as_slice(),
         meta.incarnation,
         meta.r2_prefix.as_str(),
     ])
-    .map_err(|e| rows::error(e))?;
+    .map_err(rows::error)?;
     Ok(())
 }
 
