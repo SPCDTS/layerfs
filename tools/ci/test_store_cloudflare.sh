@@ -149,6 +149,8 @@ else
   wrangler_cmd=(npx --prefix "$worker_dir" wrangler)
 fi
 
+node "$worker_dir/scripts/build-wasm.mjs"
+
 (
   cd "$worker_dir"
   exec "${wrangler_cmd[@]}" dev \

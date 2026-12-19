@@ -1,115 +1,14 @@
 import { selectByKeysChunked } from "./schema";
-import { StoreHttpError, bytesToHex, toBytes, toOptBytes, toSqlBlob } from "./types";
+import { bytesToHex, StoreHttpError, toBytes, toOptBytes, toSqlBlob } from "./types";
+import { WasmAncestorEntry, wasmDecodeAncestors, wasmEncodeAncestorStep } from "./wasm";
 
 export const MAX_ANCESTORS_BYTES = 850;
 export const MAX_ANCESTOR_DEPTH = 64;
 
-export interface AncestorEntry {
-  packId: number;
-  groupNumber: number;
-  recordNumber: number;
-  canonicalLength: number;
-}
-
-export function zigzag64(delta: bigint): bigint {
-  return BigInt.asUintN(64, (delta << 1n) ^ (delta >> 63n));
-}
-
-export function unzigzag64(z: bigint): bigint {
-  const u = BigInt.asUintN(64, z);
-  return BigInt.asIntN(64, (u >> 1n) ^ -(u & 1n));
-}
-
-export function encodeVarint(v: bigint): Uint8Array {
-  let rem = BigInt.asUintN(64, v);
-  const bytes: number[] = [];
-  while (rem >= 0x80n) {
-    bytes.push(Number((rem & 0x7fn) | 0x80n));
-    rem >>= 7n;
-  }
-  bytes.push(Number(rem));
-  return new Uint8Array(bytes);
-}
-
-export function encodeAncestorEntry(
-  zigzagDelta: bigint,
-  groupNumber: number,
-  recordNumber: number,
-  lenLessOne: number,
-): Uint8Array {
-  const zBytes = encodeVarint(zigzagDelta);
-  const rBytes = encodeVarint(BigInt(recordNumber));
-  const lBytes = encodeVarint(BigInt(lenLessOne));
-  const out = new Uint8Array(zBytes.length + 1 + rBytes.length + lBytes.length);
-  let pos = 0;
-  out.set(zBytes, pos);
-  pos += zBytes.length;
-  out[pos] = groupNumber & 0xff;
-  pos += 1;
-  out.set(rBytes, pos);
-  pos += rBytes.length;
-  out.set(lBytes, pos);
-  return out;
-}
-
-function readVarint(list: Uint8Array, state: { at: number }): bigint | null {
-  let value = 0n;
-  for (let shift = 0n; shift < 64n; shift += 7n) {
-    if (state.at >= list.length) {
-      return null;
-    }
-    const byte = list[state.at++];
-    const bits = BigInt(byte & 0x7f);
-    if (shift === 63n && bits > 1n) {
-      return null;
-    }
-    value |= bits << shift;
-    if (byte < 0x80) {
-      return value;
-    }
-  }
-  return null;
-}
+export type AncestorEntry = WasmAncestorEntry;
 
 export function decodeAncestors(ownPackId: number, list: Uint8Array): AncestorEntry[] | null {
-  const state = { at: 0 };
-  let previous = BigInt(ownPackId);
-  const out: AncestorEntry[] = [];
-  while (state.at < list.length) {
-    const z = readVarint(list, state);
-    if (z === null || state.at >= list.length) {
-      return null;
-    }
-    const delta = unzigzag64(z);
-    const packIdBig = previous + delta;
-    if (packIdBig <= 0n || packIdBig > BigInt(Number.MAX_SAFE_INTEGER)) {
-      return null;
-    }
-    const groupNumber = list[state.at++];
-    const rec = readVarint(list, state);
-    const lenMinusOne = readVarint(list, state);
-    if (rec === null || lenMinusOne === null) {
-      return null;
-    }
-    const recordNumber = Number(rec);
-    const canonicalLength = Number(lenMinusOne) + 1;
-    if (
-      recordNumber < 0 ||
-      recordNumber > 8190 ||
-      canonicalLength < 1 ||
-      canonicalLength > 16_777_216
-    ) {
-      return null;
-    }
-    out.push({
-      packId: Number(packIdBig),
-      groupNumber,
-      recordNumber,
-      canonicalLength,
-    });
-    previous = packIdBig;
-  }
-  return out;
+  return wasmDecodeAncestors(ownPackId, list);
 }
 
 export interface ObjectPublishCandidate {
@@ -254,21 +153,14 @@ export function deriveAncestorsForBatch(
       return null;
     }
 
-    const delta = BigInt(baseLoc.packId) - BigInt(self.packId);
-    const entry = encodeAncestorEntry(
-      zigzag64(delta),
+    const combined = wasmEncodeAncestorStep(
+      self.packId,
+      baseLoc.packId,
       baseLoc.groupNumber,
       baseLoc.recordNumber,
-      baseLoc.canonicalLength - 1,
+      baseLoc.canonicalLength,
+      baseAncestors,
     );
-    const totalLen = entry.length + baseAncestors.length;
-    if (totalLen > MAX_ANCESTORS_BYTES) {
-      resolvedAncestors.set(objHex, null);
-      return null;
-    }
-    const combined = new Uint8Array(totalLen);
-    combined.set(entry, 0);
-    combined.set(baseAncestors, entry.length);
     resolvedAncestors.set(objHex, combined);
     return combined;
   }

@@ -117,6 +117,7 @@ UNSAFE_AUDITED_MODULE = {
     "layerfs-sandbox": ("src/backend/namespaces/seccomp.rs",),
 }
 UNSAFE_FREE_CRATES = (
+    "layerfs-cloudflare-wasm",
     "layerfs-content",
     "layerfs-telemetry",
     "layerfs-project",
@@ -136,6 +137,7 @@ UNSAFE_FREE_CRATES = (
     "layerfs-inspect",
 )
 UNSAFE_ROOT_ATTR = {
+    "layerfs-cloudflare-wasm": "#![deny(unsafe_code)]",
     "layerfs-storage": "#![deny(unsafe_code)]",
     "layerfs-content": "#![forbid(unsafe_code)]",
     "layerfs-telemetry": "#![forbid(unsafe_code)]",
@@ -167,6 +169,7 @@ ALLOWED_DEPENDENCIES = {
     "layerfs-content": {"layerfs-telemetry"},
     "layerfs-storage": {"layerfs-content", "layerfs-telemetry"},
     "layerfs-history": {"layerfs-content"},
+    "layerfs-cloudflare-wasm": {"layerfs-content", "layerfs-history"},
     "layerfs-persistence": {"layerfs-storage", "layerfs-history", "layerfs-content", "layerfs-telemetry"},
     "layerfs-project": {
         "layerfs-content",
@@ -306,6 +309,7 @@ LAYER = {
     "layerfs-history": CORE,
     "layerfs-storage": CORE,
     "layerfs-telemetry": CORE,
+    "layerfs-cloudflare-wasm": ENGINE,
     "layerfs-protocol": ENGINE,
     "layerfs-os": ENGINE,
     "layerfs-daemon": ENGINE,

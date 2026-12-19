@@ -736,6 +736,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "layerfs-cloudflare-wasm"
+version = "2.0.0"
+dependencies = [
+ "blake3",
+ "layerfs-content",
+ "layerfs-history",
+]
+
+[[package]]
 name = "layerfs-content"
 version = "2.0.0"
 dependencies = [

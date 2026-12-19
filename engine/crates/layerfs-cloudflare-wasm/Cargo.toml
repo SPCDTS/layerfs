@@ -1,0 +1,15 @@
+[package]
+name = "layerfs-cloudflare-wasm"
+description = "Pure-Rust WebAssembly core for the Cloudflare Store Worker: domain-separated history identities, ancestor chain codecs, place liveness, and pack/object GC decoders."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+blake3 = { version = "=1.8.5", default-features = false }
+layerfs-content = { path = "../../../core/crates/layerfs-content" }
+layerfs-history = { path = "../../../core/crates/layerfs-history" }
