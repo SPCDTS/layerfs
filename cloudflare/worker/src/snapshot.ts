@@ -12,9 +12,12 @@ import {
 import { bytesToB64, bytesToHex, StoreHttpError, toBytes, toOptBytes, toSqlBlob } from "./types";
 
 const TEXT_ENCODER = new TextEncoder();
+const EMPTY_BYTES = new Uint8Array(0);
 const SNAPSHOT_PAGE_ROWS = 256;
 const SNAPSHOT_CHUNK_CHARS = 64 * 1024;
+const BIN_BATCH_TARGET_BYTES = 1024 * 1024;
 const R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
+export const MAX_SYNC_CAPTURE_BYTES = 2 * 1024 * 1024;
 
 interface TableDumpSpec {
   table: string;
@@ -406,10 +409,24 @@ function readTablePage(
     .toArray();
 }
 
+function buildBinBatchFrame(tableId: number, batchRows: number, binRowBuf: BinBuf): Uint8Array {
+  const frame = new Uint8Array(10 + binRowBuf.length());
+  const dv = new DataView(frame.buffer);
+  frame[0] = 0x02;
+  frame[1] = tableId;
+  dv.setUint32(2, batchRows, true);
+  dv.setUint32(6, binRowBuf.length(), true);
+  frame.set(binRowBuf.view(), 10);
+  binRowBuf.reset();
+  return frame;
+}
+
 export async function createSnapshot(
   ctx: DurableObjectState,
   bucket: R2Bucket,
   compact: boolean,
+  onSqlReadComplete?: () => void,
+  maxSyncCaptureBytes: number = MAX_SYNC_CAPTURE_BYTES,
 ): Promise<{
   snapshot_seq: number;
   snapshot_key: string;
@@ -421,11 +438,146 @@ export async function createSnapshot(
   incarnation: number;
 }> {
   const sql = ctx.storage.sql;
-  const { cfMeta, historyMeta } = requireInitialized(sql);
-  const snapshotSeq = cfMeta.head_seq;
-  const incarnation = historyMeta.catalog_incarnation;
-  const snapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.ndjson.gz`;
-  const binSnapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.lfsnap`;
+  const captureBudget = Math.max(0, Math.floor(maxSyncCaptureBytes));
+  const binRowBuf = new BinBuf(64 * 1024);
+
+  // Pre-capture point-in-time SQLite pages inside transactionSync up to captureBudget
+  // (2 MiB default, covering typical workspaces with 0 ms write stall during R2 upload).
+  // If the catalog exceeds captureBudget, resume streaming remaining pages in O(1) RAM
+  // while keeping snapshotMutationGate held until the final SQLite page is read.
+  const collected = ctx.storage.transactionSync(() => {
+    const { cfMeta, historyMeta } = requireInitialized(sql);
+    const snapshotSeq = cfMeta.head_seq;
+    const incarnation = historyMeta.catalog_incarnation;
+    const snapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.ndjson.gz`;
+    const binSnapshotKey = `${cfMeta.r2_prefix}snapshots/${incarnation}/${snapshotSeq}.lfsnap`;
+
+    const binHeader = encodeBinHeader({
+      schemaVersion: cfMeta.schema_version,
+      catalogId: historyMeta.catalog_id,
+      incarnation,
+      snapshotSeq,
+      r2Prefix: cfMeta.r2_prefix,
+      bindingKey: historyMeta.binding_key,
+    });
+
+    const ndjsonChunks: Uint8Array[] = [];
+    const binFrames: Uint8Array[] = [binHeader];
+    let capturedBytes = binHeader.byteLength;
+    let rowCount = 0;
+    let chunkBuf = `${JSON.stringify({
+      type: "header",
+      schema_version: cfMeta.schema_version,
+      catalog_id: bytesToHex(historyMeta.catalog_id),
+      incarnation,
+      snapshot_seq: snapshotSeq,
+      r2_prefix: cfMeta.r2_prefix,
+    })}\n`;
+
+    const flushSyncNdjson = (force: boolean): void => {
+      if (chunkBuf.length === 0 || (!force && chunkBuf.length < SNAPSHOT_CHUNK_CHARS)) {
+        return;
+      }
+      const encoded = TEXT_ENCODER.encode(chunkBuf);
+      chunkBuf = "";
+      ndjsonChunks.push(encoded);
+      capturedBytes += encoded.byteLength;
+    };
+
+    for (let tableIdx = 0; tableIdx < SNAPSHOT_TABLES.length; tableIdx++) {
+      const spec = SNAPSHOT_TABLES[tableIdx];
+      const tableId = SNAPSHOT_TABLE_IDS[spec.table];
+      let lastKeys: SqlStorageValue[] | null = null;
+      while (true) {
+        if (capturedBytes + chunkBuf.length > captureBudget) {
+          flushSyncNdjson(true);
+          return {
+            snapshotSeq,
+            incarnation,
+            snapshotKey,
+            binSnapshotKey,
+            rowCount,
+            ndjsonChunks,
+            binFrames,
+            sqlComplete: false,
+            resumeTableIdx: tableIdx,
+            resumeLastKeys: lastKeys,
+          };
+        }
+        const rows = readTablePage(sql, spec, lastKeys);
+        if (rows.length === 0) {
+          break;
+        }
+        binRowBuf.reset();
+        let batchRows = 0;
+        for (const row of rows) {
+          if (batchRows > 0 && binRowBuf.length() >= BIN_BATCH_TARGET_BYTES) {
+            const frame = buildBinBatchFrame(tableId, batchRows, binRowBuf);
+            binFrames.push(frame);
+            capturedBytes += frame.byteLength;
+            batchRows = 0;
+          }
+          encodeBinRow(spec.table, row, binRowBuf);
+          batchRows += 1;
+          chunkBuf += `${JSON.stringify({
+            type: "row",
+            table: spec.table,
+            row: spec.mapRow(row),
+          })}\n`;
+          rowCount += 1;
+          if (chunkBuf.length >= SNAPSHOT_CHUNK_CHARS) {
+            flushSyncNdjson(true);
+          }
+        }
+        if (batchRows > 0) {
+          const frame = buildBinBatchFrame(tableId, batchRows, binRowBuf);
+          binFrames.push(frame);
+          capturedBytes += frame.byteLength;
+        }
+        if (spec.orderCols.length === 0 || rows.length < SNAPSHOT_PAGE_ROWS) {
+          break;
+        }
+        const tail = rows[rows.length - 1];
+        lastKeys = spec.orderCols.map((col) => toBindKey(tail[col]));
+      }
+    }
+
+    chunkBuf += `${JSON.stringify({
+      type: "footer",
+      snapshot_seq: snapshotSeq,
+      row_count: rowCount,
+    })}\n`;
+    flushSyncNdjson(true);
+
+    return {
+      snapshotSeq,
+      incarnation,
+      snapshotKey,
+      binSnapshotKey,
+      rowCount,
+      ndjsonChunks,
+      binFrames,
+      sqlComplete: true,
+      resumeTableIdx: SNAPSHOT_TABLES.length,
+      resumeLastKeys: null as SqlStorageValue[] | null,
+    };
+  });
+
+  let gateNotified = false;
+  const notifySqlReadComplete = (): void => {
+    if (!gateNotified) {
+      gateNotified = true;
+      onSqlReadComplete?.();
+    }
+  };
+  if (collected.sqlComplete) {
+    notifySqlReadComplete();
+  }
+
+  const { snapshotSeq, incarnation, snapshotKey, binSnapshotKey, ndjsonChunks, binFrames } =
+    collected;
+  let rowCount = collected.rowCount;
+  let binBytes = 0;
 
   const r2PutOptions: R2PutOptions = {
     httpMetadata: {
@@ -446,23 +598,23 @@ export async function createSnapshot(
       incarnation: String(incarnation),
     },
   };
+
   const binUploader = new BinR2Uploader(
     bucket,
     binSnapshotKey,
     binPutOptions,
     R2_MULTIPART_PART_BYTES,
   );
-
-  const cs = new CompressionStream("gzip");
-  const writer = cs.writable.getWriter();
-  const reader = cs.readable.getReader();
-
   const ndjsonUploader = new MultipartPartBuffer(
     bucket,
     snapshotKey,
     r2PutOptions,
     R2_MULTIPART_PART_BYTES,
   );
+
+  const cs = new CompressionStream("gzip");
+  const writer = cs.writable.getWriter();
+  const reader = cs.readable.getReader();
 
   const consumeCompressed = (async () => {
     while (true) {
@@ -479,97 +631,78 @@ export async function createSnapshot(
   // Prevent unhandled-rejection noise if producer throws before awaiting consumeCompressed
   consumeCompressed.catch(() => {});
 
-  let rowCount = 0;
-  let binBytes = 0;
   try {
-    const binHeader = encodeBinHeader({
-      schemaVersion: cfMeta.schema_version,
-      catalogId: historyMeta.catalog_id,
-      incarnation,
-      snapshotSeq,
-      r2Prefix: cfMeta.r2_prefix,
-      bindingKey: historyMeta.binding_key,
-    });
-    await binUploader.writeHashed(binHeader);
-
-    let chunkBuf = `${JSON.stringify({
-      type: "header",
-      schema_version: cfMeta.schema_version,
-      catalog_id: bytesToHex(historyMeta.catalog_id),
-      incarnation,
-      snapshot_seq: snapshotSeq,
-      r2_prefix: cfMeta.r2_prefix,
-    })}\n`;
-
-    const flushChunk = async (force: boolean): Promise<void> => {
-      if (chunkBuf.length === 0 || (!force && chunkBuf.length < SNAPSHOT_CHUNK_CHARS)) {
-        return;
-      }
-      const encoded = TEXT_ENCODER.encode(chunkBuf);
-      chunkBuf = "";
-      await writer.write(encoded);
-    };
-
-    const BIN_BATCH_TARGET_BYTES = 1024 * 1024;
-    const flushBinBatch = async (tableId: number, batchRows: number): Promise<void> => {
-      if (batchRows === 0) {
-        return;
-      }
-      const batchHeader = new Uint8Array(10);
-      const dv = new DataView(batchHeader.buffer);
-      batchHeader[0] = 0x02;
-      batchHeader[1] = tableId;
-      dv.setUint32(2, batchRows, true);
-      dv.setUint32(6, binRowBuf.length(), true);
-      const frame = new Uint8Array(10 + binRowBuf.length());
-      frame.set(batchHeader, 0);
-      frame.set(binRowBuf.view(), 10);
-      binRowBuf.reset();
+    for (let i = 0; i < binFrames.length; i++) {
+      const frame = binFrames[i];
+      binFrames[i] = EMPTY_BYTES;
       await binUploader.writeHashed(frame);
-    };
-    const binRowBuf = new BinBuf(64 * 1024);
-    for (const spec of SNAPSHOT_TABLES) {
-      const tableId = SNAPSHOT_TABLE_IDS[spec.table];
-      let lastKeys: SqlStorageValue[] | null = null;
-      while (true) {
-        const rows = readTablePage(sql, spec, lastKeys);
-        if (rows.length === 0) {
-          break;
-        }
-        binRowBuf.reset();
-        let batchRows = 0;
-        for (const row of rows) {
-          if (batchRows > 0 && binRowBuf.length() >= BIN_BATCH_TARGET_BYTES) {
-            await flushBinBatch(tableId, batchRows);
-            batchRows = 0;
-          }
-          encodeBinRow(spec.table, row, binRowBuf);
-          batchRows += 1;
-          chunkBuf += `${JSON.stringify({
-            type: "row",
-            table: spec.table,
-            row: spec.mapRow(row),
-          })}\n`;
-          rowCount += 1;
-          if (chunkBuf.length >= SNAPSHOT_CHUNK_CHARS) {
-            await flushChunk(true);
-          }
-        }
-        await flushBinBatch(tableId, batchRows);
-        if (spec.orderCols.length === 0 || rows.length < SNAPSHOT_PAGE_ROWS) {
-          break;
-        }
-        const tail = rows[rows.length - 1];
-        lastKeys = spec.orderCols.map((col) => toBindKey(tail[col]));
-      }
+    }
+    for (let i = 0; i < ndjsonChunks.length; i++) {
+      const chunk = ndjsonChunks[i];
+      ndjsonChunks[i] = EMPTY_BYTES;
+      await writer.write(chunk);
     }
 
-    chunkBuf += `${JSON.stringify({
-      type: "footer",
-      snapshot_seq: snapshotSeq,
-      row_count: rowCount,
-    })}\n`;
-    await flushChunk(true);
+    if (!collected.sqlComplete) {
+      let chunkBuf = "";
+      const flushAsyncNdjson = async (force: boolean): Promise<void> => {
+        if (chunkBuf.length === 0 || (!force && chunkBuf.length < SNAPSHOT_CHUNK_CHARS)) {
+          return;
+        }
+        const encoded = TEXT_ENCODER.encode(chunkBuf);
+        chunkBuf = "";
+        await writer.write(encoded);
+      };
+
+      for (let tableIdx = collected.resumeTableIdx; tableIdx < SNAPSHOT_TABLES.length; tableIdx++) {
+        const spec = SNAPSHOT_TABLES[tableIdx];
+        const tableId = SNAPSHOT_TABLE_IDS[spec.table];
+        let lastKeys = tableIdx === collected.resumeTableIdx ? collected.resumeLastKeys : null;
+        while (true) {
+          const rows = readTablePage(sql, spec, lastKeys);
+          if (rows.length === 0) {
+            break;
+          }
+          binRowBuf.reset();
+          let batchRows = 0;
+          for (const row of rows) {
+            if (batchRows > 0 && binRowBuf.length() >= BIN_BATCH_TARGET_BYTES) {
+              await binUploader.writeHashed(buildBinBatchFrame(tableId, batchRows, binRowBuf));
+              batchRows = 0;
+            }
+            encodeBinRow(spec.table, row, binRowBuf);
+            batchRows += 1;
+            chunkBuf += `${JSON.stringify({
+              type: "row",
+              table: spec.table,
+              row: spec.mapRow(row),
+            })}\n`;
+            rowCount += 1;
+            if (chunkBuf.length >= SNAPSHOT_CHUNK_CHARS) {
+              await flushAsyncNdjson(true);
+            }
+          }
+          if (batchRows > 0) {
+            await binUploader.writeHashed(buildBinBatchFrame(tableId, batchRows, binRowBuf));
+          }
+          if (spec.orderCols.length === 0 || rows.length < SNAPSHOT_PAGE_ROWS) {
+            break;
+          }
+          const tail = rows[rows.length - 1];
+          lastKeys = spec.orderCols.map((col) => toBindKey(tail[col]));
+        }
+      }
+
+      notifySqlReadComplete();
+
+      chunkBuf += `${JSON.stringify({
+        type: "footer",
+        snapshot_seq: snapshotSeq,
+        row_count: rowCount,
+      })}\n`;
+      await flushAsyncNdjson(true);
+    }
+
     await writer.close();
     const [, finishedBinBytes] = await Promise.all([
       consumeCompressed,
@@ -616,19 +749,56 @@ export async function createSnapshot(
   };
 }
 
+export function acceptsGzipEncoding(acceptEncoding: string | null | undefined): boolean {
+  if (!acceptEncoding) {
+    return false;
+  }
+  for (const part of acceptEncoding.split(",")) {
+    const [codingRaw, ...params] = part.trim().split(";");
+    const coding = codingRaw.trim().toLowerCase();
+    if (coding !== "gzip" && coding !== "x-gzip") {
+      continue;
+    }
+    let q = 1;
+    for (const param of params) {
+      const eq = param.indexOf("=");
+      if (eq !== -1 && param.slice(0, eq).trim().toLowerCase() === "q") {
+        const parsed = Number.parseFloat(param.slice(eq + 1).trim());
+        if (Number.isFinite(parsed)) {
+          q = parsed;
+        }
+      }
+    }
+    if (q > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function fetchSnapshotStream(
   sql: SqlStorage,
   bucket: R2Bucket,
   seqParam: number | null,
-  format: "ndjson" | "bin" = "ndjson",
+  acceptGzipOrFormat: boolean | Headers | Request | "ndjson" | "bin" = false,
+  formatParam: "ndjson" | "bin" = "ndjson",
 ): Promise<{
   stream: ReadableStream<Uint8Array>;
   contentType: string;
+  compressed: boolean;
+  compressedBytes: number;
   snapshotSeq: number;
   snapshotKey: string;
   headSeq: number;
   incarnation: number;
 }> {
+  const format: "ndjson" | "bin" =
+    acceptGzipOrFormat === "ndjson" || acceptGzipOrFormat === "bin"
+      ? acceptGzipOrFormat
+      : formatParam;
+  const acceptGzip: boolean | Headers | Request =
+    acceptGzipOrFormat === "ndjson" || acceptGzipOrFormat === "bin" ? false : acceptGzipOrFormat;
+
   const { cfMeta, historyMeta } = requireInitialized(sql);
   const incarnation = historyMeta.catalog_incarnation;
 
@@ -651,8 +821,10 @@ export async function fetchSnapshotStream(
     const binObj = await bucket.get(binKey);
     if (binObj) {
       return {
-        stream: binObj.body,
+        stream: binObj.body as ReadableStream<Uint8Array>,
         contentType: BIN_SNAPSHOT_CONTENT_TYPE,
+        compressed: false,
+        compressedBytes: binObj.size,
         snapshotSeq: targetSeq,
         snapshotKey: binKey,
         headSeq: cfMeta.head_seq,
@@ -666,10 +838,37 @@ export async function fetchSnapshotStream(
     throw new StoreHttpError(404, "not_found", "snapshot object missing from R2");
   }
 
+  const wantsGzip =
+    typeof acceptGzip === "boolean"
+      ? acceptGzip
+      : acceptGzip instanceof Request
+        ? acceptsGzipEncoding(
+            acceptGzip.headers.get("X-Layerfs-Accept-Encoding") ??
+              acceptGzip.headers.get("Accept-Encoding"),
+          )
+        : acceptsGzipEncoding(
+            acceptGzip.get("X-Layerfs-Accept-Encoding") ?? acceptGzip.get("Accept-Encoding"),
+          );
+
+  if (wantsGzip) {
+    return {
+      stream: obj.body as ReadableStream<Uint8Array>,
+      contentType: "application/x-ndjson",
+      compressed: true,
+      compressedBytes: obj.size,
+      snapshotSeq: targetSeq,
+      snapshotKey: targetKey,
+      headSeq: cfMeta.head_seq,
+      incarnation,
+    };
+  }
+
   const decompressed = obj.body.pipeThrough(new DecompressionStream("gzip"));
   return {
     stream: decompressed,
     contentType: "application/x-ndjson",
+    compressed: false,
+    compressedBytes: obj.size,
     snapshotSeq: targetSeq,
     snapshotKey: targetKey,
     headSeq: cfMeta.head_seq,

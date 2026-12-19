@@ -669,19 +669,26 @@ describe("Challenger adversarial boundary & regression probes", () => {
     });
     expect(initStackA.status).toBe(200);
 
-    // Age agedOrphanA, agedOrphanB, agedOrphanSub past 120ms grace
-    await new Promise((resolve) => setTimeout(resolve, 160));
+    // Age agedOrphanA, agedOrphanB, agedOrphanSub past GRACE_MS using R2 uploaded timestamps
+    const GRACE_MS = 2_000;
+    const agedMeta = await env.PACKS_BUCKET.head(`prefixA/packs/${agedOrphanA}`);
+    expect(agedMeta).not.toBeNull();
+    const waitRun1Ms = Math.max(0, agedMeta!.uploaded.getTime() + GRACE_MS + 250 - Date.now());
+    if (waitRun1Ms > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitRun1Ms));
+    }
 
-    // Upload freshOrphanA right NOW (< 120ms grace)
+    // Upload freshOrphanA right NOW (< GRACE_MS grace)
     await env.PACKS_BUCKET.put(`prefixA/packs/${freshOrphanA}`, new Uint8Array(64).fill(7));
 
     const gcRun1 = await apiRequest(storeA, "/v1/gc/run", {
-      body: { grace_ms: 120 },
+      body: { grace_ms: GRACE_MS },
     });
     expect(gcRun1.status).toBe(200);
 
     const doStubA = env.STORE_DO.get(env.STORE_DO.idFromName(storeA));
     const status1 = { json: await drainGcAlarms(storeA, doStubA) };
+    const run1DoneMs = Date.now();
     expect(status1.json.state).toBe("idle");
     expect(status1.json.orphan_swept).toBe(1);
 
@@ -692,16 +699,24 @@ describe("Challenger adversarial boundary & regression probes", () => {
     expect(await env.PACKS_BUCKET.get(`prefixA/packs/non-hex-artifact`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefixB/packs/${agedOrphanB}`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefixA/sub/packs/${agedOrphanSub}`)).not.toBeNull();
-    // deadDigestA was marked with grace_until_ms = now + 120ms in Run 1, so still spared here
+    // deadDigestA was marked with grace_until_ms = now + GRACE_MS in Run 1, so still spared here
     expect(await env.PACKS_BUCKET.get(`prefixA/packs/${deadDigestA}`)).not.toBeNull();
 
     // Wait past grace_until_ms for deadDigestA & freshOrphanA, upload a brand new orphan, and run Run 2
-    await new Promise((resolve) => setTimeout(resolve, 160));
+    const freshMeta = await env.PACKS_BUCKET.head(`prefixA/packs/${freshOrphanA}`);
+    expect(freshMeta).not.toBeNull();
+    const waitRun2Ms = Math.max(
+      0,
+      Math.max(freshMeta!.uploaded.getTime(), run1DoneMs) + GRACE_MS + 250 - Date.now(),
+    );
+    if (waitRun2Ms > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitRun2Ms));
+    }
     const brandNewOrphanA = makeIdHex(2107);
     await env.PACKS_BUCKET.put(`prefixA/packs/${brandNewOrphanA}`, new Uint8Array(64).fill(8));
 
     const gcRun2 = await apiRequest(storeA, "/v1/gc/run", {
-      body: { grace_ms: 120 },
+      body: { grace_ms: GRACE_MS },
     });
     expect(gcRun2.status).toBe(200);
     const status2 = { json: await drainGcAlarms(storeA, doStubA) };
