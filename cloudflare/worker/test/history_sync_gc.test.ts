@@ -9,6 +9,23 @@ import {
   makePackDirectoryB64,
   makeTaggedHex,
 } from "./helpers";
+import { wasmCrc32c } from "../src/wasm";
+
+async function drainGcAlarms(
+  storeKey: string,
+  doStub: DurableObjectStub,
+): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    while (await runDurableObjectAlarm(doStub)) {
+      // drain any queued alarm immediately
+    }
+    const status = await apiRequest(storeKey, "/v1/gc/status", { method: "GET" });
+    if (status.json.state === "idle") {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
 
 describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", () => {
   it("executes full HistoryCatalog graph, counters, indexes, removals, sync & gzip snapshot roundtrip", async () => {
@@ -314,30 +331,29 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     expect(hbActive.status).toBe(200);
     expect(hbActive.json.active).toBe(true);
 
-    // Run 1 while mount-1 is active & orphan is within 500ms grace (pack 2 is pinned, so it doesn't enter pack_gc)
+    // Run 1 while mount-1 is active & orphan is within generous grace (pack 2 is pinned, so it doesn't enter pack_gc)
     const gcPinned = await apiRequest(storeA, "/v1/gc/run", {
-      body: { grace_ms: 500 },
+      body: { grace_ms: 60_000 },
     });
     expect(gcPinned.status).toBe(200);
 
     const doStub = env.STORE_DO.get(env.STORE_DO.idFromName(storeA));
-    while (await runDurableObjectAlarm(doStub)) {
-      // drain stepped GC alarm steps
-    }
+    await drainGcAlarms(storeA, doStub);
 
     const status1 = await apiRequest(storeA, "/v1/gc/status", { method: "GET" });
     expect(status1.status).toBe(200);
     expect(status1.json.state).toBe("idle");
     expect(status1.json.swept_packs).toBe(0);
     expect(status1.json.orphan_swept).toBe(0);
-    // Nothing swept while mount_lease is active and orphan is within 500ms grace
+    // Nothing swept while mount_lease is active and orphan is within grace
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${pack1Digest}`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${pack2Digest}`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${oldOrphanDigest}`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefix-beta/packs/${betaPackDigest}`)).not.toBeNull();
 
-    // Release lease so maxLeaseExp drops to 0, wait 180ms so oldOrphanDigest & pack2 exceed grace_ms=120,
+    // Release lease so maxLeaseExp drops to 0, age oldOrphanDigest past GRACE_MS using its R2 uploaded timestamp,
     // and upload freshOrphanDigest right before GC to prove grace guard preserves fresh R2 objects.
+    const GRACE_MS = 2_000;
     const rel = await apiRequest(storeA, "/v1/lease/heartbeat", {
       body: {
         lease_id: "mount-1",
@@ -347,18 +363,22 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     expect(rel.status).toBe(200);
     expect(rel.json.active).toBe(false);
 
-    await new Promise((resolve) => setTimeout(resolve, 180));
+    const oldMeta = await env.PACKS_BUCKET.head(`prefix-alpha/packs/${oldOrphanDigest}`);
+    expect(oldMeta).not.toBeNull();
+    const waitRun2Ms = Math.max(0, oldMeta!.uploaded.getTime() + GRACE_MS + 250 - Date.now());
+    if (waitRun2Ms > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitRun2Ms));
+    }
     await env.PACKS_BUCKET.put(`prefix-alpha/packs/${freshOrphanDigest}`, new Uint8Array(64).fill(8));
 
-    // Run 2: oldOrphanDigest (> 120ms old) is swept; pack 2 gets grace_until_ms = now + 120ms;
-    // freshOrphanDigest (< 120ms old) is protected by orphan grace!
+    // Run 2: oldOrphanDigest (> GRACE_MS old) is swept; pack 2 gets grace_until_ms = now + GRACE_MS;
+    // freshOrphanDigest (< GRACE_MS old) is protected by orphan grace!
     const gcRun2 = await apiRequest(storeA, "/v1/gc/run", {
-      body: { grace_ms: 120 },
+      body: { grace_ms: GRACE_MS },
     });
     expect(gcRun2.status).toBe(200);
-    while (await runDurableObjectAlarm(doStub)) {
-      // drain mark + sweep phases
-    }
+    await drainGcAlarms(storeA, doStub);
+    const run2DoneMs = Date.now();
 
     const status2 = await apiRequest(storeA, "/v1/gc/status", { method: "GET" });
     expect(status2.json.state).toBe("idle");
@@ -367,19 +387,25 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${freshOrphanDigest}`)).not.toBeNull();
     expect(await env.PACKS_BUCKET.get(`prefix-alpha/packs/${pack2Digest}`)).not.toBeNull();
 
-    // Wait 180ms past pack 2 & freshOrphanDigest grace windows, upload brandNewOrphan (0ms old),
+    // Wait past pack 2 & freshOrphanDigest grace windows, upload brandNewOrphan (0ms old),
     // and run Run 3 to sweep pack 2 + freshOrphanDigest while preserving brandNewOrphan, pack 1, and Store B.
+    const freshMeta = await env.PACKS_BUCKET.head(`prefix-alpha/packs/${freshOrphanDigest}`);
+    expect(freshMeta).not.toBeNull();
+    const waitRun3Ms = Math.max(
+      0,
+      Math.max(freshMeta!.uploaded.getTime(), run2DoneMs) + GRACE_MS + 250 - Date.now(),
+    );
+    if (waitRun3Ms > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitRun3Ms));
+    }
     const brandNewOrphanDigest = makeIdHex(600);
-    await new Promise((resolve) => setTimeout(resolve, 180));
     await env.PACKS_BUCKET.put(`prefix-alpha/packs/${brandNewOrphanDigest}`, new Uint8Array(64).fill(7));
 
     const gcRun3 = await apiRequest(storeA, "/v1/gc/run", {
-      body: { grace_ms: 120 },
+      body: { grace_ms: GRACE_MS },
     });
     expect(gcRun3.status).toBe(200);
-    while (await runDurableObjectAlarm(doStub)) {
-      // drain mark + sweep phases
-    }
+    await drainGcAlarms(storeA, doStub);
 
     const status3 = await apiRequest(storeA, "/v1/gc/status", { method: "GET" });
     expect(status3.json.state).toBe("idle");
@@ -463,21 +489,32 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     // 1. FilesystemRoot (role 10, LFS6FSR\0) -> inodeBranchId
     const fsRootVal = new Uint8Array(116);
     fsRootVal.set(new TextEncoder().encode("LFS6FSR\0"), 0);
-    new DataView(fsRootVal.buffer).setUint16(8, 1, false);
+    const fsRootDv = new DataView(fsRootVal.buffer);
+    fsRootDv.setUint16(8, 1, false);
     fsRootVal[10] = 6;
+    fsRootVal.set(
+      hexToU8("d9bc397d578dab71b49f0816eb2d4f3bc5699cfd755addef915a303b35748ee0"),
+      12,
+    );
+    fsRootVal.set(hexToU8(makeIdHex(7099)), 44);
+    fsRootDv.setBigUint64(76, 1n, false);
     fsRootVal.set(hexToU8(inodeBranchId), 84);
     const fsRootCanon = wrapLfso(fsRootVal);
 
-    // 2. InodeBranch (role 9, LFS6INT\0, role=8, level=1, count=1) -> inodeLeafId
-    const inodeBranchVal = new Uint8Array(31 + 40);
+    // 2. InodeBranch (role 9, LFS6INT\0, role=8, level=1, count=2) -> inodeLeafId
+    const inodeBranchVal = new Uint8Array(31 + 80);
     inodeBranchVal.set(new TextEncoder().encode("LFS6INT\0"), 0);
     const ibDv = new DataView(inodeBranchVal.buffer);
     ibDv.setUint16(8, 1, false);
     inodeBranchVal[10] = 8;
     inodeBranchVal[11] = 1;
-    ibDv.setUint16(13, 1, false);
+    ibDv.setUint16(13, 2, false);
+    ibDv.setBigUint64(15, 2n, false);
+    ibDv.setBigUint64(23, 162n, false);
     ibDv.setBigUint64(31, 1n, false);
     inodeBranchVal.set(hexToU8(inodeLeafId), 31 + 8);
+    ibDv.setBigUint64(71, 2n, false);
+    inodeBranchVal.set(hexToU8(inodeLeafId), 71 + 8);
     const inodeBranchCanon = wrapLfso(inodeBranchVal);
 
     // 3. InodeLeaf (role 6, pooled physical body: 44B prefix + 1 row (serial=1, ordinal=1)) -> via inode_value_block -> fileStateId
@@ -499,7 +536,7 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     ivContent[0] = 1; // format
     ivContent[1] = 1; // count = 1
     ivContent[2] = 1; // modes = 1
-    ivContent.set([0, 0, 0x81, 0xa4], 3); // mode
+    ivContent.set([0, 0, 0x01, 0xa4], 3); // portable mode 0o644
     let ivCur = 7;
     ivContent[ivCur++] = 0x81; // inline regular file
     ivContent[ivCur++] = 1; // ref_count = 1
@@ -510,12 +547,21 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     // 4 bytes nanos stay 0
     const ivBlockBody = new Uint8Array(ivContent.length + 4);
     ivBlockBody.set(ivContent, 0);
+    new DataView(ivBlockBody.buffer).setUint32(ivContent.length, wasmCrc32c(ivContent), true);
 
     // 4. FileState (role 5, LFS4MAP\0, tag=0x0a) -> extentLeafId
     const fsVal = new Uint8Array(93);
     fsVal.set(new TextEncoder().encode("LFS4MAP\0"), 0);
-    new DataView(fsVal.buffer).setUint16(8, 3, false);
+    const fsStateDv = new DataView(fsVal.buffer);
+    fsStateDv.setUint16(8, 3, false);
     fsVal[10] = 0x0a;
+    fsStateDv.setBigUint64(12, 8n, false);
+    fsStateDv.setBigUint64(20, 1n, false);
+    fsVal[28] = 0;
+    fsVal.set(
+      hexToU8("e99288f3bc4adea6901bcbb2b14c16f5f573c9cb436309a6cc73d51deb335a72"),
+      29,
+    );
     fsVal.set(hexToU8(extentLeafId), 61);
     const fsCanon = wrapLfso(fsVal);
 
@@ -526,6 +572,8 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     exDv.setUint16(8, 3, false);
     exVal[10] = 0x08;
     exDv.setUint16(13, 1, false);
+    exDv.setBigUint64(15, 8n, false);
+    exDv.setBigUint64(23, 1n, false);
     exVal.set(hexToU8(liveChunkId), 31);
     exDv.setUint32(31 + 36, 8, false);
     const exCanon = wrapLfso(exVal);
@@ -605,9 +653,7 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
     expect(gcRun.status).toBe(200);
 
     const doStub = env.STORE_DO.get(env.STORE_DO.idFromName(storeKey));
-    while (await runDurableObjectAlarm(doStub)) {
-      // drain mark_history -> mark_objects -> mark_packs -> sweep_packs -> sweep_orphans
-    }
+    await drainGcAlarms(storeKey, doStub);
 
     const status = await apiRequest(storeKey, "/v1/gc/status", { method: "GET" });
     expect(status.status).toBe(200);
@@ -625,5 +671,278 @@ describe("LayerfsStoreDO history ops, sync/snapshot gzip, leases & alarm GC", ()
       body: { op: "remove_layerstack", stack: stackId },
     });
     expect(remStack.status).toBe(200);
+  });
+
+  it("resolves multi-hop zstd pooled delta chains across intra-pack & cross-pack groups and handles truncated packs under R2 range reads", async () => {
+    const storeKey = "store-gc-zstd-delta-trunc";
+    await initStore(storeKey, makeHex(0x89, 16), "zstd-delta/");
+
+    const hexToU8 = (hex: string): Uint8Array => {
+      const out = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < out.length; i++) {
+        out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    };
+
+    const wrapLfso = (value: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(13 + value.length);
+      out.set([0x4c, 0x46, 0x53, 0x4f, 1], 0);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(5, value.length + 4, false);
+      dv.setUint32(9, value.length, false);
+      out.set(value, 13);
+      return out;
+    };
+
+    const makeExtentLeafCanon = (chunkIdHex: string): Uint8Array => {
+      const exVal = new Uint8Array(31 + 40);
+      exVal.set(new TextEncoder().encode("LFS4MAP\0"), 0);
+      const exDv = new DataView(exVal.buffer);
+      exDv.setUint16(8, 3, false);
+      exVal[10] = 0x08;
+      exDv.setUint16(13, 1, false);
+      exDv.setBigUint64(15, 8n, false);
+      exDv.setBigUint64(23, 1n, false);
+      exVal.set(hexToU8(chunkIdHex), 31);
+      exDv.setUint32(31 + 36, 8, false);
+      return wrapLfso(exVal);
+    };
+
+    // RFC 8878 single-segment raw zstd frame accepted by fzstd.decompress
+    const wrapZstdRawFrame = (raw: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(12 + raw.length);
+      out.set([0x28, 0xb5, 0x2f, 0xfd, 0xa0], 0);
+      new DataView(out.buffer).setUint32(5, raw.length, true);
+      const hdr24 = 1 | (raw.length << 3);
+      out[9] = hdr24 & 0xff;
+      out[10] = (hdr24 >> 8) & 0xff;
+      out[11] = (hdr24 >> 16) & 0xff;
+      out.set(raw, 12);
+      return out;
+    };
+
+    const buildMultiGroupPack = (
+      version: 24 | 25,
+      groupsRecords: ReadonlyArray<{ records: Uint8Array[]; zstd?: boolean }>,
+    ): { packBytes: Uint8Array; dirB64: string } => {
+      const encodedGroups: Array<{ encoded: Uint8Array; decodedLen: number; zstd: boolean }> = [];
+      for (const grp of groupsRecords) {
+        let areaLen = 0;
+        const ends: number[] = [];
+        for (const r of grp.records) {
+          areaLen += r.length;
+          ends.push(areaLen);
+        }
+        const body = new Uint8Array(4 + 4 * grp.records.length + areaLen);
+        const gdv = new DataView(body.buffer);
+        gdv.setUint32(0, grp.records.length, true);
+        let pos = 4 + 4 * grp.records.length;
+        for (let i = 0; i < grp.records.length; i++) {
+          gdv.setUint32(4 + 4 * i, ends[i], true);
+          body.set(grp.records[i], pos);
+          pos += grp.records[i].length;
+        }
+        const useZstd = grp.zstd === true;
+        encodedGroups.push({
+          encoded: useZstd ? wrapZstdRawFrame(body) : body,
+          decodedLen: body.length,
+          zstd: useZstd,
+        });
+      }
+
+      const dirLen = 24 + 16 * encodedGroups.length;
+      const totalBody = encodedGroups.reduce((acc, g) => acc + g.encoded.length, 0);
+      const totalLen = dirLen + totalBody;
+      const packBytes = new Uint8Array(totalLen);
+      packBytes.set([0x4c, 0x46, 0x50, 0x41, 0x43, 0x4b, 0x00, 0x00], 0);
+      const pdv = new DataView(packBytes.buffer);
+      pdv.setUint32(8, version, true);
+      pdv.setUint32(12, encodedGroups.length, true);
+      pdv.setUint32(16, totalLen, true);
+      pdv.setUint32(20, 0, true);
+
+      let offset = dirLen;
+      for (let i = 0; i < encodedGroups.length; i++) {
+        const g = encodedGroups[i];
+        const eOff = 24 + 16 * i;
+        pdv.setUint32(eOff, offset, true);
+        pdv.setUint32(eOff + 4, g.encoded.length, true);
+        pdv.setUint32(eOff + 8, g.decodedLen, true);
+        pdv.setUint32(eOff + 12, g.zstd ? 1 : 0, true);
+        packBytes.set(g.encoded, offset);
+        offset += g.encoded.length;
+      }
+
+      return {
+        packBytes,
+        dirB64: bytesToB64(packBytes.subarray(0, dirLen)),
+      };
+    };
+
+    const tagFull = (b: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(1 + b.length);
+      out[0] = 0;
+      out.set(b, 1);
+      return out;
+    };
+
+    // Pooled delta replacing 32-byte child ID at offset 13+31=44 of ExtentLeaf canonical body
+    const tagDeltaReplaceChild = (
+      baseIdHex: string,
+      baseCanon: Uint8Array,
+      newChildHex: string,
+    ): Uint8Array => {
+      const childOff = 13 + 31;
+      const tailOff = childOff + 32;
+      const tailLen = baseCanon.length - tailOff;
+      // 3 ops: copy [0..44], insert 32B newChild, copy [76..end]
+      const instr = new Uint8Array(9 + (5 + 32) + 9);
+      const idv = new DataView(instr.buffer);
+      let p = 0;
+      instr[p++] = 0;
+      idv.setUint32(p, 0, true);
+      idv.setUint32(p + 4, childOff, true);
+      p += 8;
+      instr[p++] = 1;
+      idv.setUint32(p, 32, true);
+      p += 4;
+      instr.set(hexToU8(newChildHex), p);
+      p += 32;
+      instr[p++] = 0;
+      idv.setUint32(p, tailOff, true);
+      idv.setUint32(p + 4, tailLen, true);
+
+      const rec = new Uint8Array(41 + instr.length);
+      rec[0] = 1;
+      rec.set(hexToU8(baseIdHex), 1);
+      const rdv = new DataView(rec.buffer);
+      rdv.setUint32(33, baseCanon.length, true);
+      rdv.setUint32(37, 3, true);
+      rec.set(instr, 41);
+      return rec;
+    };
+
+    const chunkRec = (payload: Uint8Array): Uint8Array => {
+      const out = new Uint8Array(5 + payload.length);
+      out[0] = 2;
+      new DataView(out.buffer).setUint32(1, payload.length, true);
+      out.set(payload, 5);
+      return out;
+    };
+
+    const baseChunkId = makeIdHex(7301);
+    const midChunkId = makeIdHex(7302);
+    const headChunkId = makeIdHex(7303);
+    const deadChunkId = makeIdHex(7304);
+    const truncHiddenChunkId = makeIdHex(7305);
+
+    const exBaseId = makeIdHex(7311);
+    const exMidId = makeIdHex(7312);
+    const exHeadId = makeIdHex(7313);
+    const exTruncId = makeIdHex(7314);
+
+    const exBaseCanon = makeExtentLeafCanon(baseChunkId);
+    const exMidCanon = makeExtentLeafCanon(midChunkId);
+    const exHeadCanon = makeExtentLeafCanon(headChunkId);
+    const exTruncCanon = makeExtentLeafCanon(truncHiddenChunkId);
+
+    // Pack 1: zstd multi-group pack containing exBase (group 0) and exMid delta->exBase (group 1)
+    const p1 = buildMultiGroupPack(24, [
+      { records: [tagFull(exBaseCanon)], zstd: true },
+      { records: [tagDeltaReplaceChild(exBaseId, exBaseCanon, midChunkId)], zstd: true },
+    ]);
+    // Pack 2: zstd multi-group pack with unused group 0 + exHead delta->exMid in group 1
+    const p2 = buildMultiGroupPack(24, [
+      { records: [tagFull(new Uint8Array(64).fill(0x33))], zstd: true },
+      { records: [tagDeltaReplaceChild(exMidId, exMidCanon, headChunkId)], zstd: true },
+    ]);
+    // Pack 3: live chunk referenced ONLY after applying 2-hop delta (exBase -> exMid -> exHead)
+    const p3 = buildMultiGroupPack(25, [{ records: [chunkRec(new Uint8Array(24).fill(0x11))] }]);
+    // Pack 4: dead chunk
+    const p4 = buildMultiGroupPack(25, [{ records: [chunkRec(new Uint8Array(24).fill(0x22))] }]);
+    // Pack 5: 2-group pack truncated in R2 inside group 1 (group 0 bytes are intact, but obj.size < dir.used!)
+    const p5Full = buildMultiGroupPack(24, [
+      { records: [tagFull(exTruncCanon)], zstd: false },
+      { records: [tagFull(new Uint8Array(180).fill(0x77))], zstd: false },
+    ]);
+    const p5TruncatedBytes = p5Full.packBytes.subarray(0, p5Full.packBytes.length - 40);
+
+    const d1 = makeIdHex(7401);
+    const d2 = makeIdHex(7402);
+    const d3 = makeIdHex(7403);
+    const d4 = makeIdHex(7404);
+    const d5 = makeIdHex(7405);
+
+    await env.PACKS_BUCKET.put(`zstd-delta/packs/${d1}`, p1.packBytes);
+    await env.PACKS_BUCKET.put(`zstd-delta/packs/${d2}`, p2.packBytes);
+    await env.PACKS_BUCKET.put(`zstd-delta/packs/${d3}`, p3.packBytes);
+    await env.PACKS_BUCKET.put(`zstd-delta/packs/${d4}`, p4.packBytes);
+    await env.PACKS_BUCKET.put(`zstd-delta/packs/${d5}`, p5TruncatedBytes);
+
+    await apiRequest(storeKey, "/v1/reserve", { body: { packs: 5 } });
+    const pub = await apiRequest(storeKey, "/v1/publish", {
+      body: {
+        packs: [
+          { pack_id: 1, domain: 0, digest: d1, length: p1.packBytes.length, directory_b64: p1.dirB64 },
+          { pack_id: 2, domain: 0, digest: d2, length: p2.packBytes.length, directory_b64: p2.dirB64 },
+          { pack_id: 3, domain: 1, digest: d3, length: p3.packBytes.length, directory_b64: p3.dirB64 },
+          { pack_id: 4, domain: 1, digest: d4, length: p4.packBytes.length, directory_b64: p4.dirB64 },
+          { pack_id: 5, domain: 0, digest: d5, length: p5Full.packBytes.length, directory_b64: p5Full.dirB64 },
+        ],
+        objects: [
+          { object_id: exBaseId, role: 3, canonical_length: exBaseCanon.length, pack_id: 1, group_number: 0, record_number: 0, base: null },
+          { object_id: exMidId, role: 3, canonical_length: exMidCanon.length, pack_id: 1, group_number: 1, record_number: 0, base: exBaseId },
+          { object_id: exHeadId, role: 3, canonical_length: exHeadCanon.length, pack_id: 2, group_number: 1, record_number: 0, base: exMidId },
+          { object_id: headChunkId, role: 2, canonical_length: 29 + 24, pack_id: 3, group_number: 0, record_number: 0, base: null },
+          { object_id: deadChunkId, role: 2, canonical_length: 29 + 24, pack_id: 4, group_number: 0, record_number: 0, base: null },
+          { object_id: exTruncId, role: 3, canonical_length: exTruncCanon.length, pack_id: 5, group_number: 0, record_number: 0, base: null },
+        ],
+      },
+    });
+    expect(pub.status).toBe(200);
+
+    // Anchor exHeadId in stack 1, and exTruncId (truncated pack 5) via mount lease
+    const stackId = makeTaggedHex(0x31, 88, 17);
+    await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "initialize_layerstack",
+        stack: stackId,
+        name: "zstd-delta-proj",
+        scope: makeIdHex(7501),
+        profile: makeIdHex(7502),
+        genesis_root: exHeadId,
+        logical: 0,
+      },
+    });
+    // Anchor exTruncId in a second stack so sweep_packs can run without active lease deferral
+    const stackTrunc = makeTaggedHex(0x31, 89, 17);
+    await apiRequest(storeKey, "/v1/history/op", {
+      body: {
+        op: "initialize_layerstack",
+        stack: stackTrunc,
+        name: "trunc-pack-proj",
+        scope: makeIdHex(7503),
+        profile: makeIdHex(7504),
+        genesis_root: exTruncId,
+        logical: 0,
+      },
+    });
+
+    const gcRun = await apiRequest(storeKey, "/v1/gc/run", { body: { grace_ms: 0 } });
+    expect(gcRun.status).toBe(200);
+    const doStub = env.STORE_DO.get(env.STORE_DO.idFromName(storeKey));
+    await drainGcAlarms(storeKey, doStub);
+
+    const status = await apiRequest(storeKey, "/v1/gc/status", { method: "GET" });
+    expect(status.json.state).toBe("idle");
+    expect(status.json.last_error).toBeNull();
+    // Dead Pack 4 swept; Pack 1, Pack 2, Pack 3 (discovered via 2-hop zstd delta), and truncated Pack 5 (kept live conservatively, decode skipped!) survive!
+    expect(status.json.swept_packs).toBe(1);
+    expect(await env.PACKS_BUCKET.get(`zstd-delta/packs/${d1}`)).not.toBeNull();
+    expect(await env.PACKS_BUCKET.get(`zstd-delta/packs/${d2}`)).not.toBeNull();
+    expect(await env.PACKS_BUCKET.get(`zstd-delta/packs/${d3}`)).not.toBeNull();
+    expect(await env.PACKS_BUCKET.get(`zstd-delta/packs/${d4}`)).toBeNull();
+    expect(await env.PACKS_BUCKET.get(`zstd-delta/packs/${d5}`)).not.toBeNull();
   });
 });

@@ -28,6 +28,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 static REHYDRATE_NONCE: AtomicU64 = AtomicU64::new(1);
+const MAX_READER_CONNS: usize = 8;
 
 pub(crate) fn store_hash(store_key: &str) -> String {
     let digest = Sha256::digest(store_key.as_bytes());
@@ -46,7 +47,7 @@ pub(crate) struct LocalCatalog {
     binding_key: Mutex<Option<Vec<u8>>>,
     sync_lock: Mutex<()>,
     writer: Mutex<Option<Connection>>,
-    reader: Mutex<Option<Connection>>,
+    readers: Mutex<(u64, Vec<Connection>)>,
     applied_seq: AtomicU64,
     last_stats: Mutex<CatalogOpenStats>,
 }
@@ -67,7 +68,7 @@ impl LocalCatalog {
             binding_key: Mutex::new(meta.binding_key.clone()),
             sync_lock: Mutex::new(()),
             writer: Mutex::new(None),
-            reader: Mutex::new(None),
+            readers: Mutex::new((1, Vec::with_capacity(MAX_READER_CONNS))),
             applied_seq: AtomicU64::new(0),
             last_stats: Mutex::new(CatalogOpenStats::default()),
         };
@@ -304,9 +305,19 @@ impl LocalCatalog {
     }
 
     fn ensure_reader_open_locked(&self) -> Result<(), BackendError> {
-        let mut r = self.reader.lock().map_err(|_| BackendError::Integrity)?;
-        if r.is_none() {
-            *r = Some(open_reader_connection(&self.db_path)?);
+        let needs_seed = self
+            .readers
+            .lock()
+            .map_err(|_| BackendError::Integrity)?
+            .1
+            .is_empty();
+        if needs_seed {
+            let conn = open_reader_connection(&self.db_path)?;
+            if let Ok(mut pool) = self.readers.lock() {
+                if pool.1.len() < MAX_READER_CONNS {
+                    pool.1.push(conn);
+                }
+            }
         }
         Ok(())
     }
@@ -315,8 +326,9 @@ impl LocalCatalog {
         if let Ok(mut w) = self.writer.lock() {
             *w = None;
         }
-        if let Ok(mut r) = self.reader.lock() {
-            *r = None;
+        if let Ok(mut pool) = self.readers.lock() {
+            pool.0 = pool.0.wrapping_add(1);
+            pool.1.clear();
         }
     }
 
@@ -401,6 +413,9 @@ impl LocalCatalog {
         // Seal staging cleanly in WAL mode with zero sidecars before atomic rename,
         // and checkpoint/close any prior catalog.sqlite via SQLite itself (no manual sidecar unlink).
         seal_staging_as_wal(stage_conn)?;
+        if let Ok(mut pool) = self.readers.lock() {
+            pool.1.clear();
+        }
         prepare_existing_catalog_for_replace(&self.db_path)?;
         fs::rename(&staging, &self.db_path).map_err(|_| BackendError::Rejected)?;
         staging_guard.armed = false;
@@ -408,8 +423,10 @@ impl LocalCatalog {
         // closing the write handle under `catalog.rehydrate.lock` never triggers last-close WAL teardown races.
         let wal_init_conn = open_connection(&self.db_path, false)?;
         let reader_conn = open_reader_connection(&self.db_path)?;
-        if let Ok(mut r) = self.reader.lock() {
-            *r = Some(reader_conn);
+        if let Ok(mut pool) = self.readers.lock() {
+            pool.0 = pool.0.wrapping_add(1);
+            pool.1.clear();
+            pool.1.push(reader_conn);
         }
         if base_seq < meta.head_seq {
             if let Ok(mut w) = self.writer.lock() {
@@ -669,16 +686,25 @@ impl LocalCatalog {
         }
     }
 
-    fn with_reader_conn<T>(
+    pub(crate) fn with_reader_conn<T>(
         &self,
         f: impl FnOnce(&mut Connection) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        let mut guard = self.reader.lock().map_err(|_| BackendError::Integrity)?;
-        if guard.is_none() {
-            *guard = Some(open_reader_connection(&self.db_path)?);
-        }
-        let conn = guard.as_mut().ok_or(BackendError::Integrity)?;
-        f(conn)
+        let (epoch, maybe_conn) = {
+            let mut pool = self.readers.lock().map_err(|_| BackendError::Integrity)?;
+            (pool.0, pool.1.pop())
+        };
+        let conn = match maybe_conn {
+            Some(c) => c,
+            None => open_reader_connection(&self.db_path)?,
+        };
+        let mut lease = ReaderLease {
+            catalog: self,
+            epoch,
+            conn: Some(conn),
+        };
+        let conn_ref = lease.conn.as_mut().ok_or(BackendError::Integrity)?;
+        f(conn_ref)
     }
 
     fn with_writer_conn_locked<T>(
@@ -717,6 +743,28 @@ impl LocalCatalog {
                 .map_err(rows::error)?;
             Ok((page_count.max(0) as u64) * (page_size.max(0) as u64))
         })
+    }
+}
+
+struct ReaderLease<'a> {
+    catalog: &'a LocalCatalog,
+    epoch: u64,
+    conn: Option<Connection>,
+}
+
+impl Drop for ReaderLease<'_> {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if !conn.is_autocommit() {
+            return;
+        }
+        if let Ok(mut pool) = self.catalog.readers.lock() {
+            if pool.0 == self.epoch && pool.1.len() < MAX_READER_CONNS {
+                pool.1.push(conn);
+            }
+        }
     }
 }
 

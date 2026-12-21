@@ -615,6 +615,11 @@ async function startEphemeralWranglerDev() {
     ...process.env,
     NODE_OPTIONS: `--dns-result-order=ipv4first${process.env.NODE_OPTIONS ? ` ${process.env.NODE_OPTIONS}` : ""}`,
   };
+  execFileSync(process.execPath, [path.join(workerDir, "scripts", "build-wasm.mjs")], {
+    cwd: workerDir,
+    env,
+    stdio: "inherit",
+  });
   const child = spawn(
     wranglerBin,
     [

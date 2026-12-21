@@ -8,6 +8,7 @@ import {
   toBytes,
   toOptBytes,
 } from "./types";
+import { wasmDecodePlaceTokens, wasmEvaluateSharedLiveness } from "./wasm";
 
 export type GcIntentKind = "mount" | "init" | "merge" | "removal" | "compaction";
 export type GcScopeKind = "store" | "project" | "branch";
@@ -108,80 +109,10 @@ export function decodePlaceTokens(evidence: string | null): {
   machine_incarnation: string | null;
   sandbox_generation: string | null;
 } {
-  if (!evidence || !evidence.startsWith("place:v1;")) {
+  if (!evidence) {
     return { machine_incarnation: null, sandbox_generation: null };
   }
-  const rest = evidence.slice("place:v1;".length);
-  let inc: string | null = null;
-  let gen: string | null = null;
-  for (const part of rest.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq <= 0) {
-      return { machine_incarnation: null, sandbox_generation: null };
-    }
-    const key = part.slice(0, eq);
-    const val = part.slice(eq + 1);
-    if (!val) {
-      return { machine_incarnation: null, sandbox_generation: null };
-    }
-    if (key === "inc" && inc === null) {
-      inc = val;
-    } else if (key === "gen" && gen === null) {
-      gen = val;
-    } else {
-      return { machine_incarnation: null, sandbox_generation: null };
-    }
-  }
-  return { machine_incarnation: inc, sandbox_generation: gen };
-}
-
-function parseOrderedParts(
-  text: string,
-): { label: string; ms: bigint; nonce: string } | null {
-  if (!text.startsWith("p1:")) {
-    return null;
-  }
-  const rest = text.slice(3);
-  const firstColon = rest.indexOf(":");
-  if (firstColon <= 0) {
-    return null;
-  }
-  const label = rest.slice(0, firstColon);
-  const dot = label.indexOf(".");
-  if (dot <= 0 || dot >= label.length - 1) {
-    return null;
-  }
-  const tail = rest.slice(firstColon + 1);
-  const secondColon = tail.indexOf(":");
-  if (secondColon <= 0) {
-    return null;
-  }
-  const msStr = tail.slice(0, secondColon);
-  const nonce = tail.slice(secondColon + 1);
-  if (!nonce || !/^\d+$/.test(msStr)) {
-    return null;
-  }
-  return { label, ms: BigInt(msStr), nonce };
-}
-
-type PlaceOrder = "equal" | "older" | "newer" | "unordered" | "foreign";
-
-function comparePlace(recorded: string, current: string): PlaceOrder {
-  if (recorded === current) {
-    return "equal";
-  }
-  const r = parseOrderedParts(recorded);
-  const c = parseOrderedParts(current);
-  if (r && c && r.label === c.label) {
-    if (r.ms < c.ms) {
-      return "older";
-    }
-    if (r.ms > c.ms) {
-      return "newer";
-    }
-    return "unordered";
-  }
-  return "foreign";
+  return wasmDecodePlaceTokens(evidence);
 }
 
 export function evaluateSharedLiveness(
@@ -216,35 +147,13 @@ export function evaluateSharedLiveness(
     currentInc = fallbackMachine.incarnation;
   }
 
-  let verdict: Liveness = "live";
-  if (intent.machine_incarnation && currentInc) {
-    const order = comparePlace(intent.machine_incarnation, currentInc);
-    if (order === "older" || order === "newer" || order === "unordered") {
-      verdict = "uncertain";
-    }
-  }
-  if (verdict === "live" && intent.sandbox_generation) {
-    if (currentGen) {
-      const order = comparePlace(intent.sandbox_generation, currentGen);
-      if (order === "equal") {
-        if (retiredGen) {
-          const retOrder = comparePlace(intent.sandbox_generation, retiredGen);
-          if (retOrder === "equal" || retOrder === "older" || retOrder === "unordered") {
-            verdict = "uncertain";
-          }
-        }
-      } else if (order !== "foreign") {
-        verdict = "uncertain";
-      }
-    } else if (retiredGen) {
-      const retOrder = comparePlace(intent.sandbox_generation, retiredGen);
-      if (retOrder !== "foreign") {
-        verdict = "uncertain";
-      }
-    }
-  }
-  // On a shared Store (DO + R2), place proof is never auto-settled as dead.
-  return verdict;
+  return wasmEvaluateSharedLiveness(
+    intent.machine_incarnation,
+    intent.sandbox_generation,
+    currentInc,
+    currentGen,
+    retiredGen,
+  );
 }
 
 interface StoredIntentRow {

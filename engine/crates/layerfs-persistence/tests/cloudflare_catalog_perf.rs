@@ -10,9 +10,10 @@ use layerfs_history::{
     HistoryName, LayerId, LayerStackId, NodeId,
 };
 use layerfs_persistence::internals::cloudflare::{b64_roundtrip, json_roundtrip};
-use layerfs_persistence::{CloudflareHandles, CloudflareR2Config, CloudflareSelection};
+use layerfs_persistence::{CloudflareHandles, CloudflareR2Config, CloudflareSelection, Fused};
+use layerfs_storage::location::LocatedChains;
 use layerfs_storage::port::acquisition::Acquisition;
-use layerfs_storage::port::{PackPersistence, PersistenceError};
+use layerfs_storage::port::{PackPersistence, PersistenceError, Reserve};
 use layerfs_storage::StoragePolicy;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -61,6 +62,12 @@ struct MockState {
     changes: Vec<(u64, String, String)>,
     snapshot_rows: Vec<String>,
     next_serial: i64,
+    next_pack_id: i64,
+    next_ordinal: u64,
+    active_lane_token: Option<String>,
+    force_next_fused_race: bool,
+    serve_gzip_snapshot: Option<Vec<u8>>,
+    last_snapshot_accept_gzip: bool,
     stack_id_hex: String,
     stack_name: String,
     genesis_layer_hex: String,
@@ -91,6 +98,8 @@ impl MockDo {
         listener.set_nonblocking(true).unwrap();
         let state = Arc::new(Mutex::new(MockState {
             next_serial: 1,
+            next_pack_id: 1,
+            next_ordinal: 1,
             trace_salt_hex: "11".repeat(32),
             ..Default::default()
         }));
@@ -106,8 +115,14 @@ impl MockDo {
                         let st_conn = Arc::clone(&st_bg);
                         std::thread::spawn(move || {
                             let mut reader = BufReader::new(stream.try_clone().unwrap());
-                            while let Some((method, target, body)) = read_req(&mut reader) {
-                                let reply = handle_req(&method, &target, &body, &st_conn);
+                            while let Some(req) = read_req(&mut reader) {
+                                let reply = handle_req(
+                                    &req.method,
+                                    &req.target,
+                                    &req.headers,
+                                    &req.body,
+                                    &st_conn,
+                                );
                                 let Some(bytes) = reply else {
                                     break;
                                 };
@@ -134,7 +149,14 @@ impl Drop for MockDo {
     }
 }
 
-fn read_req(reader: &mut BufReader<std::net::TcpStream>) -> Option<(String, String, Vec<u8>)> {
+struct ParsedReq {
+    method: String,
+    target: String,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_req(reader: &mut BufReader<std::net::TcpStream>) -> Option<ParsedReq> {
     let mut first = String::new();
     if reader.read_line(&mut first).ok()? == 0 {
         return None;
@@ -143,6 +165,7 @@ fn read_req(reader: &mut BufReader<std::net::TcpStream>) -> Option<(String, Stri
     let method = parts.next()?.to_owned();
     let target = parts.next()?.to_owned();
     let mut len = 0usize;
+    let mut headers = BTreeMap::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -155,11 +178,17 @@ fn read_req(reader: &mut BufReader<std::net::TcpStream>) -> Option<(String, Stri
             if k.eq_ignore_ascii_case("content-length") {
                 len = v.trim().parse().unwrap_or(0);
             }
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).ok()?;
-    Some((method, target, body))
+    Some(ParsedReq {
+        method,
+        target,
+        headers,
+        body,
+    })
 }
 
 fn json_str_field(body: &str, key: &str) -> Option<String> {
@@ -182,6 +211,7 @@ fn json_u64_field(body: &str, key: &str) -> Option<u64> {
 fn handle_req(
     method: &str,
     target: &str,
+    req_headers: &BTreeMap<String, String>,
     body: &[u8],
     state: &Arc<Mutex<MockState>>,
 ) -> Option<Vec<u8>> {
@@ -192,6 +222,7 @@ fn handle_req(
     *st.counts
         .entry(format!("{method} {path_only}"))
         .or_insert(0) += 1;
+    let mut extra_resp_hdr = String::new();
 
     let (status, ct, resp_body) = match (method, path_only) {
         ("POST", "/v1/init") => {
@@ -293,27 +324,36 @@ fn handle_req(
             )
         }
         ("GET", "/v1/snapshot") => {
-            let mut out = format!(
-                "{{\"type\":\"header\",\"snapshot_seq\":{},\"schema_version\":1}}\n",
-                st.snapshot_seq
-            );
-            out.push_str(&format!(
-                "{{\"type\":\"row\",\"table\":\"store_policy\",\"row\":{{\"schema_version\":1,\"format_profile\":1,\"small_file_threshold_bytes\":131072,\"whole_file_delta_max_depth\":16,\"chunk_delta_max_depth\":16,\"metadata_delta_max_depth\":8,\"next_pack_id\":1,\"next_ordinal\":1,\"trace_salt\":\"{}\"}}}}\n",
-                st.trace_salt_hex
-            ));
-            out.push_str(&format!(
-                "{{\"type\":\"row\",\"table\":\"history_meta\",\"row\":{{\"catalog_id\":\"{}\",\"catalog_incarnation\":1,\"binding_key\":\"{}\",\"identity_format\":3,\"schema_version\":1,\"next_history_serial\":{},\"schema_source\":\"cf\",\"schema_definition\":\"1\"}}}}\n",
-                st.catalog_id_hex, st.binding_hex, st.next_serial
-            ));
-            for row in &st.snapshot_rows {
-                out.push_str(row);
-                out.push('\n');
+            let accepts_gz = req_headers
+                .get("accept-encoding")
+                .is_some_and(|v| v.contains("gzip"));
+            st.last_snapshot_accept_gzip = accepts_gz;
+            if let (true, Some(gz_bytes)) = (accepts_gz, st.serve_gzip_snapshot.clone()) {
+                extra_resp_hdr.push_str("Content-Encoding: gzip\r\n");
+                ("200 OK", "application/x-ndjson", gz_bytes)
+            } else {
+                let mut out = format!(
+                    "{{\"type\":\"header\",\"snapshot_seq\":{},\"schema_version\":1}}\n",
+                    st.snapshot_seq
+                );
+                out.push_str(&format!(
+                    "{{\"type\":\"row\",\"table\":\"store_policy\",\"row\":{{\"schema_version\":1,\"format_profile\":1,\"small_file_threshold_bytes\":131072,\"whole_file_delta_max_depth\":16,\"chunk_delta_max_depth\":16,\"metadata_delta_max_depth\":8,\"next_pack_id\":1,\"next_ordinal\":1,\"trace_salt\":\"{}\"}}}}\n",
+                    st.trace_salt_hex
+                ));
+                out.push_str(&format!(
+                    "{{\"type\":\"row\",\"table\":\"history_meta\",\"row\":{{\"catalog_id\":\"{}\",\"catalog_incarnation\":1,\"binding_key\":\"{}\",\"identity_format\":3,\"schema_version\":1,\"next_history_serial\":{},\"schema_source\":\"cf\",\"schema_definition\":\"1\"}}}}\n",
+                    st.catalog_id_hex, st.binding_hex, st.next_serial
+                ));
+                for row in &st.snapshot_rows {
+                    out.push_str(row);
+                    out.push('\n');
+                }
+                out.push_str(&format!(
+                    "{{\"type\":\"footer\",\"snapshot_seq\":{}}}\n",
+                    st.snapshot_seq
+                ));
+                ("200 OK", "application/x-ndjson", out.into_bytes())
             }
-            out.push_str(&format!(
-                "{{\"type\":\"footer\",\"snapshot_seq\":{}}}\n",
-                st.snapshot_seq
-            ));
-            ("200 OK", "application/x-ndjson", out.into_bytes())
         }
         ("POST", "/v1/lease/heartbeat") => (
             "200 OK",
@@ -379,49 +419,164 @@ fn handle_req(
                 )
             }
         }
-        ("POST", "/v1/commit/fused") => {
-            let branch = json_str_field(body_str, "branch").unwrap();
-            let base_hex = json_str_field(body_str, "expected_base").unwrap();
-            let root = json_str_field(body_str, "candidate_root").unwrap();
-            let attempt = json_str_field(body_str, "attempt").unwrap();
-            let branch_id = BranchId::from_slice(&hex_dec(&branch)).unwrap();
-            let base_id = LayerId::from_slice(&hex_dec(&base_hex)).unwrap();
-            let root_oid = ObjectId::from_bytes(&hex_dec(&root)).unwrap();
-            let attempt_id = CommitAttempt::from_slice(&hex_dec(&attempt)).unwrap();
-            let meta = CommitMeta {
-                branch: Some(branch_id),
-                via: CommitVia::Workspace,
-                message: None,
-                merged_from: None,
-                time_ms: 1000,
-                statistics: CommitStatistics::default(),
-                lww: Vec::new(),
-                lww_truncated: false,
-                units: Vec::new(),
-                displaced: None,
-                attempt: Some(attempt_id),
-                caller: None,
-            };
-            let cid = CommitId::derive(root_oid, None, base_id, None, &meta);
-            let cid_hex = hex_enc(cid.as_slice());
-            let serial = st.next_serial;
-            st.next_serial += 1;
+        ("POST", "/v1/reserve") => {
+            let packs = json_u64_field(body_str, "packs").unwrap_or(0) as i64;
+            let ords = json_u64_field(body_str, "ordinals").unwrap_or(0);
+            let fp = st.next_pack_id;
+            let fo = st.next_ordinal;
+            st.next_pack_id += packs;
+            st.next_ordinal += ords;
             st.head_seq += 1;
             let seq = st.head_seq;
-            let stack = st.stack_id_hex.clone();
             let payload = format!(
-                r#"{{"publication":null,"binding_hint_blocks":[],"commit":{{"commit_id":"{cid_hex}","layer_stack_id":"{stack}","root_id":"{root}","parent_commit_id":null,"base_layer_id":"{base_hex}","second_parent_id":null,"branch_id":"{branch}","via":1,"message":null,"merged_from_id":null,"created_ms":1000,"logical":0,"new_canonical":0,"new_stored":0,"new_metadata":0,"lww_b64":"","displaced_id":null,"attempt":"{attempt}","history_serial":{serial},"caller":null}},"commit_lineage":{{"commit_id":"{cid_hex}","run":"{cid_hex}","depth":1,"newest":{serial},"merged":null}},"branch_advance":{{"branch_id":"{branch}","head_commit_id":"{cid_hex}"}}}}"#
+                r#"{{"next_pack_id":{},"next_ordinal":{}}}"#,
+                st.next_pack_id, st.next_ordinal
             );
             st.changes
-                .push((seq, "commit_fused".to_owned(), payload.clone()));
+                .push((seq, "reserve".to_owned(), payload.clone()));
             (
                 "200 OK",
                 "application/json",
                 format!(
-                    r#"{{"outcome":"committed","commit_id":"{cid_hex}","history_serial":{serial},"displaced_id":null,"created_ms":1000,"head_seq":{seq},"incarnation":1,"change_entries":[{{"seq":{seq},"kind":"commit_fused","payload":{payload},"created_ms":100}}]}}"#
+                    r#"{{"first_pack_id":{fp},"first_ordinal":{fo},"head_seq":{seq},"incarnation":1,"change_entries":[{{"seq":{seq},"kind":"reserve","payload":{payload},"created_ms":100}}]}}"#
                 )
                 .into_bytes(),
             )
+        }
+        ("POST", "/v1/lane/hold") => {
+            let tok = format!("lane-tok-{}", st.head_seq + 1);
+            st.active_lane_token = Some(tok.clone());
+            if body_str.contains("\"reserve\":") {
+                let packs = json_u64_field(body_str, "packs").unwrap_or(0) as i64;
+                let ords = json_u64_field(body_str, "ordinals").unwrap_or(0);
+                let fp = st.next_pack_id;
+                let fo = st.next_ordinal;
+                st.next_pack_id += packs;
+                st.next_ordinal += ords;
+                st.head_seq += 1;
+                let seq = st.head_seq;
+                let payload = format!(
+                    r#"{{"next_pack_id":{},"next_ordinal":{}}}"#,
+                    st.next_pack_id, st.next_ordinal
+                );
+                st.changes
+                    .push((seq, "reserve".to_owned(), payload.clone()));
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"{{"owner_token":"{tok}","expires_ms":9999999999,"unmoved":true,"reserved":{{"first_pack_id":{fp},"packs":{packs},"first_ordinal":{fo},"ordinals":{ords}}},"head_seq":{seq},"incarnation":1,"change_entries":[{{"seq":{seq},"kind":"reserve","payload":{payload},"created_ms":100}}]}}"#
+                    )
+                    .into_bytes(),
+                )
+            } else {
+                let seq = st.head_seq;
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"{{"owner_token":"{tok}","expires_ms":9999999999,"unmoved":true,"head_seq":{seq},"incarnation":1,"change_entries":[]}}"#
+                    )
+                    .into_bytes(),
+                )
+            }
+        }
+        ("POST", "/v1/lane/pass") => {
+            let tok = json_str_field(body_str, "owner_token").unwrap_or_default();
+            let released = if st.active_lane_token.as_deref() == Some(tok.as_str()) {
+                st.active_lane_token = None;
+                true
+            } else {
+                false
+            };
+            let seq = st.head_seq;
+            (
+                "200 OK",
+                "application/json",
+                format!(
+                    r#"{{"ok":true,"released":{released},"head_seq":{seq},"incarnation":1,"change_entries":[]}}"#
+                )
+                .into_bytes(),
+            )
+        }
+        ("POST", "/v1/commit/fused") => {
+            if st.force_next_fused_race {
+                st.force_next_fused_race = false;
+                let seq = st.head_seq;
+                (
+                    "409 Conflict",
+                    "application/json",
+                    format!(
+                        r#"{{"outcome":"race","reason":"forced_race","head_seq":{seq},"incarnation":1,"change_entries":[]}}"#
+                    )
+                    .into_bytes(),
+                )
+            } else {
+                let branch = json_str_field(body_str, "branch").unwrap();
+                let base_hex = json_str_field(body_str, "expected_base").unwrap();
+                let parent_hex = json_str_field(body_str, "expected_head");
+                let root = json_str_field(body_str, "candidate_root").unwrap();
+                let attempt = json_str_field(body_str, "attempt").unwrap();
+                let lane_tok = json_str_field(body_str, "lane_token");
+                let release_lane = body_str.contains("\"release_lane\":true");
+                let branch_id = BranchId::from_slice(&hex_dec(&branch)).unwrap();
+                let base_id = LayerId::from_slice(&hex_dec(&base_hex)).unwrap();
+                let parent_id = parent_hex
+                    .as_deref()
+                    .map(|h| CommitId::from_slice(&hex_dec(h)).unwrap());
+                let root_oid = ObjectId::from_bytes(&hex_dec(&root)).unwrap();
+                let attempt_id = CommitAttempt::from_slice(&hex_dec(&attempt)).unwrap();
+                let meta = CommitMeta {
+                    branch: Some(branch_id),
+                    via: CommitVia::Workspace,
+                    message: None,
+                    merged_from: None,
+                    time_ms: 1000,
+                    statistics: CommitStatistics::default(),
+                    lww: Vec::new(),
+                    lww_truncated: false,
+                    units: Vec::new(),
+                    displaced: None,
+                    attempt: Some(attempt_id),
+                    caller: None,
+                };
+                let cid = CommitId::derive(root_oid, parent_id, base_id, None, &meta);
+                let cid_hex = hex_enc(cid.as_slice());
+                let parent_json = match &parent_hex {
+                    Some(p) => format!("\"{p}\""),
+                    None => "null".to_owned(),
+                };
+                let serial = st.next_serial;
+                st.next_serial += 1;
+                st.head_seq += 1;
+                let seq = st.head_seq;
+                let stack = st.stack_id_hex.clone();
+                let lane_rel_field = if release_lane {
+                    let released = match (&lane_tok, &st.active_lane_token) {
+                        (Some(t), Some(act)) if t == act => {
+                            st.active_lane_token = None;
+                            true
+                        }
+                        _ => false,
+                    };
+                    format!(",\"lane_released\":{released}")
+                } else {
+                    String::new()
+                };
+                let payload = format!(
+                    r#"{{"publication":null,"binding_hint_blocks":[],"commit":{{"commit_id":"{cid_hex}","layer_stack_id":"{stack}","root_id":"{root}","parent_commit_id":{parent_json},"base_layer_id":"{base_hex}","second_parent_id":null,"branch_id":"{branch}","via":1,"message":null,"merged_from_id":null,"created_ms":1000,"logical":0,"new_canonical":0,"new_stored":0,"new_metadata":0,"lww_b64":"","displaced_id":null,"attempt":"{attempt}","history_serial":{serial},"caller":null}},"commit_lineage":{{"commit_id":"{cid_hex}","run":"{cid_hex}","depth":1,"newest":{serial},"merged":null}},"branch_advance":{{"branch_id":"{branch}","head_commit_id":"{cid_hex}"}}}}"#
+                );
+                st.changes
+                    .push((seq, "commit_fused".to_owned(), payload.clone()));
+                (
+                    "200 OK",
+                    "application/json",
+                    format!(
+                        r#"{{"outcome":"committed","commit_id":"{cid_hex}","history_serial":{serial},"displaced_id":null,"created_ms":1000,"head_seq":{seq},"incarnation":1{lane_rel_field},"change_entries":[{{"seq":{seq},"kind":"commit_fused","payload":{payload},"created_ms":100}}]}}"#
+                    )
+                    .into_bytes(),
+                )
+            }
         }
         _ => (
             "404 Not Found",
@@ -431,7 +586,7 @@ fn handle_req(
     };
 
     let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\n{extra_resp_hdr}Content-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         resp_body.len()
     )
     .into_bytes();
@@ -440,7 +595,7 @@ fn handle_req(
 }
 
 fn hex_enc(bytes: &[u8]) -> String {
-    use std::fmt::Write;
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for b in bytes {
         let _ = write!(out, "{b:02x}");
@@ -911,4 +1066,436 @@ fn codec_differential_json_and_base64_and_escape_edge_cases() {
     let out = json_roundtrip(sample).unwrap();
     let out2 = json_roundtrip(&out).unwrap();
     assert_eq!(out, out2);
+}
+
+fn gzip_compress_cli(raw: &[u8]) -> Vec<u8> {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("gzip")
+        .arg("-c")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn gzip");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(raw)
+        .expect("write gzip stdin");
+    let out = child.wait_with_output().expect("wait gzip");
+    assert!(out.status.success(), "gzip failed");
+    out.stdout
+}
+
+#[test]
+fn global_do_kept_pool_reuses_sockets_across_handle_opens_and_isolates_ports() {
+    let srv1 = MockDo::start();
+    let srv2 = MockDo::start();
+    let dir1 = TempDir::new("pool-1");
+    let dir2 = TempDir::new("pool-2");
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"pool-binding-key".to_vec(),
+        cursor_key: [0x51; 32],
+    };
+
+    let created = CloudflareHandles::create(
+        &selection(srv1.port, dir1.path()),
+        StoragePolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    created.close();
+    drop(created);
+    assert_eq!(
+        srv1.state.lock().unwrap().accepts,
+        1,
+        "initial create must open 1 socket and donate it on drop"
+    );
+
+    // 5 sequential open_read_only + drop cycles must reuse the warm pooled socket (0 new connects!).
+    for iter in 0..5 {
+        let ro = CloudflareHandles::open_read_only(
+            &selection(srv1.port, dir1.path()),
+            &cfg.binding_key,
+            cfg.cursor_key,
+        )
+        .unwrap();
+        let diag = ro.diagnostics().unwrap();
+        assert_eq!(
+            diag.connect_ns, 0,
+            "iteration {iter} must reuse warm GLOBAL_DO_KEPT socket with 0 connect_ns"
+        );
+        ro.close();
+        drop(ro);
+    }
+    assert_eq!(
+        srv1.state.lock().unwrap().accepts,
+        1,
+        "all 5 handle reopens must reuse the single warm socket"
+    );
+
+    // Opening against a distinct port must never cross-contaminate srv1's pooled socket.
+    let created2 = CloudflareHandles::create(
+        &selection(srv2.port, dir2.path()),
+        StoragePolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    created2.close();
+    drop(created2);
+    assert_eq!(srv2.state.lock().unwrap().accepts, 1);
+    assert_eq!(srv1.state.lock().unwrap().accepts, 1);
+}
+
+#[test]
+fn storage_policy_cached_across_locate_chains_without_extra_sqlite_reads() {
+    let srv = MockDo::start();
+    let dir = TempDir::new("policy-cache");
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"policy-cache-binding".to_vec(),
+        cursor_key: [0x61; 32],
+    };
+    let handles = CloudflareHandles::create(
+        &selection(srv.port, dir.path()),
+        StoragePolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+
+    let s0 = handles.diagnostics().unwrap().read_snapshots;
+    let p1 = handles.storage.policy().unwrap();
+    let s1 = handles.diagnostics().unwrap().read_snapshots;
+    assert_eq!(s1 - s0, 1, "first policy() reads SQLite once");
+
+    for _ in 0..10 {
+        let p = handles.storage.policy().unwrap();
+        assert_eq!(p, p1);
+    }
+    let s2 = handles.diagnostics().unwrap().read_snapshots;
+    assert_eq!(
+        s2, s1,
+        "cached policy() must perform 0 SQLite read transactions"
+    );
+
+    let missing_oid = ObjectId::for_bytes(b"unindexed-object");
+    let mut rows = Vec::new();
+    let mut chains = LocatedChains::default();
+    for _ in 0..16 {
+        handles
+            .storage
+            .locate_chains(&[missing_oid], &mut rows, &mut chains)
+            .unwrap();
+    }
+    let s3 = handles.diagnostics().unwrap().read_snapshots;
+    assert_eq!(
+        s3 - s2,
+        16,
+        "16 locate_chains calls must open exactly 16 SQLite read snapshots (1 each, not 2)"
+    );
+    handles.close();
+}
+
+#[test]
+fn held_lane_commit_loop_eliminates_reserve_and_pass_round_trips() {
+    let srv = MockDo::start();
+    let dir = TempDir::new("lane-rtt");
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"lane-rtt-binding".to_vec(),
+        cursor_key: [0x71; 32],
+    };
+    let handles = CloudflareHandles::create(
+        &selection(srv.port, dir.path()),
+        StoragePolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+
+    let scope = ObjectId::for_bytes(b"lane-scope");
+    let profile = ObjectId::for_bytes(b"lane-profile");
+    let gen_root = ObjectId::for_bytes(b"lane-root-0");
+    let stack_id = LayerStackId::from_bytes([0x31; 17]).unwrap();
+    let stack = handles
+        .history
+        .initialize_layerstack(&StackInitialization {
+            stack: stack_id,
+            name: HistoryName::new("laneproj").unwrap(),
+            scope,
+            profile,
+            genesis_root: gen_root,
+            logical: 100,
+        })
+        .unwrap();
+    let br_name = HistoryName::new("main").unwrap();
+    let br_id = BranchId::named(stack_id, &br_name);
+    handles
+        .history
+        .fork(&ForkRequest {
+            stack: stack_id,
+            branch: br_id,
+            name: br_name,
+            source: ForkSource::Layer(stack.head_layer),
+        })
+        .unwrap();
+
+    srv.state.lock().unwrap().reset_counts();
+    let committer = handles.history.committer();
+    let mut prev_head = None;
+    let mut prev_root = gen_root;
+
+    for step in 1..=5u8 {
+        let rt_before = handles.diagnostics().unwrap().round_trips;
+        let (lane, unmoved) = handles
+            .history
+            .publish_lane_unmoved(br_id, prev_head, stack.head_layer)
+            .unwrap();
+        assert!(unmoved);
+
+        let resv = handles
+            .storage
+            .reserve(Reserve {
+                packs: 1,
+                ordinals: 8,
+            })
+            .unwrap();
+        assert_eq!(resv.first_pack_id, i64::from(step));
+        assert_eq!(resv.first_ordinal, 1 + u32::from(step - 1) * 8);
+
+        let next_root = ObjectId::for_bytes(&[b'r', step]);
+        let req = CommitRequest {
+            branch: br_id,
+            expected_head: prev_head,
+            expected_base: stack.head_layer,
+            expected_root: prev_root,
+            candidate_root: next_root,
+            profile,
+            scope,
+            second_parent: None,
+            required_head: Some(
+                prev_head
+                    .map(NodeId::Commit)
+                    .unwrap_or(NodeId::Layer(stack.head_layer)),
+            ),
+            force: false,
+            meta: CommitMeta {
+                branch: Some(br_id),
+                via: CommitVia::Workspace,
+                message: None,
+                merged_from: None,
+                time_ms: 1000,
+                statistics: CommitStatistics::default(),
+                lww: Vec::new(),
+                lww_truncated: false,
+                units: Vec::new(),
+                displaced: None,
+                attempt: Some(CommitAttempt::from_slice(&[step + 0x20; 16]).unwrap()),
+                caller: None,
+            },
+        };
+        let out = committer.commit(None, stack_id, &req, &[]).unwrap();
+        let cid = match out {
+            layerfs_history::records::CommitOutcome::Committed { record, .. } => record.id,
+            other => panic!("expected Committed, got {other:?}"),
+        };
+        drop(lane);
+
+        let rt_after = handles.diagnostics().unwrap().round_trips;
+        assert_eq!(
+            rt_after - rt_before,
+            2,
+            "commit {step} must take 2 DO RTTs (lane/hold + commit/fused), got {}",
+            rt_after - rt_before
+        );
+        prev_head = Some(cid);
+        prev_root = next_root;
+    }
+
+    {
+        let st = srv.state.lock().unwrap();
+        assert_eq!(st.count("POST /v1/lane/hold"), 5);
+        assert_eq!(
+            st.count("POST /v1/reserve"),
+            0,
+            "pre-reserved IDs in /v1/lane/hold must eliminate /v1/reserve RTT"
+        );
+        assert_eq!(st.count("POST /v1/commit/fused"), 5);
+        assert_eq!(
+            st.count("POST /v1/lane/pass"),
+            0,
+            "release_lane in /v1/commit/fused must eliminate /v1/lane/pass RTT"
+        );
+        assert!(st.active_lane_token.is_none());
+    }
+
+    // On 409 Fused::Race, /v1/commit/fused must NOT release the lane, and Drop(lane) MUST call /v1/lane/pass!
+    srv.state.lock().unwrap().force_next_fused_race = true;
+    let (lane_race, _) = handles
+        .history
+        .publish_lane_unmoved(br_id, prev_head, stack.head_layer)
+        .unwrap();
+    let race_req = CommitRequest {
+        branch: br_id,
+        expected_head: prev_head,
+        expected_base: stack.head_layer,
+        expected_root: prev_root,
+        candidate_root: ObjectId::for_bytes(b"race-root"),
+        profile,
+        scope,
+        second_parent: None,
+        required_head: Some(NodeId::Commit(prev_head.unwrap())),
+        force: false,
+        meta: CommitMeta {
+            branch: Some(br_id),
+            via: CommitVia::Workspace,
+            message: None,
+            merged_from: None,
+            time_ms: 1000,
+            statistics: CommitStatistics::default(),
+            lww: Vec::new(),
+            lww_truncated: false,
+            units: Vec::new(),
+            displaced: None,
+            attempt: Some(CommitAttempt::from_slice(&[0x99; 16]).unwrap()),
+            caller: None,
+        },
+    };
+    assert!(matches!(
+        committer.commit(None, stack_id, &race_req, &[]),
+        Err(Fused::Race)
+    ));
+    assert!(
+        srv.state.lock().unwrap().active_lane_token.is_some(),
+        "lane must stay held after 409 race so fallback can run under the same hold"
+    );
+    drop(lane_race);
+    assert_eq!(
+        srv.state.lock().unwrap().count("POST /v1/lane/pass"),
+        1,
+        "dropping unreleased lane after race must send /v1/lane/pass"
+    );
+    assert!(srv.state.lock().unwrap().active_lane_token.is_none());
+
+    handles.close();
+}
+
+#[test]
+fn gzip_snapshot_streaming_rehydrates_verifies_crc32_and_reuses_socket() {
+    let srv = MockDo::start();
+    let init_dir = TempDir::new("gz-init");
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"gzip-snap-binding".to_vec(),
+        cursor_key: [0x81; 32],
+    };
+    let init_h = CloudflareHandles::create(
+        &selection(srv.port, init_dir.path()),
+        StoragePolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    init_h.close();
+    drop(init_h);
+
+    let count = 250usize;
+    let pack_dir_b64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut ndjson = String::new();
+    {
+        let mut st = srv.state.lock().unwrap();
+        st.head_seq = 5;
+        st.snapshot_seq = 5;
+        ndjson.push_str(r#"{"type":"header","snapshot_seq":5,"schema_version":1}"#);
+        ndjson.push('\n');
+        ndjson.push_str(&format!(
+            r#"{{"type":"row","table":"store_policy","row":{{"schema_version":1,"format_profile":1,"small_file_threshold_bytes":131072,"whole_file_delta_max_depth":16,"chunk_delta_max_depth":16,"metadata_delta_max_depth":8,"next_pack_id":2,"next_ordinal":1,"trace_salt":"{}"}}}}"#,
+            st.trace_salt_hex
+        ));
+        ndjson.push('\n');
+        ndjson.push_str(&format!(
+            r#"{{"type":"row","table":"history_meta","row":{{"catalog_id":"{}","catalog_incarnation":1,"binding_key":"{}","identity_format":3,"schema_version":1,"next_history_serial":1,"schema_source":"cf","schema_definition":"1"}}}}"#,
+            st.catalog_id_hex, st.binding_hex
+        ));
+        ndjson.push('\n');
+        ndjson.push_str(&format!(
+            r#"{{"type":"row","table":"pack","row":{{"pack_id":1,"domain":1,"digest":"{}","length":2048,"directory_b64":"{pack_dir_b64}"}}}}"#,
+            "cd".repeat(32)
+        ));
+        ndjson.push('\n');
+        for i in 0..count {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            ndjson.push_str(&format!(
+                r#"{{"type":"row","table":"object_location","row":{{"object_id":"{}","role":1,"canonical_length":256,"pack_id":1,"group_number":0,"record_number":{},"ancestors_b64":null}}}}"#,
+                hex_enc(&id),
+                i
+            ));
+            ndjson.push('\n');
+        }
+        ndjson.push_str(r#"{"type":"footer","snapshot_seq":5}"#);
+        ndjson.push('\n');
+
+        let gz = gzip_compress_cli(ndjson.as_bytes());
+        assert!(
+            gz.len() * 5 < ndjson.len(),
+            "expected >5x gzip compression, raw={} gz={}",
+            ndjson.len(),
+            gz.len()
+        );
+        st.serve_gzip_snapshot = Some(gz);
+        st.reset_counts();
+    }
+
+    // 1. Cold open streams Content-Encoding: gzip snapshot over the warm pooled socket (0 new accepts!)
+    let cold_ok = TempDir::new("gz-cold-ok");
+    let ro = CloudflareHandles::open_read_only(
+        &selection(srv.port, cold_ok.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .unwrap();
+    {
+        let st = srv.state.lock().unwrap();
+        assert!(
+            st.last_snapshot_accept_gzip,
+            "DoClient must advertise Accept-Encoding: gzip"
+        );
+        assert_eq!(st.count("GET /v1/snapshot"), 1);
+        assert_eq!(
+            st.accepts, 0,
+            "open + gzip snapshot stream must reuse warm socket from GLOBAL_DO_KEPT"
+        );
+    }
+    let mut ids = Vec::with_capacity(count);
+    for i in 0..count {
+        let mut id = [0u8; 32];
+        id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        ids.push(ObjectId::from_bytes(&id).unwrap());
+    }
+    let mut located = Vec::new();
+    ro.storage.locate(&ids, &mut located).unwrap();
+    assert_eq!(located.len(), count);
+    // Keep-alive socket must still be usable after GzipReader finishes!
+    assert_eq!(ro.storage.sync_catalog().unwrap(), 5);
+    assert_eq!(srv.state.lock().unwrap().accepts, 0);
+    ro.close();
+    drop(ro);
+
+    // 2. Corrupting the gzip CRC32 trailer must fail closed!
+    {
+        let mut st = srv.state.lock().unwrap();
+        let mut bad_gz = st.serve_gzip_snapshot.clone().unwrap();
+        let crc_idx = bad_gz.len() - 8;
+        bad_gz[crc_idx] ^= 0xff;
+        st.serve_gzip_snapshot = Some(bad_gz);
+    }
+    let cold_bad = TempDir::new("gz-cold-bad");
+    let err = CloudflareHandles::open_read_only(
+        &selection(srv.port, cold_bad.path()),
+        &cfg.binding_key,
+        cfg.cursor_key,
+    )
+    .err()
+    .expect("corrupted gzip CRC32 must fail snapshot rehydration");
+    assert_eq!(err, PersistenceError::Uncertain);
 }

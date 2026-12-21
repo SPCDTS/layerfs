@@ -756,4 +756,29 @@ pub mod cloudflare {
             warm_hit: s.warm_hit,
         }
     }
+
+    /// Acquires a pooled `LocalCatalog` reader connection (`ReaderLease`), reads
+    /// `(applied_seq, object_count)` in autocommit mode, runs `hold`, and drops the lease.
+    pub fn with_catalog_reader_lease<T>(
+        handles: &crate::CloudflareHandles,
+        hold: impl FnOnce(u64, u64) -> T,
+    ) -> Result<T, PersistenceError> {
+        handles
+            .storage
+            .catalog
+            .with_reader_conn(|conn| {
+                let seq: i64 = conn
+                    .query_row(
+                        "SELECT applied_seq FROM cf_sync_state WHERE id = 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(crate::backend::sqlite::session::rows::error)?;
+                let objs: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM object_location", [], |r| r.get(0))
+                    .map_err(crate::backend::sqlite::session::rows::error)?;
+                Ok(hold(seq.max(0) as u64, objs.max(0) as u64))
+            })
+            .map_err(Into::into)
+    }
 }

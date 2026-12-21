@@ -7,7 +7,7 @@ A Cloudflare Store stores its authoritative history, pack index, object location
 | | |
 | --- | --- |
 | Layer | [Engine](../README.md) |
-| Source | [`config/cloudflare.rs`](../../../../engine/crates/layerfs-persistence/src/config/cloudflare.rs), [`backend/cloudflare/`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare), [`layerfs-store-service/src/store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs), [`layerfs-daemon/src/application/startup/`](../../../../engine/crates/layerfs-daemon/src/application/startup) |
+| Source | [`config/cloudflare.rs`](../../../../engine/crates/layerfs-persistence/src/config/cloudflare.rs), [`backend/cloudflare/`](../../../../engine/crates/layerfs-persistence/src/backend/cloudflare), [`layerfs-cloudflare-wasm`](../../../../engine/crates/layerfs-cloudflare-wasm), [`layerfs-store-service/src/store/open.rs`](../../../../engine/crates/layerfs-store-service/src/store/open.rs), [`layerfs-daemon/src/application/startup/`](../../../../engine/crates/layerfs-daemon/src/application/startup) |
 | Worker | [`cloudflare/worker/`](../../../../cloudflare/worker) |
 
 ## Design
@@ -59,3 +59,4 @@ default, or `Legacy` rollback) and `enable_read_metrics: bool` (defaulting from
 5. **Atomic `fork_or_ensure`:** `/v1/history/op` `"fork"` accepts `ensure: true`; DO validates `source` (layer/commit/ancestry) and retired-branch constraints, returning `{ existing: true, snapshot }` without inserting a duplicate row (`ForkOutcome::Existing`) and syncing stale held catalogs when the remote branch advanced.
 6. **Mount leases & cold-start rehydration:** `LeaseHandle` heartbeats `/v1/lease/heartbeat` while mounted and releases on `close()` / drop (`CloudflareStorage::drop`). A cold container with an empty `<cache_dir>` reconnects and rehydrates from `/v1/snapshot?format=bin` (`.lfsnap`, BLAKE3- and binding-verified) or `/v1/snapshot` (`.ndjson.gz`) + `/v1/sync` automatically.
 7. **Cloudflare Containers (`HostProcess` / `--host`):** Non-root `agent` user mounts via `KernelRoute::FuseUser` (`Mounting::User` -> setuid `fusermount3`) against `chmod 0666 /dev/fuse`.
+8. **Single-source Rust WASM core (`layerfs-cloudflare-wasm`):** `cloudflare/worker/` compiles `engine/crates/layerfs-cloudflare-wasm` (`wasm32-unknown-unknown`, zero `unsafe` blocks, zero extra third-party crates) at build time so Durable Object history identity derivations, Commit/history-name checks, ancestor chain varint codecs, place-token ordering, and canonical/pooled object GC reference decoders execute the exact `layerfs-content` and `layerfs-history` Rust implementations.

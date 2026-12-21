@@ -1,10 +1,10 @@
 import { insertRowsChunked, requireInitialized, selectByKeysChunked } from "./schema";
+import { wasmValidateCommitText } from "./wasm";
 import {
   asRecord,
   BindingHintBlockInput,
   bytesToB64,
   bytesToHex,
-  CommitMetaInput,
   optionalHexBytes,
   optionalInt,
   requireB64Bytes,
@@ -15,12 +15,6 @@ import {
   toOptBytes,
   toSqlBlob,
 } from "./types";
-
-const VIA_DEFAULT_NAMES: Record<number, string> = {
-  1: "Workspace",
-  2: "Files",
-  3: "Merge",
-};
 
 export function parseAndCheckCommitMeta(rawMeta: unknown): {
   via: number;
@@ -36,45 +30,25 @@ export function parseAndCheckCommitMeta(rawMeta: unknown): {
   attempt: Uint8Array | null;
   timeMs: number | null;
 } {
-  const m = asRecord(rawMeta, "meta") as unknown as CommitMetaInput & Record<string, unknown>;
+  const m = asRecord(rawMeta, "meta");
   const via = requireInt(m.via, "meta.via");
-  if (via !== 1 && via !== 2 && via !== 3) {
-    throw new StoreHttpError(400, "invalid_input", "meta.via must be 1, 2, or 3");
-  }
-  let message: string;
-  if (m.message === undefined || m.message === null) {
-    message = `${VIA_DEFAULT_NAMES[via]} filesystem change`;
-  } else if (typeof m.message === "string") {
-    const encoder = new TextEncoder();
-    if (encoder.encode(m.message).length > 4096) {
-      throw new StoreHttpError(400, "invalid_input", "Commit message exceeds 4096 bytes");
+  let rawMessage: string | null = null;
+  if (m.message !== undefined && m.message !== null) {
+    if (typeof m.message !== "string") {
+      throw new StoreHttpError(400, "invalid_input", "meta.message must be a string");
     }
-    for (let i = 0; i < m.message.length; i++) {
-      const code = m.message.charCodeAt(i);
-      if ((code < 0x20 || code === 0x7f) && code !== 0x0a && code !== 0x09) {
-        throw new StoreHttpError(400, "invalid_input", "Commit message has control char");
-      }
-    }
-    message = m.message;
-  } else {
-    throw new StoreHttpError(400, "invalid_input", "meta.message must be a string");
+    rawMessage = m.message;
   }
-
   let caller: string | null = null;
   if (m.caller !== undefined && m.caller !== null) {
     if (typeof m.caller !== "string" || m.caller.length === 0) {
       throw new StoreHttpError(400, "invalid_input", "Commit caller must be non-empty");
     }
-    if (new TextEncoder().encode(m.caller).length > 255) {
-      throw new StoreHttpError(400, "invalid_input", "Commit caller exceeds 255 bytes");
-    }
-    for (let i = 0; i < m.caller.length; i++) {
-      const code = m.caller.charCodeAt(i);
-      if (code < 0x20 || code === 0x7f) {
-        throw new StoreHttpError(400, "invalid_input", "Commit caller has control char");
-      }
-    }
     caller = m.caller;
+  }
+  const message = wasmValidateCommitText(via, rawMessage, caller);
+  if (message === null) {
+    throw new StoreHttpError(400, "invalid_input", "invalid Commit via, message, or caller");
   }
 
   const mergedFrom = optionalHexBytes(m.merged_from, 33, "meta.merged_from");

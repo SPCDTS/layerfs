@@ -1,3 +1,4 @@
+import { appendChange } from "./changelog";
 import { DEFAULT_LANE_TTL_MS, requireInitialized } from "./schema";
 import {
   asRecord,
@@ -50,12 +51,23 @@ export function holdLane(
   owner_token: string;
   expires_ms: number;
   unmoved: boolean;
+  reserved?: {
+    first_pack_id: number;
+    packs: number;
+    first_ordinal: number;
+    ordinals: number;
+  };
   head_seq: number;
   incarnation: number;
   change_entries: ChangeEntry[];
 } {
   const body = asRecord(rawBody, "lane/hold");
-  const { cfMeta, historyMeta } = requireInitialized(sql);
+  const { cfMeta, historyMeta, policy } = requireInitialized(sql);
+
+  const reqInc = optionalInt(body.catalog_incarnation, "catalog_incarnation");
+  if (reqInc !== null && reqInc !== historyMeta.catalog_incarnation) {
+    throw new StoreHttpError(409, "stale_store", "catalog incarnation mismatch");
+  }
 
   let holderNonce: Uint8Array;
   if (typeof body.holder_nonce === "string") {
@@ -72,6 +84,26 @@ export function holdLane(
   const ttlMs = optionalInt(body.ttl_ms, "ttl_ms") ?? DEFAULT_LANE_TTL_MS;
   if (ttlMs <= 0 || ttlMs > 3_600_000) {
     throw new StoreHttpError(400, "invalid_input", "ttl_ms out of bounds");
+  }
+
+  let reserveReq: { packs: number; ordinals: number } | null = null;
+  if (body.reserve !== undefined && body.reserve !== null) {
+    const resObj = asRecord(body.reserve, "reserve");
+    const packs = optionalInt(resObj.packs, "reserve.packs") ?? 0;
+    const ordinals = optionalInt(resObj.ordinals, "reserve.ordinals") ?? 0;
+    if (packs < 0 || ordinals < 0) {
+      throw new StoreHttpError(
+        400,
+        "invalid_input",
+        "reserve.packs and reserve.ordinals must be >= 0",
+      );
+    }
+    const nextPackId = policy.next_pack_id + packs;
+    const nextOrdinal = policy.next_ordinal + ordinals;
+    if (!Number.isSafeInteger(nextPackId) || nextOrdinal > 4_294_967_296) {
+      throw new StoreHttpError(409, "capacity", "pack or ordinal space exhausted");
+    }
+    reserveReq = { packs, ordinals };
   }
 
   const existing = sql
@@ -124,13 +156,51 @@ export function holdLane(
     }
   }
 
+  let headSeq = cfMeta.head_seq;
+  const entries: ChangeEntry[] = [];
+  if (reserveReq !== null) {
+    const firstPackId = policy.next_pack_id;
+    const firstOrdinal = policy.next_ordinal;
+    const nextPackId = firstPackId + reserveReq.packs;
+    const nextOrdinal = firstOrdinal + reserveReq.ordinals;
+    if (reserveReq.packs > 0 || reserveReq.ordinals > 0) {
+      sql.exec(
+        "UPDATE store_policy SET next_pack_id = ?, next_ordinal = ? WHERE id = 1",
+        nextPackId,
+        nextOrdinal,
+      );
+      const entry = appendChange(
+        sql,
+        "reserve",
+        { next_pack_id: nextPackId, next_ordinal: nextOrdinal },
+        nowMs,
+      );
+      entries.push(entry);
+      headSeq = entry.seq;
+    }
+    return {
+      owner_token: ownerToken,
+      expires_ms: expiresMs,
+      unmoved,
+      reserved: {
+        first_pack_id: firstPackId,
+        packs: reserveReq.packs,
+        first_ordinal: firstOrdinal,
+        ordinals: reserveReq.ordinals,
+      },
+      head_seq: headSeq,
+      incarnation: historyMeta.catalog_incarnation,
+      change_entries: entries,
+    };
+  }
+
   return {
     owner_token: ownerToken,
     expires_ms: expiresMs,
     unmoved,
-    head_seq: cfMeta.head_seq,
+    head_seq: headSeq,
     incarnation: historyMeta.catalog_incarnation,
-    change_entries: [],
+    change_entries: entries,
   };
 }
 

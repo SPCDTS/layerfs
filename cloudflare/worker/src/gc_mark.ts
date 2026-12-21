@@ -3,20 +3,24 @@ import { decodeAncestors } from "./ancestors";
 import { logEvent } from "./auth";
 import { insertRowsChunked, selectByKeysChunked } from "./schema";
 import { bytesToHex, hexToBytes, toBytes, toSqlBlob } from "./types";
+import {
+  wasmApplyPooledDelta,
+  wasmDecodeInodeBlockRefs,
+  wasmExtractFramedRecord,
+  wasmExtractSparseDeltaBase,
+  wasmInspectObjectReferences,
+  WasmParsedPackDir,
+  wasmParsePackDirectory,
+  wasmRoleHasReferences,
+} from "./wasm";
 
 const TEXT_DECODER = new TextDecoder();
-const PACK_MAGIC = [0x4c, 0x46, 0x50, 0x41, 0x43, 0x4b, 0x00, 0x00];
-const HEADER_LEN = 24;
-const MARK_OBJECT_BATCH = 20;
+const MARK_OBJECT_BATCH = 64;
 const MAX_R2_FETCHES_PER_TICK = 16;
+const MAX_FIRST_ITEM_R2_FETCHES = 65;
 const MAX_DELTA_DEPTH = 64;
-
-const ORDINARY_VERSIONS = new Set([9, 19, 24, 26]);
-const CHUNK_VERSIONS = new Set([10, 15, 20, 25]);
-const WHOLE_FILE_VERSIONS = new Set([11, 14, 17, 18, 23]);
-const SINGLETON_VERSIONS = new Set([13, 16]);
-const SIZED_VERSIONS = new Set([23, 24, 25, 26]);
-const TIGHT_VERSIONS = new Set([18, 19, 20]);
+const RECORD_COUNT_LIMIT = 8_191;
+const RANGE_COALESCE_GAP_BYTES = 64 * 1024;
 
 export function packIdKey(packId: number): Uint8Array {
   const buf = new Uint8Array(8);
@@ -25,8 +29,7 @@ export function packIdKey(packId: number): Uint8Array {
 }
 
 export function roleHasReferences(role: number): boolean {
-  // WholeFile(1), Chunk(2), DirectoryLeaf(7), Symlink(13) carry no object references.
-  return role !== 1 && role !== 2 && role !== 7 && role !== 13;
+  return wasmRoleHasReferences(role);
 }
 
 export function readRootObjectIdsFromKeptAndLeases(
@@ -94,301 +97,8 @@ export function readRootObjectIdsFromKeptAndLeases(
   return roots;
 }
 
-interface ParsedGroupView {
-  start: number;
-  end: number;
-  decodedLength: number;
-  zstd: boolean;
-}
-
-interface ParsedPackDir {
-  lane: "ordinary" | "chunk" | "whole_file" | "singleton";
-  groupCount: number;
-  used: number;
-  bodyOffset: number;
-  groups: ParsedGroupView[];
-}
-
-function u16be(b: Uint8Array, off: number): number {
-  return (b[off] << 8) | b[off + 1];
-}
-
-function u32be(b: Uint8Array, off: number): number {
-  return ((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0;
-}
-
 function u32le(b: Uint8Array, off: number): number {
   return (b[off] | (b[off + 1] << 8) | (b[off + 2] << 16) | (b[off + 3] << 24)) >>> 0;
-}
-
-function bytesEq(a: Uint8Array, start: number, ascii: string): boolean {
-  if (start + ascii.length > a.length) {
-    return false;
-  }
-  for (let i = 0; i < ascii.length; i++) {
-    if (a[start + i] !== ascii.charCodeAt(i)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function parsePackDirectory(dir: Uint8Array, expectedLen: number): ParsedPackDir | null {
-  if (dir.length < HEADER_LEN) {
-    return null;
-  }
-  for (let i = 0; i < 8; i++) {
-    if (dir[i] !== PACK_MAGIC[i]) {
-      return null;
-    }
-  }
-  const version = u32le(dir, 8);
-  const groupCount = u32le(dir, 12);
-  const used = u32le(dir, 16);
-  const reserved = u32le(dir, 20);
-  if (reserved !== 0 || used !== expectedLen || groupCount === 0) {
-    return null;
-  }
-
-  let lane: ParsedPackDir["lane"];
-  let entryLen = 16;
-  let slots = 256;
-  if (ORDINARY_VERSIONS.has(version)) {
-    lane = "ordinary";
-    slots = SIZED_VERSIONS.has(version) ? groupCount : TIGHT_VERSIONS.has(version) ? 16 : 256;
-  } else if (CHUNK_VERSIONS.has(version)) {
-    lane = "chunk";
-    slots = SIZED_VERSIONS.has(version) ? groupCount : TIGHT_VERSIONS.has(version) ? 16 : 256;
-  } else if (WHOLE_FILE_VERSIONS.has(version)) {
-    lane = "whole_file";
-    entryLen = 4;
-    slots = SIZED_VERSIONS.has(version) ? groupCount : TIGHT_VERSIONS.has(version) ? 16 : 256;
-  } else if (SINGLETON_VERSIONS.has(version)) {
-    lane = "singleton";
-    slots = 1;
-    if (groupCount !== 1) {
-      return null;
-    }
-  } else {
-    return null;
-  }
-
-  const bodyOffset = HEADER_LEN + entryLen * slots;
-  if (dir.length < bodyOffset || used < bodyOffset + 1) {
-    return null;
-  }
-
-  const groups: ParsedGroupView[] = [];
-  if (lane === "whole_file") {
-    let start = bodyOffset;
-    for (let i = 0; i < groupCount; i++) {
-      const declared = u32le(dir, HEADER_LEN + 4 * i);
-      if (declared !== start) {
-        return null;
-      }
-      const end = i + 1 === groupCount ? used : u32le(dir, HEADER_LEN + 4 * (i + 1));
-      if (end <= start || end > used) {
-        return null;
-      }
-      groups.push({ start, end, decodedLength: end - start, zstd: false });
-      start = end;
-    }
-  } else {
-    let offset = bodyOffset;
-    for (let i = 0; i < groupCount; i++) {
-      const eOff = HEADER_LEN + 16 * i;
-      const start = u32le(dir, eOff);
-      const encoded = u32le(dir, eOff + 4);
-      const decodedLength = u32le(dir, eOff + 8);
-      const codecByte = dir[eOff + 12];
-      if (start !== offset || encoded === 0 || decodedLength === 0) {
-        return null;
-      }
-      const end = start + encoded;
-      if (end > used) {
-        return null;
-      }
-      if (codecByte !== 0 && codecByte !== 1) {
-        return null;
-      }
-      groups.push({ start, end, decodedLength, zstd: codecByte === 1 });
-      offset = end;
-    }
-    if (offset !== used) {
-      return null;
-    }
-  }
-
-  return { lane, groupCount, used, bodyOffset, groups };
-}
-
-function extractFramedRecord(groupBody: Uint8Array, recordNumber: number): Uint8Array | null {
-  if (groupBody.length < 4) {
-    return null;
-  }
-  const count = u32le(groupBody, 0);
-  if (count === 0 || recordNumber >= count || 4 + 4 * count > groupBody.length) {
-    return null;
-  }
-  const areaStart = 4 + 4 * count;
-  const prevEnd = recordNumber === 0 ? 0 : u32le(groupBody, 4 + 4 * (recordNumber - 1));
-  const curEnd = u32le(groupBody, 4 + 4 * recordNumber);
-  const start = areaStart + prevEnd;
-  const end = areaStart + curEnd;
-  if (end <= start || end > groupBody.length) {
-    return null;
-  }
-  return groupBody.subarray(start, end);
-}
-
-function applyPooledDelta(
-  base: Uint8Array,
-  instructions: Uint8Array,
-  count: number,
-  outputLength: number,
-): Uint8Array | null {
-  const out = new Uint8Array(outputLength);
-  let cursor = 0;
-  let outPos = 0;
-  for (let i = 0; i < count; i++) {
-    if (cursor >= instructions.length) {
-      return null;
-    }
-    const opcode = instructions[cursor++];
-    if (opcode === 0) {
-      if (cursor + 8 > instructions.length) {
-        return null;
-      }
-      const off = u32le(instructions, cursor);
-      const len = u32le(instructions, cursor + 4);
-      cursor += 8;
-      if (off + len > base.length || outPos + len > outputLength) {
-        return null;
-      }
-      out.set(base.subarray(off, off + len), outPos);
-      outPos += len;
-    } else if (opcode === 1) {
-      if (cursor + 4 > instructions.length) {
-        return null;
-      }
-      const len = u32le(instructions, cursor);
-      cursor += 4;
-      if (cursor + len > instructions.length || outPos + len > outputLength) {
-        return null;
-      }
-      out.set(instructions.subarray(cursor, cursor + len), outPos);
-      cursor += len;
-      outPos += len;
-    } else {
-      return null;
-    }
-  }
-  return outPos === outputLength && cursor === instructions.length ? out : null;
-}
-
-function readLeb128U64(buf: Uint8Array, state: { at: number }): bigint | null {
-  let val = 0n;
-  for (let shift = 0n; shift < 64n; shift += 7n) {
-    if (state.at >= buf.length) {
-      return null;
-    }
-    const byte = buf[state.at++];
-    val |= BigInt(byte & 0x7f) << shift;
-    if (byte < 0x80) {
-      return val;
-    }
-  }
-  return null;
-}
-
-function decodeInodeValueBlockRefs(
-  first: number,
-  last: number,
-  body: Uint8Array,
-  wantedOrdinals: Set<number>,
-): Uint8Array[] | null {
-  if (body.length < 7 || last < first) {
-    return null;
-  }
-  // Format 1 body + 4-byte CRC32C trailer
-  const content = body.subarray(0, body.length - 4);
-  if (content[0] !== 1) {
-    return null;
-  }
-  const count = content[1];
-  const modeCount = content[2];
-  if (count === 0 || last - first + 1 !== count) {
-    return null;
-  }
-  const state = { at: 3 + modeCount * 4 };
-  if (state.at > content.length) {
-    return null;
-  }
-  const refs: Uint8Array[] = [];
-  for (let idx = 0; idx < count; idx++) {
-    const ord = first + idx;
-    const needed = wantedOrdinals.has(ord);
-    if (state.at >= content.length) {
-      return null;
-    }
-    const tag = content[state.at++];
-    if (tag === 0xff) {
-      if (state.at + 73 > content.length) {
-        return null;
-      }
-      const val = content.subarray(state.at, state.at + 73);
-      state.at += 73;
-      if (needed) {
-        refs.push(val.slice(9, 41));
-        if ((val[0] & 0x80) === 0) {
-          refs.push(val.slice(41, 73));
-        }
-      }
-      continue;
-    }
-    const refCnt = readLeb128U64(content, state);
-    if (refCnt === null || state.at + 32 > content.length) {
-      return null;
-    }
-    const contentRoot = content.slice(state.at, state.at + 32);
-    state.at += 32;
-    if ((tag & 0x80) === 0) {
-      if (state.at + 32 > content.length) {
-        return null;
-      }
-      const attrRoot = content.slice(state.at, state.at + 32);
-      state.at += 32;
-      if (needed) {
-        refs.push(contentRoot, attrRoot);
-      }
-    } else {
-      if (state.at >= content.length) {
-        return null;
-      }
-      state.at += 1; // mode index
-      const dz = readLeb128U64(content, state);
-      if (dz === null || state.at + 4 > content.length) {
-        return null;
-      }
-      state.at += 4; // nanos
-      if (needed) {
-        refs.push(contentRoot);
-      }
-    }
-  }
-  return refs;
-}
-
-function decodeCanonicalValue(canonical: Uint8Array): Uint8Array | null {
-  if (canonical.length < 13 || !bytesEq(canonical, 0, "LFSO") || canonical[4] !== 1) {
-    return null;
-  }
-  const payloadLen = u32be(canonical, 5);
-  const valueLen = u32be(canonical, 9);
-  if (payloadLen !== valueLen + 4 || 13 + valueLen !== canonical.length) {
-    return null;
-  }
-  return canonical.subarray(13);
 }
 
 function extractCanonicalReferences(
@@ -396,167 +106,42 @@ function extractCanonicalReferences(
   role: number,
   body: Uint8Array,
 ): Uint8Array[] {
+  const inspected = wasmInspectObjectReferences(role, body);
+  if (!inspected) {
+    return [];
+  }
+  if (inspected.kind === "direct") {
+    return inspected.refs;
+  }
+  const ordinals = inspected.ordinals;
+  if (ordinals.length === 0) {
+    return [];
+  }
+  const minOrd = ordinals[0];
+  const maxOrd = ordinals[ordinals.length - 1];
+  const blocks = sql
+    .exec<{ first_ordinal: number; last_ordinal: number; body: ArrayBuffer }>(
+      `SELECT first_ordinal, last_ordinal, body
+       FROM inode_value_block
+       WHERE first_ordinal BETWEEN ? AND ? AND last_ordinal >= ?
+       ORDER BY first_ordinal`,
+      Math.max(1, minOrd - 254),
+      maxOrd,
+      minOrd,
+    )
+    .toArray();
   const refs: Uint8Array[] = [];
-
-  if (role === 6) {
-    // InodeLeaf: may be physical pooled body (44 + count*12) or canonical leaf (44 + count*81)
-    if (body.length < 44 || !bytesEq(body, 0, "LFSO") || !bytesEq(body, 13, "LFS6INT\0")) {
-      return refs;
+  for (const blk of blocks) {
+    const decoded = wasmDecodeInodeBlockRefs(
+      blk.first_ordinal,
+      blk.last_ordinal,
+      ordinals,
+      toBytes(blk.body),
+    );
+    if (decoded) {
+      refs.push(...decoded);
     }
-    const count = u16be(body, 13 + 13);
-    if (body.length === 44 + count * 12) {
-      const wanted = new Set<number>();
-      for (let i = 0; i < count; i++) {
-        const off = 44 + i * 12;
-        wanted.add(u32be(body, off + 8));
-      }
-      if (wanted.size === 0) {
-        return refs;
-      }
-      const sorted = Array.from(wanted).sort((a, b) => a - b);
-      const minOrd = sorted[0];
-      const maxOrd = sorted[sorted.length - 1];
-      const blocks = sql
-        .exec<{ first_ordinal: number; last_ordinal: number; body: ArrayBuffer }>(
-          `SELECT first_ordinal, last_ordinal, body
-           FROM inode_value_block
-           WHERE first_ordinal BETWEEN ? AND ? AND last_ordinal >= ?
-           ORDER BY first_ordinal`,
-          Math.max(1, minOrd - 254),
-          maxOrd,
-          minOrd,
-        )
-        .toArray();
-      for (const blk of blocks) {
-        const decoded = decodeInodeValueBlockRefs(
-          blk.first_ordinal,
-          blk.last_ordinal,
-          toBytes(blk.body),
-          wanted,
-        );
-        if (decoded) {
-          refs.push(...decoded);
-        }
-      }
-      return refs;
-    }
-    const val = decodeCanonicalValue(body);
-    if (val && val.length === 31 + count * 81) {
-      for (let i = 0; i < count; i++) {
-        const rowOff = 31 + i * 81 + 8;
-        refs.push(val.slice(rowOff + 9, rowOff + 41));
-        if ((val[rowOff] & 0x80) === 0) {
-          refs.push(val.slice(rowOff + 41, rowOff + 73));
-        }
-      }
-    }
-    return refs;
   }
-
-  const val = decodeCanonicalValue(body);
-  if (!val || val.length < 31) {
-    return refs;
-  }
-
-  if (role === 10) {
-    // FilesystemRoot: 116-byte value, LFS6FSR\0
-    if (val.length === 116 && bytesEq(val, 0, "LFS6FSR\0")) {
-      refs.push(val.slice(84, 116));
-    }
-    return refs;
-  }
-
-  if (role === 5) {
-    // FileState: 93-byte value, LFS4MAP\0, tag 0x0a
-    if (val.length === 93 && bytesEq(val, 0, "LFS4MAP\0") && val[10] === 0x0a) {
-      refs.push(val.slice(61, 93));
-    }
-    return refs;
-  }
-
-  if (role === 3 || role === 4) {
-    // ExtentLeaf (0x08, 40B) or ExtentBranch (0x09, 48B)
-    if (!bytesEq(val, 0, "LFS4MAP\0")) {
-      return refs;
-    }
-    const tag = val[10];
-    const count = u16be(val, 13);
-    if (tag === 0x08 && val.length === 31 + count * 40) {
-      for (let i = 0; i < count; i++) {
-        const off = 31 + i * 40;
-        refs.push(val.slice(off, off + 32));
-      }
-    } else if (tag === 0x09 && val.length === 31 + count * 48) {
-      for (let i = 0; i < count; i++) {
-        const off = 31 + i * 48;
-        refs.push(val.slice(off + 16, off + 48));
-      }
-    }
-    return refs;
-  }
-
-  if (role === 9) {
-    // InodeBranch: LFS6INT\0, role 8, 40B rows (8B serial + 32B child)
-    if (!bytesEq(val, 0, "LFS6INT\0") || val[10] !== 8) {
-      return refs;
-    }
-    const count = u16be(val, 13);
-    if (val.length === 31 + count * 40) {
-      for (let i = 0; i < count; i++) {
-        const off = 31 + i * 40;
-        refs.push(val.slice(off + 8, off + 40));
-      }
-    }
-    return refs;
-  }
-
-  if (role === 8) {
-    // DirectoryBranch: LFS6NSP\0, role 2
-    if (!bytesEq(val, 0, "LFS6NSP\0") || val[10] !== 2) {
-      return refs;
-    }
-    const count = u16be(val, 13);
-    let cur = 31;
-    for (let i = 0; i < count && cur + 2 <= val.length; i++) {
-      const nameLen = u16be(val, cur);
-      cur += 2 + nameLen;
-      if (cur + 32 > val.length) {
-        break;
-      }
-      refs.push(val.slice(cur, cur + 32));
-      cur += 32;
-    }
-    return refs;
-  }
-
-  if (role === 11 || role === 12) {
-    // AttributeLeaf (9) / AttributeBranch (10): LFS4MET\0
-    if (!bytesEq(val, 0, "LFS4MET\0")) {
-      return refs;
-    }
-    const rCode = val[10];
-    const count = u16be(val, 13);
-    let cur = 31;
-    for (let i = 0; i < count && cur + 2 <= val.length; i++) {
-      const domLen = u16be(val, cur);
-      cur += 2 + domLen;
-      if (cur + 2 > val.length) {
-        break;
-      }
-      const keyLen = u16be(val, cur);
-      cur += 2 + keyLen;
-      if (rCode === 9) {
-        cur += 1; // required flag
-      }
-      if (cur + 32 > val.length) {
-        break;
-      }
-      refs.push(val.slice(cur, cur + 32));
-      cur += 32;
-    }
-    return refs;
-  }
-
   return refs;
 }
 
@@ -592,6 +177,53 @@ function queryLocations(sql: SqlStorage, ids: readonly Uint8Array[]): Map<string
   return out;
 }
 
+interface PackMeta {
+  packId: number;
+  digestHex: string;
+  packLength: number;
+  dir: WasmParsedPackDir | null;
+}
+
+interface OrdinaryGroupRequest {
+  pm: PackMeta;
+  groupNumber: number;
+  minIdx: number;
+  hintedGroups: readonly number[];
+}
+
+interface ChainWalkState {
+  idx: number;
+  objId: Uint8Array;
+  objHex: string;
+  rootLoc: LocRow;
+  curLoc: LocRow | undefined;
+  nextBaseId: Uint8Array | null;
+  seenChain: Set<string>;
+  chain: Array<{
+    baseBody?: Uint8Array;
+    outputLength?: number;
+    count?: number;
+    instructions?: Uint8Array;
+  }>;
+  livePacks: number[];
+  enqueuedBases: Uint8Array[];
+  done: boolean;
+  abortedForBudget: boolean;
+  decodeFailed: boolean;
+}
+
+function collectPackIdsForLoc(row: LocRow, out: number[]): void {
+  out.push(row.pack_id);
+  if (row.ancestors) {
+    const decoded = decodeAncestors(row.pack_id, toBytes(row.ancestors));
+    if (decoded) {
+      for (const entry of decoded) {
+        out.push(entry.packId);
+      }
+    }
+  }
+}
+
 export async function markObjectsBatch(
   ctx: DurableObjectState,
   bucket: R2Bucket,
@@ -610,96 +242,359 @@ export async function markObjectsBatch(
 
   const batchIds = queued.map((q) => toBytes(q.object_id));
   const locMap = queryLocations(sql, batchIds);
+  const missingLocSet = new Set<string>();
+  for (const id of batchIds) {
+    const h = bytesToHex(id);
+    if (!locMap.has(h)) {
+      missingLocSet.add(h);
+    }
+  }
 
-  const packCache = new Map<number, Uint8Array | null>();
+  const packMetaMap = new Map<number, PackMeta>();
+  const getPackMeta = (loc: LocRow): PackMeta => {
+    let pm = packMetaMap.get(loc.pack_id);
+    if (!pm) {
+      pm = {
+        packId: loc.pack_id,
+        digestHex: bytesToHex(toBytes(loc.digest)),
+        packLength: loc.pack_length,
+        dir: wasmParsePackDirectory(loc.pack_length, toBytes(loc.directory)),
+      };
+      packMetaMap.set(loc.pack_id, pm);
+    }
+    return pm;
+  };
+  for (const loc of locMap.values()) {
+    getPackMeta(loc);
+  }
+
+  const ensureLocationsLoaded = (ids: readonly Uint8Array[]): void => {
+    const toQuery: Uint8Array[] = [];
+    const toQueryHex = new Set<string>();
+    for (const id of ids) {
+      const h = bytesToHex(id);
+      if (!locMap.has(h) && !missingLocSet.has(h) && !toQueryHex.has(h)) {
+        toQueryHex.add(h);
+        toQuery.push(id);
+      }
+    }
+    if (toQuery.length === 0) {
+      return;
+    }
+    const fetched = queryLocations(sql, toQuery);
+    for (const [h, row] of fetched) {
+      locMap.set(h, row);
+      getPackMeta(row);
+    }
+    for (const h of toQueryHex) {
+      if (!locMap.has(h)) {
+        missingLocSet.add(h);
+      }
+    }
+  };
+
   const groupCache = new Map<string, Uint8Array | null>();
+  const sparseHeadCache = new Map<string, Uint8Array | null>();
+  const corruptPacks = new Set<number>();
   let r2Fetches = 0;
 
-  const fetchPackBytes = async (
-    packId: number,
-    digestBytes: Uint8Array,
-    maxR2: number,
-  ): Promise<{ ok: true; bytes: Uint8Array | null } | { ok: false }> => {
-    if (packCache.has(packId)) {
-      return { ok: true, bytes: packCache.get(packId)! };
+  const scheduleOrdinaryPrefetchTasks = (reqs: readonly OrdinaryGroupRequest[]): Promise<void>[] => {
+    const byPack = new Map<
+      number,
+      { pm: PackMeta; required: Map<number, number>; hints: Set<number> }
+    >();
+
+    for (const req of reqs) {
+      const { pm, groupNumber, minIdx, hintedGroups } = req;
+      if (!pm.dir || pm.dir.lane !== "ordinary" || groupNumber >= pm.dir.groups.length) {
+        continue;
+      }
+      const gKey = `${pm.packId}:${groupNumber}`;
+      if (groupCache.has(gKey)) {
+        continue;
+      }
+      if (corruptPacks.has(pm.packId)) {
+        groupCache.set(gKey, null);
+        continue;
+      }
+      let entry = byPack.get(pm.packId);
+      if (!entry) {
+        entry = { pm, required: new Map<number, number>(), hints: new Set<number>() };
+        byPack.set(pm.packId, entry);
+      }
+      const prevIdx = entry.required.get(groupNumber);
+      if (prevIdx === undefined || minIdx < prevIdx) {
+        entry.required.set(groupNumber, minIdx);
+      }
+      for (const hg of hintedGroups) {
+        if (hg < pm.dir.groups.length && !groupCache.has(`${pm.packId}:${hg}`)) {
+          entry.hints.add(hg);
+        }
+      }
     }
-    if (r2Fetches >= maxR2) {
-      return { ok: false };
+
+    interface PlannedSpan {
+      pm: PackMeta;
+      spanStart: number;
+      spanEnd: number;
+      groups: number[];
+      spanMinIdx: number;
     }
-    r2Fetches += 1;
-    const obj = await bucket.get(`${r2Prefix}packs/${bytesToHex(digestBytes)}`);
-    const bytes = obj ? new Uint8Array(await obj.arrayBuffer()) : null;
-    packCache.set(packId, bytes);
-    return { ok: true, bytes };
+    const spans: PlannedSpan[] = [];
+
+    for (const { pm, required, hints } of byPack.values()) {
+      const dir = pm.dir!;
+      const validGroups = new Map<number, number>();
+      for (const [g, mIdx] of required) {
+        const view = dir.groups[g];
+        if (view.end <= view.start) {
+          groupCache.set(`${pm.packId}:${g}`, null);
+        } else {
+          validGroups.set(g, mIdx);
+        }
+      }
+      if (validGroups.size === 0) {
+        continue;
+      }
+
+      // Include intra-pack delta ancestor hints that coalesce within RANGE_COALESCE_GAP_BYTES
+      // of at least one required group so delta chains in the same pack resolve in 1 R2 GET.
+      for (const hg of hints) {
+        if (validGroups.has(hg)) {
+          continue;
+        }
+        const hv = dir.groups[hg];
+        if (hv.end <= hv.start) {
+          continue;
+        }
+        for (const rg of validGroups.keys()) {
+          const rv = dir.groups[rg];
+          const gap =
+            hv.end < rv.start ? rv.start - hv.end : rv.end < hv.start ? hv.start - rv.end : 0;
+          if (gap <= RANGE_COALESCE_GAP_BYTES) {
+            validGroups.set(hg, Number.POSITIVE_INFINITY);
+            break;
+          }
+        }
+      }
+
+      const sortedGroups = Array.from(validGroups.keys()).sort(
+        (a, b) => dir.groups[a].start - dir.groups[b].start,
+      );
+
+      let cur: PlannedSpan | null = null;
+      for (const g of sortedGroups) {
+        const v = dir.groups[g];
+        const gIdx = validGroups.get(g)!;
+        if (!cur) {
+          cur = {
+            pm,
+            spanStart: v.start,
+            spanEnd: v.end,
+            groups: [g],
+            spanMinIdx: gIdx,
+          };
+        } else if (v.start - cur.spanEnd <= RANGE_COALESCE_GAP_BYTES) {
+          cur.spanEnd = Math.max(cur.spanEnd, v.end);
+          cur.groups.push(g);
+          cur.spanMinIdx = Math.min(cur.spanMinIdx, gIdx);
+        } else {
+          spans.push(cur);
+          cur = {
+            pm,
+            spanStart: v.start,
+            spanEnd: v.end,
+            groups: [g],
+            spanMinIdx: gIdx,
+          };
+        }
+      }
+      if (cur) {
+        spans.push(cur);
+      }
+    }
+
+    spans.sort((a, b) => a.spanMinIdx - b.spanMinIdx);
+
+    const tasks: Promise<void>[] = [];
+    for (const span of spans) {
+      if (!Number.isFinite(span.spanMinIdx)) {
+        continue;
+      }
+      const budget = span.spanMinIdx === 0 ? MAX_FIRST_ITEM_R2_FETCHES : MAX_R2_FETCHES_PER_TICK;
+      if (r2Fetches >= budget) {
+        continue;
+      }
+      r2Fetches += 1;
+      const { pm, spanStart, spanEnd, groups } = span;
+      const expectedLen = spanEnd - spanStart;
+      const dir = pm.dir!;
+      const key = `${r2Prefix}packs/${pm.digestHex}`;
+
+      tasks.push(
+        (async () => {
+          let obj: R2ObjectBody | null = null;
+          try {
+            obj = await bucket.get(key, {
+              range: { offset: spanStart, length: expectedLen },
+            });
+          } catch {
+            obj = null;
+          }
+          if (!obj || obj.size < dir.used) {
+            corruptPacks.add(pm.packId);
+            for (const g of groups) {
+              groupCache.set(`${pm.packId}:${g}`, null);
+            }
+            return;
+          }
+          const bytes = new Uint8Array(await obj.arrayBuffer());
+          if (bytes.length !== expectedLen) {
+            corruptPacks.add(pm.packId);
+            for (const g of groups) {
+              groupCache.set(`${pm.packId}:${g}`, null);
+            }
+            return;
+          }
+          for (const g of groups) {
+            const view = dir.groups[g];
+            const slice = bytes.subarray(view.start - spanStart, view.end - spanStart);
+            let groupBody: Uint8Array | null;
+            try {
+              groupBody = view.zstd ? zstdDecompress(slice) : slice;
+            } catch {
+              groupBody = null;
+            }
+            if (groupBody && groupBody.length !== view.decodedLength) {
+              groupBody = null;
+            }
+            groupCache.set(`${pm.packId}:${g}`, groupBody);
+          }
+        })(),
+      );
+    }
+
+    return tasks;
   };
 
-  const getOrdinaryRecord = async (
+  const scheduleSparseHeaderPrefetchTasks = (
+    items: ReadonlyArray<{ idx: number; loc: LocRow }>,
+  ): Promise<void>[] => {
+    const pending = new Map<string, { pm: PackMeta; groupNumber: number; minIdx: number }>();
+    for (const { idx, loc } of items) {
+      const pm = getPackMeta(loc);
+      if (!pm.dir || pm.dir.lane === "ordinary" || loc.group_number >= pm.dir.groups.length) {
+        continue;
+      }
+      const view = pm.dir.groups[loc.group_number];
+      if (view.end - view.start < 8) {
+        continue;
+      }
+      const sKey = `${pm.packId}:${loc.group_number}`;
+      if (sparseHeadCache.has(sKey)) {
+        continue;
+      }
+      if (corruptPacks.has(pm.packId)) {
+        sparseHeadCache.set(sKey, null);
+        continue;
+      }
+      const existing = pending.get(sKey);
+      if (!existing || idx < existing.minIdx) {
+        pending.set(sKey, { pm, groupNumber: loc.group_number, minIdx: idx });
+      }
+    }
+
+    const ordered = Array.from(pending.values()).sort((a, b) => a.minIdx - b.minIdx);
+    const tasks: Promise<void>[] = [];
+    for (const item of ordered) {
+      const budget = item.minIdx === 0 ? MAX_FIRST_ITEM_R2_FETCHES : MAX_R2_FETCHES_PER_TICK;
+      if (r2Fetches >= budget) {
+        continue;
+      }
+      r2Fetches += 1;
+      const { pm, groupNumber } = item;
+      const dir = pm.dir!;
+      const view = dir.groups[groupNumber];
+      const headLen = Math.min(view.end - view.start, 512);
+      const sKey = `${pm.packId}:${groupNumber}`;
+      const key = `${r2Prefix}packs/${pm.digestHex}`;
+
+      tasks.push(
+        (async () => {
+          let headObj: R2ObjectBody | null = null;
+          try {
+            headObj = await bucket.get(key, {
+              range: { offset: view.start, length: headLen },
+            });
+          } catch {
+            headObj = null;
+          }
+          if (!headObj || headObj.size < dir.used) {
+            corruptPacks.add(pm.packId);
+            sparseHeadCache.set(sKey, null);
+            return;
+          }
+          const head = new Uint8Array(await headObj.arrayBuffer());
+          sparseHeadCache.set(sKey, head.length === headLen ? head : null);
+        })(),
+      );
+    }
+    return tasks;
+  };
+
+  const inspectSparsePayloadBase = async (
     loc: LocRow,
     maxR2: number,
-  ): Promise<{ ok: true; record: Uint8Array | null } | { ok: false }> => {
-    const dir = parsePackDirectory(toBytes(loc.directory), loc.pack_length);
-    if (!dir || dir.lane !== "ordinary" || loc.group_number >= dir.groups.length) {
-      return { ok: true, record: null };
-    }
-    const gKey = `${loc.pack_id}:${loc.group_number}`;
-    let groupBody = groupCache.get(gKey);
-    if (groupBody === undefined) {
-      const packRes = await fetchPackBytes(loc.pack_id, toBytes(loc.digest), maxR2);
-      if (!packRes.ok) {
-        return { ok: false };
-      }
-      if (!packRes.bytes || packRes.bytes.length < dir.used) {
-        groupCache.set(gKey, null);
-        return { ok: true, record: null };
-      }
-      const view = dir.groups[loc.group_number];
-      const slice = packRes.bytes.subarray(view.start, view.end);
-      try {
-        groupBody = view.zstd ? zstdDecompress(slice) : slice;
-      } catch {
-        groupBody = null;
-      }
-      if (groupBody && groupBody.length !== view.decodedLength) {
-        groupBody = null;
-      }
-      groupCache.set(gKey, groupBody);
-    }
-    if (!groupBody) {
-      return { ok: true, record: null };
-    }
-    return { ok: true, record: extractFramedRecord(groupBody, loc.record_number) };
-  };
-
-  const inspectSparsePayloadBase = async (loc: LocRow, maxR2: number): Promise<Uint8Array | null> => {
-    const dir = parsePackDirectory(toBytes(loc.directory), loc.pack_length);
+  ): Promise<{ ok: true; base: Uint8Array | null } | { ok: false }> => {
+    const pm = getPackMeta(loc);
+    const dir = pm.dir;
     if (!dir || dir.lane === "ordinary" || loc.group_number >= dir.groups.length) {
-      return null;
-    }
-    if (r2Fetches >= maxR2) {
-      return null;
+      return { ok: true, base: null };
     }
     const view = dir.groups[loc.group_number];
     const groupLen = view.end - view.start;
     if (groupLen < 8) {
-      return null;
+      return { ok: true, base: null };
     }
-    const digestHex = bytesToHex(toBytes(loc.digest));
-    // First read up to 512 bytes from group start (covers directory + header for <=100 records)
-    const headLen = Math.min(groupLen, 512);
-    r2Fetches += 1;
-    const headObj = await bucket.get(`${r2Prefix}packs/${digestHex}`, {
-      range: { offset: view.start, length: headLen },
-    });
-    if (!headObj) {
-      return null;
+    const sKey = `${pm.packId}:${loc.group_number}`;
+    const key = `${r2Prefix}packs/${pm.digestHex}`;
+    if (!sparseHeadCache.has(sKey)) {
+      if (corruptPacks.has(pm.packId)) {
+        return { ok: true, base: null };
+      }
+      if (r2Fetches >= maxR2) {
+        return { ok: false };
+      }
+      const headLen = Math.min(groupLen, 512);
+      r2Fetches += 1;
+      let headObj: R2ObjectBody | null = null;
+      try {
+        headObj = await bucket.get(key, {
+          range: { offset: view.start, length: headLen },
+        });
+      } catch {
+        headObj = null;
+      }
+      if (!headObj || headObj.size < dir.used) {
+        corruptPacks.add(pm.packId);
+        sparseHeadCache.set(sKey, null);
+        return { ok: true, base: null };
+      }
+      const fetched = new Uint8Array(await headObj.arrayBuffer());
+      sparseHeadCache.set(sKey, fetched.length === headLen ? fetched : null);
     }
-    const head = new Uint8Array(await headObj.arrayBuffer());
-    if (head.length < 4) {
-      return null;
+    const head = sparseHeadCache.get(sKey) ?? null;
+    if (!head || head.length < 4) {
+      return { ok: true, base: null };
     }
     const count = u32le(head, 0);
-    if (count === 0 || loc.record_number >= count) {
-      return null;
+    if (
+      count <= 0 ||
+      count > RECORD_COUNT_LIMIT ||
+      loc.record_number >= count ||
+      4 + 4 * count > groupLen
+    ) {
+      return { ok: true, base: null };
     }
     const areaStart = 4 + 4 * count;
     const neededHeaderEnd = areaStart + 48;
@@ -707,50 +602,87 @@ export async function markObjectsBatch(
     if (neededHeaderEnd <= head.length) {
       const prevEnd = loc.record_number === 0 ? 0 : u32le(head, 4 + 4 * (loc.record_number - 1));
       const recStart = areaStart + prevEnd;
+      if (recStart >= groupLen) {
+        return { ok: true, base: null };
+      }
       if (recStart + 41 <= head.length) {
         recHeaderSlice = head.subarray(recStart, recStart + 41);
-      } else if (r2Fetches < maxR2) {
+      } else {
+        if (r2Fetches >= maxR2) {
+          return { ok: false };
+        }
         r2Fetches += 1;
-        const recObj = await bucket.get(`${r2Prefix}packs/${digestHex}`, {
-          range: { offset: view.start + recStart, length: Math.min(41, groupLen - recStart) },
-        });
+        const sliceLen = Math.min(41, groupLen - recStart);
+        let recObj: R2ObjectBody | null = null;
+        try {
+          recObj = await bucket.get(key, {
+            range: { offset: view.start + recStart, length: sliceLen },
+          });
+        } catch {
+          recObj = null;
+        }
         recHeaderSlice = recObj ? new Uint8Array(await recObj.arrayBuffer()) : null;
       }
-    } else if (4 + 4 * (loc.record_number + 1) <= groupLen && r2Fetches + 2 <= maxR2) {
+    } else if (4 + 4 * count <= groupLen) {
+      if (r2Fetches + 2 > maxR2) {
+        return { ok: false };
+      }
       r2Fetches += 1;
-      const dirObj = await bucket.get(`${r2Prefix}packs/${digestHex}`, {
-        range: { offset: view.start + 4, length: 4 * count },
-      });
+      let dirObj: R2ObjectBody | null = null;
+      try {
+        dirObj = await bucket.get(key, {
+          range: { offset: view.start + 4, length: 4 * count },
+        });
+      } catch {
+        dirObj = null;
+      }
       if (!dirObj) {
-        return null;
+        return { ok: true, base: null };
       }
       const ends = new Uint8Array(await dirObj.arrayBuffer());
+      if (ends.length < 4 * count) {
+        return { ok: true, base: null };
+      }
       const prevEnd = loc.record_number === 0 ? 0 : u32le(ends, 4 * (loc.record_number - 1));
       const recStart = areaStart + prevEnd;
+      if (recStart >= groupLen) {
+        return { ok: true, base: null };
+      }
       r2Fetches += 1;
-      const recObj = await bucket.get(`${r2Prefix}packs/${digestHex}`, {
-        range: { offset: view.start + recStart, length: Math.min(41, groupLen - recStart) },
-      });
+      const sliceLen = Math.min(41, groupLen - recStart);
+      let recObj: R2ObjectBody | null = null;
+      try {
+        recObj = await bucket.get(key, {
+          range: { offset: view.start + recStart, length: sliceLen },
+        });
+      } catch {
+        recObj = null;
+      }
       recHeaderSlice = recObj ? new Uint8Array(await recObj.arrayBuffer()) : null;
     }
     if (!recHeaderSlice || recHeaderSlice.length === 0) {
-      return null;
+      return { ok: true, base: null };
     }
-    if (dir.lane === "whole_file" && recHeaderSlice[0] === 1 && recHeaderSlice.length >= 33) {
-      return recHeaderSlice.slice(1, 33);
-    }
-    if (dir.lane === "chunk" && recHeaderSlice[0] === 1 && recHeaderSlice.length >= 37) {
-      return recHeaderSlice.slice(5, 37);
-    }
-    if (dir.lane === "singleton" && recHeaderSlice[0] === 1 && recHeaderSlice.length >= 41) {
-      return recHeaderSlice.slice(9, 41);
-    }
-    return null;
+    return { ok: true, base: wasmExtractSparseDeltaBase(dir.laneCode, recHeaderSlice) };
   };
 
   const livePackIds = new Set<number>();
   const discoveredMap = new Map<string, Uint8Array>();
   const processedIds: Uint8Array[] = [];
+
+  const enqueue = (id: Uint8Array): void => {
+    if (id.length === 32) {
+      const h = bytesToHex(id);
+      if (!discoveredMap.has(h)) {
+        discoveredMap.set(h, id);
+      }
+    }
+  };
+
+  // Partition batch items and issue Wave 0 R2 fetches concurrently via Promise.all
+  const wave0OrdinaryReqs: OrdinaryGroupRequest[] = [];
+  const wave0SparseItems: Array<{ idx: number; objId: Uint8Array; loc: LocRow }> = [];
+  const ordinaryItems: ChainWalkState[] = [];
 
   for (let idx = 0; idx < batchIds.length; idx++) {
     const objId = batchIds[idx];
@@ -760,119 +692,203 @@ export async function markObjectsBatch(
       processedIds.push(objId);
       continue;
     }
-
-    const markPackIdsForLoc = (row: LocRow): void => {
-      livePackIds.add(row.pack_id);
-      if (row.ancestors) {
-        const decoded = decodeAncestors(row.pack_id, toBytes(row.ancestors));
-        if (decoded) {
-          for (const entry of decoded) {
-            livePackIds.add(entry.packId);
-          }
-        }
-      }
-    };
-
-    const enqueue = (id: Uint8Array): void => {
-      if (id.length === 32) {
-        const h = bytesToHex(id);
-        if (!discoveredMap.has(h)) {
-          discoveredMap.set(h, id);
-        }
-      }
-    };
-
-    markPackIdsForLoc(loc);
-
     if (!roleHasReferences(loc.role)) {
-      if (!loc.ancestors) {
-        const base = await inspectSparsePayloadBase(loc, MAX_R2_FETCHES_PER_TICK);
-        if (base) {
-          enqueue(base);
+      if (loc.ancestors) {
+        const packs: number[] = [];
+        collectPackIdsForLoc(loc, packs);
+        for (const p of packs) {
+          livePackIds.add(p);
         }
+        processedIds.push(objId);
+      } else {
+        wave0SparseItems.push({ idx, objId, loc });
       }
-      processedIds.push(objId);
       continue;
     }
 
-    // Reconstruct ordinary object (including delta chain if tag === 1)
-    const maxR2ForThis = idx === 0 ? 45 : MAX_R2_FETCHES_PER_TICK;
-    const chain: Array<{
-      baseBody?: Uint8Array;
-      outputLength?: number;
-      count?: number;
-      instructions?: Uint8Array;
-    }> = [];
-    let curLoc: LocRow | undefined = loc;
-    const seenChain = new Set<string>([objHex]);
-    let abortedForBudget = false;
-    let decodeFailed = false;
-
-    for (let depth = 0; depth <= MAX_DELTA_DEPTH && curLoc; depth++) {
-      const recRes = await getOrdinaryRecord(curLoc, maxR2ForThis);
-      if (!recRes.ok) {
-        abortedForBudget = true;
-        break;
+    const pm = getPackMeta(loc);
+    const hintedGroups: number[] = [];
+    const initialLivePacks: number[] = [loc.pack_id];
+    if (loc.ancestors) {
+      const decoded = decodeAncestors(loc.pack_id, toBytes(loc.ancestors));
+      if (decoded) {
+        for (const entry of decoded) {
+          initialLivePacks.push(entry.packId);
+          if (entry.packId === loc.pack_id) {
+            hintedGroups.push(entry.groupNumber);
+          }
+        }
       }
-      const record = recRes.record;
+    }
+
+    wave0OrdinaryReqs.push({
+      pm,
+      groupNumber: loc.group_number,
+      minIdx: idx,
+      hintedGroups,
+    });
+    ordinaryItems.push({
+      idx,
+      objId,
+      objHex,
+      rootLoc: loc,
+      curLoc: loc,
+      nextBaseId: null,
+      seenChain: new Set<string>([objHex]),
+      chain: [],
+      livePacks: initialLivePacks,
+      enqueuedBases: [],
+      done: false,
+      abortedForBudget: false,
+      decodeFailed: false,
+    });
+  }
+
+  const wave0Tasks = [
+    ...scheduleOrdinaryPrefetchTasks(wave0OrdinaryReqs),
+    ...scheduleSparseHeaderPrefetchTasks(wave0SparseItems),
+  ];
+  if (wave0Tasks.length > 0) {
+    await Promise.all(wave0Tasks);
+  }
+
+  for (const sp of wave0SparseItems) {
+    const maxR2ForThis = sp.idx === 0 ? MAX_FIRST_ITEM_R2_FETCHES : MAX_R2_FETCHES_PER_TICK;
+    const baseRes = await inspectSparsePayloadBase(sp.loc, maxR2ForThis);
+    if (!baseRes.ok && sp.idx > 0) {
+      continue;
+    }
+    const packs: number[] = [];
+    collectPackIdsForLoc(sp.loc, packs);
+    for (const p of packs) {
+      livePackIds.add(p);
+    }
+    if (baseRes.ok && baseRes.base) {
+      enqueue(baseRes.base);
+    }
+    processedIds.push(sp.objId);
+  }
+
+  // Advance ordinary delta chains wave-by-wave with batched SQLite queries & parallel R2 fetches
+  for (let depth = 0; depth <= MAX_DELTA_DEPTH; depth++) {
+    const active = ordinaryItems.filter(
+      (st) => !st.done && !st.abortedForBudget && !st.decodeFailed && st.curLoc !== undefined,
+    );
+    if (active.length === 0) {
+      break;
+    }
+
+    if (depth > 0) {
+      const waveReqs: OrdinaryGroupRequest[] = active.map((st) => {
+        const curLoc = st.curLoc!;
+        const pm = getPackMeta(curLoc);
+        return {
+          pm,
+          groupNumber: curLoc.group_number,
+          minIdx: st.idx,
+          hintedGroups: [],
+        };
+      });
+      const waveTasks = scheduleOrdinaryPrefetchTasks(waveReqs);
+      if (waveTasks.length > 0) {
+        await Promise.all(waveTasks);
+      }
+    }
+
+    const nextBaseIds: Uint8Array[] = [];
+    for (const st of active) {
+      const curLoc = st.curLoc!;
+      const pm = getPackMeta(curLoc);
+      if (!pm.dir || pm.dir.lane !== "ordinary" || curLoc.group_number >= pm.dir.groups.length) {
+        st.decodeFailed = true;
+        continue;
+      }
+      const gKey = `${pm.packId}:${curLoc.group_number}`;
+      if (!groupCache.has(gKey)) {
+        st.abortedForBudget = true;
+        continue;
+      }
+      const groupBody = groupCache.get(gKey) ?? null;
+      const record = groupBody ? wasmExtractFramedRecord(groupBody, curLoc.record_number) : null;
       if (!record || record.length < 1) {
-        decodeFailed = true;
-        break;
+        st.decodeFailed = true;
+        continue;
       }
       const tag = record[0];
       if (tag === 0) {
-        chain.push({ baseBody: record.subarray(1) });
-        break;
+        st.chain.push({ baseBody: record.subarray(1) });
+        st.done = true;
+        continue;
       }
       if (tag === 1 && record.length >= 41) {
         const baseId = record.slice(1, 33);
         const outputLength = u32le(record, 33);
         const count = u32le(record, 37);
         const instructions = record.subarray(41);
-        enqueue(baseId);
-        chain.push({ outputLength, count, instructions });
+        st.enqueuedBases.push(baseId);
+        st.chain.push({ outputLength, count, instructions });
         const baseHex = bytesToHex(baseId);
-        if (seenChain.has(baseHex)) {
-          decodeFailed = true;
-          break;
+        if (st.seenChain.has(baseHex)) {
+          st.decodeFailed = true;
+          continue;
         }
-        seenChain.add(baseHex);
-        const nextLocMap = queryLocations(sql, [baseId]);
-        curLoc = nextLocMap.get(baseHex);
-        if (!curLoc) {
-          decodeFailed = true;
-          break;
-        }
-        markPackIdsForLoc(curLoc);
+        st.seenChain.add(baseHex);
+        st.nextBaseId = baseId;
+        nextBaseIds.push(baseId);
       } else {
-        decodeFailed = true;
-        break;
+        st.decodeFailed = true;
       }
     }
 
-    if (abortedForBudget && idx > 0) {
-      break;
+    if (depth < MAX_DELTA_DEPTH && nextBaseIds.length > 0) {
+      ensureLocationsLoaded(nextBaseIds);
+      for (const st of active) {
+        if (!st.nextBaseId) {
+          continue;
+        }
+        const baseHex = bytesToHex(st.nextBaseId);
+        st.nextBaseId = null;
+        const nextLoc = locMap.get(baseHex);
+        if (!nextLoc) {
+          st.decodeFailed = true;
+          continue;
+        }
+        st.curLoc = nextLoc;
+        collectPackIdsForLoc(nextLoc, st.livePacks);
+      }
+    }
+  }
+
+  for (const st of ordinaryItems) {
+    if (st.abortedForBudget && st.idx > 0) {
+      continue;
+    }
+    for (const p of st.livePacks) {
+      livePackIds.add(p);
+    }
+    for (const b of st.enqueuedBases) {
+      enqueue(b);
     }
 
-    if (!decodeFailed && chain.length > 0 && chain[chain.length - 1].baseBody) {
-      let body: Uint8Array | null = chain[chain.length - 1].baseBody!;
-      for (let i = chain.length - 2; i >= 0 && body; i--) {
-        const step = chain[i];
-        body = applyPooledDelta(body, step.instructions!, step.count!, step.outputLength!);
+    if (!st.decodeFailed && st.chain.length > 0 && st.chain[st.chain.length - 1].baseBody) {
+      let body: Uint8Array | null = st.chain[st.chain.length - 1].baseBody!;
+      for (let i = st.chain.length - 2; i >= 0 && body; i--) {
+        const step = st.chain[i];
+        body = wasmApplyPooledDelta(body, step.instructions!, step.count!, step.outputLength!);
       }
       if (body) {
-        const childRefs = extractCanonicalReferences(sql, loc.role, body);
+        const childRefs = extractCanonicalReferences(sql, st.rootLoc.role, body);
         for (const c of childRefs) {
           enqueue(c);
         }
       } else {
-        logEvent("warn", "gc_mark_delta_failed", { object_id: objHex, role: loc.role });
+        logEvent("warn", "gc_mark_delta_failed", { object_id: st.objHex, role: st.rootLoc.role });
       }
-    } else if (decodeFailed) {
-      logEvent("warn", "gc_mark_decode_skipped", { object_id: objHex, role: loc.role });
+    } else if (st.decodeFailed) {
+      logEvent("warn", "gc_mark_decode_skipped", { object_id: st.objHex, role: st.rootLoc.role });
     }
 
-    processedIds.push(objId);
+    processedIds.push(st.objId);
   }
 
   return ctx.storage.transactionSync(() => {
@@ -896,7 +912,6 @@ export async function markObjectsBatch(
       "ON CONFLICT(object_id) DO NOTHING",
     );
 
-    // Mark processed items state = 1 using chunked IN clauses (<= 90 params)
     for (let start = 0; start < processedIds.length; start += 90) {
       const slice = processedIds.slice(start, start + 90);
       const placeholders = slice.map(() => "?").join(",");

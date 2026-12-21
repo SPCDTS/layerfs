@@ -14,7 +14,67 @@ use layerfs_storage::port::PersistenceError;
 use layerfs_storage::StoragePolicy;
 use rusqlite::{params, Transaction};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+const SQL_BUCKETS: [usize; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 500];
+
+fn sql_bucket_index(len: usize) -> usize {
+    SQL_BUCKETS
+        .iter()
+        .position(|&b| b >= len)
+        .unwrap_or(SQL_BUCKETS.len() - 1)
+}
+
+fn build_bucketed_sql(build: fn(&str) -> String) -> [String; 10] {
+    std::array::from_fn(|i| {
+        let placeholders = std::iter::repeat_n("?", SQL_BUCKETS[i])
+            .collect::<Vec<_>>()
+            .join(",");
+        build(&placeholders)
+    })
+}
+
+fn pack_rows_sql(bucket_idx: usize) -> &'static str {
+    static SQLS: OnceLock<[String; 10]> = OnceLock::new();
+    &SQLS.get_or_init(|| {
+        build_bucketed_sql(|ph| {
+            format!(
+                "SELECT pack_id, domain, digest, length, directory
+                 FROM pack WHERE pack_id IN ({ph}) ORDER BY pack_id"
+            )
+        })
+    })[bucket_idx]
+}
+
+fn locate_sql(bucket_idx: usize) -> &'static str {
+    static SQLS: OnceLock<[String; 10]> = OnceLock::new();
+    &SQLS.get_or_init(|| {
+        build_bucketed_sql(|ph| {
+            format!(
+                "SELECT o.object_id, o.role, o.canonical_length, o.group_number, o.record_number,
+                        p.pack_id, p.domain, p.digest, p.length
+                 FROM object_location o
+                 JOIN pack p ON p.pack_id = o.pack_id
+                 WHERE o.object_id IN ({ph})"
+            )
+        })
+    })[bucket_idx]
+}
+
+fn locate_chains_sql(bucket_idx: usize) -> &'static str {
+    static SQLS: OnceLock<[String; 10]> = OnceLock::new();
+    &SQLS.get_or_init(|| {
+        build_bucketed_sql(|ph| {
+            format!(
+                "SELECT o.object_id, o.role, o.canonical_length, o.group_number, o.record_number,
+                        o.pack_id, o.ancestors, p.domain, p.digest, p.length, p.directory
+                 FROM object_location o
+                 LEFT JOIN pack p ON p.pack_id = o.pack_id
+                 WHERE o.object_id IN ({ph})"
+            )
+        })
+    })[bucket_idx]
+}
 
 #[derive(Default, Debug)]
 pub(crate) struct ChainPacks {
@@ -46,23 +106,24 @@ impl ChainPacks {
 }
 
 pub(crate) fn read_policy_tx(tx: &Transaction<'_>) -> Result<StoragePolicy, BackendError> {
-    let row = tx
-        .query_row(
+    let mut stmt = tx
+        .prepare_cached(
             "SELECT schema_version, format_profile, small_file_threshold_bytes,
                     whole_file_delta_max_depth, chunk_delta_max_depth, metadata_delta_max_depth
              FROM store_policy WHERE id = 1",
-            [],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                ))
-            },
         )
+        .map_err(rows::error)?;
+    let row = stmt
+        .query_row([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })
         .map_err(rows::error)?;
     if row.0 != 1 || row.1 != 1 {
         return Err(BackendError::Integrity);
@@ -87,30 +148,42 @@ pub(crate) fn read_pack_rows_tx(
     }
     let mut out = Vec::with_capacity(ids.len());
     for page in ids.chunks(500) {
-        let placeholders = std::iter::repeat_n("?", page.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT pack_id, domain, digest, length, directory
-             FROM pack WHERE pack_id IN ({placeholders}) ORDER BY pack_id"
-        );
-        let mut stmt = tx.prepare(&sql).map_err(rows::error)?;
-        let params: Vec<&dyn rusqlite::ToSql> =
-            page.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-        let mapped = stmt
-            .query_map(params.as_slice(), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, i64>(1)?,
-                    r.get::<_, Vec<u8>>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, Vec<u8>>(4)?,
-                ))
-            })
+        let b_idx = sql_bucket_index(page.len());
+        let b_len = SQL_BUCKETS[b_idx];
+        let mut stmt = tx
+            .prepare_cached(pack_rows_sql(b_idx))
             .map_err(rows::error)?;
-        for item in mapped {
-            let (pack_id, domain, digest, length, dir) = item.map_err(rows::error)?;
-            out.push((pack_info(pack_id, domain, &digest, length)?, dir));
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, Vec<u8>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+            ))
+        };
+        if b_len == 1 {
+            let mapped = stmt.query_map([page[0]], map_row).map_err(rows::error)?;
+            for item in mapped {
+                let (pack_id, domain, digest, length, dir) = item.map_err(rows::error)?;
+                out.push((pack_info(pack_id, domain, &digest, length)?, dir));
+            }
+        } else {
+            let last = page.last().expect("non-empty page");
+            let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(b_len);
+            for id in page {
+                params.push(id);
+            }
+            while params.len() < b_len {
+                params.push(last);
+            }
+            let mapped = stmt
+                .query_map(params.as_slice(), map_row)
+                .map_err(rows::error)?;
+            for item in mapped {
+                let (pack_id, domain, digest, length, dir) = item.map_err(rows::error)?;
+                out.push((pack_info(pack_id, domain, &digest, length)?, dir));
+            }
         }
     }
     Ok(out)
@@ -131,20 +204,18 @@ pub(crate) fn locate_tx(
         .into_iter()
         .collect();
     for page in unique.chunks(500) {
-        let placeholders = std::iter::repeat_n("?", page.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT o.object_id, o.role, o.canonical_length, o.group_number, o.record_number,
-                    p.pack_id, p.domain, p.digest, p.length
-             FROM object_location o
-             JOIN pack p ON p.pack_id = o.pack_id
-             WHERE o.object_id IN ({placeholders})"
-        );
-        let mut stmt = tx.prepare(&sql).map_err(rows::error)?;
+        let b_idx = sql_bucket_index(page.len());
+        let b_len = SQL_BUCKETS[b_idx];
+        let mut stmt = tx.prepare_cached(locate_sql(b_idx)).map_err(rows::error)?;
         let slices: Vec<&[u8]> = page.iter().map(|id| id.as_bytes().as_slice()).collect();
-        let params: Vec<&dyn rusqlite::ToSql> =
-            slices.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
+        let last = *slices.last().expect("non-empty page");
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(b_len);
+        for s in &slices {
+            params.push(s);
+        }
+        while params.len() < b_len {
+            params.push(&last);
+        }
         let mapped = stmt
             .query_map(params.as_slice(), |r| {
                 Ok((
@@ -198,7 +269,7 @@ pub(crate) fn inode_values_tx(
     let min_ord = i64::from(sorted[0]);
     let max_ord = i64::from(*sorted.last().unwrap_or(&0));
     let mut stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT first_ordinal, last_ordinal, body
              FROM inode_value_block
              WHERE last_ordinal >= ?1 AND first_ordinal <= ?2
@@ -236,7 +307,7 @@ pub(crate) fn signatures_tx(
     out: &mut Vec<SignatureRow>,
 ) -> Result<(), BackendError> {
     let mut stmt = tx
-        .prepare(
+        .prepare_cached(
             "SELECT slot, stamp, object_id, signature
              FROM content_signature ORDER BY rowid",
         )
@@ -346,22 +417,20 @@ pub(crate) fn locate_chains_tx(
     let mut packs: BTreeMap<i64, (PackInfo, Vec<u8>)> = BTreeMap::new();
 
     for page in unique.chunks(500) {
-        let placeholders = std::iter::repeat_n("?", page.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT o.object_id, o.role, o.canonical_length, o.group_number, o.record_number,
-                    o.pack_id, o.ancestors, p.domain, p.digest, p.length, p.directory
-             FROM object_location o
-             LEFT JOIN pack p ON p.pack_id = o.pack_id
-             WHERE o.object_id IN ({placeholders})"
-        );
+        let b_idx = sql_bucket_index(page.len());
+        let b_len = SQL_BUCKETS[b_idx];
         let mut stmt = tx
-            .prepare(&sql)
+            .prepare_cached(locate_chains_sql(b_idx))
             .map_err(|e| PersistenceError::from(rows::error(e)))?;
         let slices: Vec<&[u8]> = page.iter().map(|id| id.as_bytes().as_slice()).collect();
-        let params: Vec<&dyn rusqlite::ToSql> =
-            slices.iter().map(|b| b as &dyn rusqlite::ToSql).collect();
+        let last = *slices.last().expect("non-empty page");
+        let mut params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(b_len);
+        for s in &slices {
+            params.push(s);
+        }
+        while params.len() < b_len {
+            params.push(&last);
+        }
         let mapped = stmt
             .query_map(params.as_slice(), |r| {
                 Ok((

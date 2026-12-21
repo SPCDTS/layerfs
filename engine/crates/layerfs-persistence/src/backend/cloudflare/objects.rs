@@ -36,10 +36,18 @@ use layerfs_storage::port::{
 use layerfs_storage::StoragePolicy;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const SPAN_FILL: usize = 8 * 1024;
 pub(super) const MAX_PARALLEL_R2: usize = 32;
+
+#[derive(Default)]
+pub(crate) struct PreReservedIds {
+    pub(crate) next_pack_id: i64,
+    pub(crate) rem_packs: usize,
+    pub(crate) next_ordinal: u32,
+    pub(crate) rem_ordinals: usize,
+}
 
 /// Application-owned bounded physical persistence over a Cloudflare Store
 /// (Durable Object catalog + R2 pack storage + local NVMe cache).
@@ -51,8 +59,10 @@ pub struct CloudflareStorage {
     pub(crate) scratch: Arc<CloudflareScratch>,
     pub(crate) incarnation: i64,
     pub(crate) binding: Vec<u8>,
+    cached_policy: OnceLock<StoragePolicy>,
     chain_packs: Mutex<ChainPacks>,
-    pub(crate) lane_token: Mutex<Option<String>>,
+    pub(crate) lane_token: Mutex<Option<(String, Arc<AtomicBool>)>>,
+    pub(crate) pre_reserved: Mutex<PreReservedIds>,
     lease: Mutex<Option<LeaseHandle>>,
     prefetch: Mutex<Option<PrefetchHandle>>,
     is_derived_reader: bool,
@@ -100,8 +110,10 @@ impl CloudflareStorage {
             scratch,
             incarnation,
             binding,
+            cached_policy: OnceLock::new(),
             chain_packs: Mutex::new(ChainPacks::default()),
             lane_token: Mutex::new(None),
+            pre_reserved: Mutex::new(PreReservedIds::default()),
             lease: Mutex::new(lease),
             prefetch: Mutex::new(prefetch),
             is_derived_reader: false,
@@ -124,8 +136,10 @@ impl CloudflareStorage {
             scratch: Arc::clone(&self.scratch),
             incarnation: self.incarnation,
             binding: self.binding.clone(),
+            cached_policy: self.cached_policy.clone(),
             chain_packs: Mutex::new(ChainPacks::default()),
             lane_token: Mutex::new(None),
+            pre_reserved: Mutex::new(PreReservedIds::default()),
             lease: Mutex::new(None),
             prefetch: Mutex::new(None),
             is_derived_reader: true,
@@ -260,6 +274,7 @@ impl CloudflareStorage {
             None => Ok(None),
         }
     }
+
     pub(crate) fn read_pack_infos(
         &self,
         ids: &[i64],
@@ -296,11 +311,16 @@ impl Drop for CloudflareStorage {
 
 impl PackPersistence for CloudflareStorage {
     fn policy(&self) -> Result<StoragePolicy, PersistenceError> {
-        self.timed_catalog(|| {
+        if let Some(policy) = self.cached_policy.get() {
+            return Ok(*policy);
+        }
+        let policy = self.timed_catalog(|| {
             self.catalog
                 .with_read_tx(read_policy_tx)
                 .map_err(Into::into)
-        })
+        })?;
+        let _ = self.cached_policy.set(policy);
+        Ok(policy)
     }
 
     fn locate(
@@ -574,6 +594,14 @@ impl PackPersistence for CloudflareStorage {
 
     fn reserve(&self, request: Reserve) -> Result<Reserved, PersistenceError> {
         if request.packs == 0 && request.ordinals == 0 {
+            if let Ok(pre) = self.pre_reserved.lock() {
+                if pre.rem_packs > 0 && pre.rem_ordinals > 0 {
+                    return Ok(Reserved {
+                        first_pack_id: pre.next_pack_id,
+                        first_ordinal: pre.next_ordinal,
+                    });
+                }
+            }
             let (first_pack_id, first_ordinal) = self
                 .catalog
                 .with_read_tx(|tx| {
@@ -590,6 +618,22 @@ impl PackPersistence for CloudflareStorage {
                 first_ordinal: u32::try_from(first_ordinal)
                     .map_err(|_| PersistenceError::from(BackendError::Capacity))?,
             });
+        }
+        if let Ok(mut pre) = self.pre_reserved.lock() {
+            if request.packs <= pre.rem_packs && request.ordinals <= pre.rem_ordinals {
+                let first_pack_id = pre.next_pack_id;
+                let first_ordinal = pre.next_ordinal;
+                pre.next_pack_id += request.packs as i64;
+                pre.rem_packs -= request.packs;
+                pre.next_ordinal += request.ordinals as u32;
+                pre.rem_ordinals -= request.ordinals;
+                return Ok(Reserved {
+                    first_pack_id,
+                    first_ordinal,
+                });
+            }
+            pre.rem_packs = 0;
+            pre.rem_ordinals = 0;
         }
         let body = JsonValue::object([
             ("packs", JsonValue::Int(request.packs as i64)),
@@ -621,8 +665,14 @@ impl PackPersistence for CloudflareStorage {
     }
 
     fn publish(&self, batch: &Publication) -> Result<Published, PersistenceError> {
-        let token = self.lane_token.lock().ok().and_then(|g| g.clone());
-        self.publish_with_lane(batch, token.as_deref())
+        let token = self
+            .lane_token
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(t, _)| t.clone()));
+        let out = self.publish_with_lane(batch, token.as_deref())?;
+        self.reclaim_released_ordinals(batch.release_ordinals);
+        Ok(out)
     }
 
     fn publish_captured(&self, batch: &Publication) -> Result<Published, PersistenceError> {
@@ -635,6 +685,27 @@ impl PackPersistence for CloudflareStorage {
 }
 
 impl CloudflareStorage {
+    pub(crate) fn reclaim_released_ordinals(&self, release_ordinals: Option<(u32, usize)>) {
+        let Some((first, count)) = release_ordinals else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let Ok(count_u32) = u32::try_from(count) else {
+            return;
+        };
+        let Some(end) = first.checked_add(count_u32) else {
+            return;
+        };
+        if let Ok(mut pre) = self.pre_reserved.lock() {
+            if (pre.rem_ordinals > 0 || pre.rem_packs > 0) && end == pre.next_ordinal {
+                pre.next_ordinal = first;
+                pre.rem_ordinals = pre.rem_ordinals.saturating_add(count);
+            }
+        }
+    }
+
     pub(crate) fn publish_with_lane(
         &self,
         batch: &Publication,
@@ -685,9 +756,16 @@ impl CloudflareStorage {
             return Ok(());
         }
         self.timed_catalog(|| {
-            let policy = self.policy()?;
             self.catalog
                 .with_read_tx(|tx| {
+                    let policy = match self.cached_policy.get() {
+                        Some(p) => *p,
+                        None => {
+                            let p = read_policy_tx(tx)?;
+                            let _ = self.cached_policy.set(p);
+                            p
+                        }
+                    };
                     locate_chains_tx(
                         tx,
                         &policy,
