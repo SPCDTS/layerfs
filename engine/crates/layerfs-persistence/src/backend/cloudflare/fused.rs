@@ -1,6 +1,10 @@
 //! 1-RTT fused Workspace Commit (`POST /v1/commit/fused`) over Cloudflare DO + R2.
 use super::client::http_error_from_json;
 use super::codec::{b64_encode, hex_decode, hex_encode, JsonValue};
+use super::fused_inline::{
+    apply_reserved_reply, build_inline_packs_json, encode_inline_commit_frame,
+    inline_packs_eligible, maybe_fused_reserve_refill_json,
+};
 use super::history::CloudflareSession;
 use super::objects::upload_packs_parallel;
 use super::objects_publish::{build_publish_json, fits_single_do_wave};
@@ -24,9 +28,11 @@ pub(crate) fn commit_fused(
     time_ms: Option<i64>,
 ) -> Result<CommitOutcome, Fused> {
     session.check_writable().map_err(Fused::History)?;
+    session.clear_fresh_sync();
     if request.meta.attempt.is_none() {
         return Err(Fused::Race);
     }
+    let use_inline = inline_packs_eligible(&session.storage, tail);
     if let Some(batch) = tail {
         crate::publication::validate(
             batch,
@@ -38,8 +44,10 @@ pub(crate) fn commit_fused(
         if !fits_single_do_wave(batch, encoded_blocks.len()) {
             return Err(Fused::Overflow);
         }
-        upload_packs_parallel(&session.storage, &batch.packs)
-            .map_err(|e| Fused::History(persistence_to_history(e)))?;
+        if !use_inline {
+            upload_packs_parallel(&session.storage, &batch.packs)
+                .map_err(|e| Fused::History(persistence_to_history(e)))?;
+        }
     }
 
     let meta_json = build_commit_meta_json(&request.meta, time_ms)?;
@@ -115,16 +123,48 @@ pub(crate) fn commit_fused(
         pairs.push(("lane_token", JsonValue::Str(token.clone())));
         pairs.push(("release_lane", JsonValue::Bool(true)));
     }
-    let body = JsonValue::object(pairs);
-    let (status, _headers, json) = session
-        .storage
-        .client
-        .request_json("POST", "/v1/commit/fused", Some(&body))
-        .map_err(|e| Fused::History(e.into_history()))?;
+    if tail.is_some() {
+        if let Some(reserve_json) = maybe_fused_reserve_refill_json(&session.storage) {
+            pairs.push(("reserve", reserve_json));
+        }
+    }
+    let (status, _headers, json) = if use_inline {
+        let batch = tail.expect("inline eligible requires tail");
+        pairs.push(("inline_packs", build_inline_packs_json(&batch.packs)));
+        let body = JsonValue::object(pairs);
+        let frame = encode_inline_commit_frame(&body.to_json_string(), &batch.packs)
+            .map_err(|e| Fused::History(persistence_to_history(e)))?;
+        session
+            .storage
+            .client
+            .request_binary_json(
+                "POST",
+                "/v1/commit/fused-inline",
+                "application/octet-stream",
+                &frame,
+            )
+            .map_err(|e| Fused::History(e.into_history()))?
+    } else {
+        let body = JsonValue::object(pairs);
+        session
+            .storage
+            .client
+            .request_json("POST", "/v1/commit/fused", Some(&body))
+            .map_err(|e| Fused::History(e.into_history()))?
+    };
 
     if status == 200 {
         session.apply_reply_changes(&json).map_err(Fused::History)?;
+        apply_reserved_reply(&session.storage, &json);
         if let Some(batch) = tail {
+            if use_inline {
+                for pack in &batch.packs {
+                    session
+                        .storage
+                        .cache
+                        .put_pack(pack.info().key.as_bytes(), pack.body());
+                }
+            }
             session
                 .storage
                 .reclaim_released_ordinals(batch.release_ordinals);

@@ -43,6 +43,84 @@ export function enforcePublishLane(
   }
 }
 
+export interface ReserveRequest {
+  packs: number;
+  ordinals: number;
+}
+
+export interface ReserveResult {
+  first_pack_id: number;
+  packs: number;
+  first_ordinal: number;
+  ordinals: number;
+}
+
+export function parseReserveRequest(raw: unknown): ReserveRequest | null {
+  if (raw === undefined || raw === null) {
+    return null;
+  }
+  const resObj = asRecord(raw, "reserve");
+  const packs = optionalInt(resObj.packs, "reserve.packs") ?? 0;
+  const ordinals = optionalInt(resObj.ordinals, "reserve.ordinals") ?? 0;
+  if (packs < 0 || ordinals < 0) {
+    throw new StoreHttpError(
+      400,
+      "invalid_input",
+      "reserve.packs and reserve.ordinals must be >= 0",
+    );
+  }
+  return { packs, ordinals };
+}
+
+export function applyReserveInTx(
+  sql: SqlStorage,
+  policy: { next_pack_id: number; next_ordinal: number },
+  req: ReserveRequest,
+  nowMs: number,
+  currentHeadSeq: number,
+): { reserved: ReserveResult; headSeq: number; entry: ChangeEntry | null } {
+  const firstPackId = policy.next_pack_id;
+  const firstOrdinal = policy.next_ordinal;
+  const nextPackId = firstPackId + req.packs;
+  const nextOrdinal = firstOrdinal + req.ordinals;
+  if (!Number.isSafeInteger(nextPackId) || nextOrdinal > 4_294_967_296) {
+    throw new StoreHttpError(409, "capacity", "pack or ordinal space exhausted");
+  }
+  if (req.packs === 0 && req.ordinals === 0) {
+    return {
+      reserved: {
+        first_pack_id: firstPackId,
+        packs: 0,
+        first_ordinal: firstOrdinal,
+        ordinals: 0,
+      },
+      headSeq: currentHeadSeq,
+      entry: null,
+    };
+  }
+  sql.exec(
+    "UPDATE store_policy SET next_pack_id = ?, next_ordinal = ? WHERE id = 1",
+    nextPackId,
+    nextOrdinal,
+  );
+  const entry = appendChange(
+    sql,
+    "reserve",
+    { next_pack_id: nextPackId, next_ordinal: nextOrdinal },
+    nowMs,
+  );
+  return {
+    reserved: {
+      first_pack_id: firstPackId,
+      packs: req.packs,
+      first_ordinal: firstOrdinal,
+      ordinals: req.ordinals,
+    },
+    headSeq: entry.seq,
+    entry,
+  };
+}
+
 export function holdLane(
   sql: SqlStorage,
   rawBody: unknown,
@@ -51,12 +129,7 @@ export function holdLane(
   owner_token: string;
   expires_ms: number;
   unmoved: boolean;
-  reserved?: {
-    first_pack_id: number;
-    packs: number;
-    first_ordinal: number;
-    ordinals: number;
-  };
+  reserved?: ReserveResult;
   head_seq: number;
   incarnation: number;
   change_entries: ChangeEntry[];
@@ -86,24 +159,13 @@ export function holdLane(
     throw new StoreHttpError(400, "invalid_input", "ttl_ms out of bounds");
   }
 
-  let reserveReq: { packs: number; ordinals: number } | null = null;
-  if (body.reserve !== undefined && body.reserve !== null) {
-    const resObj = asRecord(body.reserve, "reserve");
-    const packs = optionalInt(resObj.packs, "reserve.packs") ?? 0;
-    const ordinals = optionalInt(resObj.ordinals, "reserve.ordinals") ?? 0;
-    if (packs < 0 || ordinals < 0) {
-      throw new StoreHttpError(
-        400,
-        "invalid_input",
-        "reserve.packs and reserve.ordinals must be >= 0",
-      );
-    }
-    const nextPackId = policy.next_pack_id + packs;
-    const nextOrdinal = policy.next_ordinal + ordinals;
+  const reserveReq = parseReserveRequest(body.reserve);
+  if (reserveReq !== null) {
+    const nextPackId = policy.next_pack_id + reserveReq.packs;
+    const nextOrdinal = policy.next_ordinal + reserveReq.ordinals;
     if (!Number.isSafeInteger(nextPackId) || nextOrdinal > 4_294_967_296) {
       throw new StoreHttpError(409, "capacity", "pack or ordinal space exhausted");
     }
-    reserveReq = { packs, ordinals };
   }
 
   const existing = sql
@@ -159,35 +221,16 @@ export function holdLane(
   let headSeq = cfMeta.head_seq;
   const entries: ChangeEntry[] = [];
   if (reserveReq !== null) {
-    const firstPackId = policy.next_pack_id;
-    const firstOrdinal = policy.next_ordinal;
-    const nextPackId = firstPackId + reserveReq.packs;
-    const nextOrdinal = firstOrdinal + reserveReq.ordinals;
-    if (reserveReq.packs > 0 || reserveReq.ordinals > 0) {
-      sql.exec(
-        "UPDATE store_policy SET next_pack_id = ?, next_ordinal = ? WHERE id = 1",
-        nextPackId,
-        nextOrdinal,
-      );
-      const entry = appendChange(
-        sql,
-        "reserve",
-        { next_pack_id: nextPackId, next_ordinal: nextOrdinal },
-        nowMs,
-      );
-      entries.push(entry);
-      headSeq = entry.seq;
+    const applied = applyReserveInTx(sql, policy, reserveReq, nowMs, headSeq);
+    headSeq = applied.headSeq;
+    if (applied.entry !== null) {
+      entries.push(applied.entry);
     }
     return {
       owner_token: ownerToken,
       expires_ms: expiresMs,
       unmoved,
-      reserved: {
-        first_pack_id: firstPackId,
-        packs: reserveReq.packs,
-        first_ordinal: firstOrdinal,
-        ordinals: reserveReq.ordinals,
-      },
+      reserved: applied.reserved,
       head_seq: headSeq,
       incarnation: historyMeta.catalog_incarnation,
       change_entries: entries,

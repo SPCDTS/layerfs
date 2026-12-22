@@ -5,12 +5,19 @@ import {
   parseAndCheckCommitMeta,
 } from "./commit_meta";
 import { deriveCommitId } from "./hash";
-import { enforcePublishLane, holdLane, passLane } from "./lane";
+import {
+  applyReserveInTx,
+  enforcePublishLane,
+  holdLane,
+  parseReserveRequest,
+  passLane,
+} from "./lane";
 import { nextHistorySerial, recordCommitLineage } from "./lineage";
 import { applyValidatedPublication, validatePublicationInput } from "./publish";
 import {
   getCfStoreMeta,
   getStoreMetaPair,
+  getStorePolicy,
   requireInitialized,
 } from "./schema";
 import {
@@ -172,6 +179,7 @@ export function runFusedCommit(
   const hintBlocks = Array.isArray(body.binding_hint_blocks)
     ? (body.binding_hint_blocks as BindingHintBlockInput[])
     : [];
+  const reserveReq = parseReserveRequest(body.reserve);
 
   try {
     const result = ctx.storage.transactionSync(() => {
@@ -536,16 +544,28 @@ export function runFusedCommit(
         nowMs,
       );
 
+      const changeEntries: ChangeEntry[] = [change];
+      let headSeq = change.seq;
       const committedBody: Record<string, unknown> = {
         outcome: "committed",
         commit_id: bytesToHex(commitId),
         history_serial: historySerial,
         displaced_id: displaced ? bytesToHex(displaced) : null,
         created_ms: createdMs,
-        head_seq: change.seq,
+        head_seq: headSeq,
         incarnation: innerHist.catalog_incarnation,
-        change_entries: [change],
+        change_entries: changeEntries,
       };
+      if (reserveReq !== null && (reserveReq.packs > 0 || reserveReq.ordinals > 0)) {
+        const policy = getStorePolicy(sql)!;
+        const appliedRes = applyReserveInTx(sql, policy, reserveReq, nowMs, headSeq);
+        headSeq = appliedRes.headSeq;
+        if (appliedRes.entry !== null) {
+          changeEntries.push(appliedRes.entry);
+        }
+        committedBody.head_seq = headSeq;
+        committedBody.reserved = appliedRes.reserved;
+      }
       if (releaseLane) {
         committedBody.lane_released = releaseHeldLane();
       }

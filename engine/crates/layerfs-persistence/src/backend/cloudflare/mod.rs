@@ -6,6 +6,7 @@ pub(crate) mod client;
 pub(crate) mod codec;
 pub(crate) mod coordination;
 pub(crate) mod fused;
+pub(crate) mod fused_inline;
 pub(crate) mod gc_ops;
 pub(crate) mod history;
 pub(crate) mod lease;

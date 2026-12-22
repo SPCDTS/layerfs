@@ -6,8 +6,9 @@ use crate::backend::{
         client::{DoClient, DoError},
         codec::{hex_decode, hex_encode, JsonValue},
         coordination::InFlightCoordinator,
+        fused_inline::{apply_reserved_reply, default_reserve_json, CloudflareCapabilities},
         history::CloudflareSession,
-        lease::LeaseHandle,
+        lease::{build_heartbeat_body, LeaseHandle},
         local_catalog::{store_cache_dir, LocalCatalog, OpenMetadata},
         merge_scratch::CloudflareScratch,
         objects::CloudflareStorage,
@@ -423,6 +424,17 @@ impl CloudflareHandles {
         store_cache_dir(cache_dir, store_key)
     }
 
+    /// Side-effect-free read-only check verifying `catalog.sqlite` exists in WAL
+    /// mode and already contains non-retired rows for `project` and `branch`.
+    pub fn local_catalog_has_branch(
+        cache_dir: &std::path::Path,
+        store_key: &str,
+        project: &str,
+        branch: &str,
+    ) -> bool {
+        LocalCatalog::probe_has_branch(cache_dir, store_key, project, branch)
+    }
+
     /// Discovers the Store's `binding_key` via `POST /v1/open { discover: true }`
     /// and opens one read-only session.
     pub fn attach_read_only(
@@ -500,6 +512,9 @@ impl CloudflareHandles {
         let expected_cid = binding
             .and_then(|b| CatalogId::derive(b).ok())
             .map(|cid| cid.to_bytes());
+        let used_live_open = prefetched_open_reply.is_none();
+        let inline_lease_id =
+            (used_live_open && writable && options.take_lease).then(LeaseHandle::next_lease_id);
         let open_reply = match prefetched_open_reply {
             Some(reply) => reply,
             None => {
@@ -529,11 +544,27 @@ impl CloudflareHandles {
                     open_fields.push(("cold_inline_sync", JsonValue::Bool(true)));
                     open_fields.push(("sync_limit", JsonValue::Int(256)));
                 }
+                if let Some(ref lease_id) = inline_lease_id {
+                    open_fields.push((
+                        "lease",
+                        build_heartbeat_body(lease_id, &selection.machine, &selection.holder, &[]),
+                    ));
+                    open_fields.push(("reserve", default_reserve_json()));
+                }
                 client
                     .post_checked("/v1/open", &JsonValue::object(open_fields))
                     .map_err(DoError::into_persistence)?
             }
         };
+        let mut inline_lease_guard = InlineLeaseGuard {
+            client: Arc::clone(&client),
+            lease_id: if open_reply.get("lease").is_some() {
+                inline_lease_id.clone()
+            } else {
+                None
+            },
+        };
+        let capabilities = CloudflareCapabilities::from_open_json(&open_reply);
         let mut meta = OpenMetadata::from_open_json(&open_reply)?;
         if meta.r2_prefix.trim_matches('/') != selection.r2.prefix.trim_matches('/') {
             return Err(PersistenceError::Refused {
@@ -593,10 +624,17 @@ impl CloudflareHandles {
             Arc::clone(&metrics),
         ));
         let lease = (writable && options.take_lease).then(|| {
-            LeaseHandle::start(
+            let lease_id = inline_lease_guard
+                .disarm()
+                .or(inline_lease_id)
+                .unwrap_or_else(LeaseHandle::next_lease_id);
+            let initial = open_reply.get("lease").cloned().map(Ok);
+            LeaseHandle::start_with_initial(
                 Arc::clone(&client),
+                lease_id,
                 selection.machine.clone(),
                 selection.holder.clone(),
+                initial,
             )
         });
         let prefetch = if options.prefetch_packs > 0 {
@@ -627,13 +665,16 @@ impl CloudflareHandles {
             coordinator,
             closed,
             selection.read_policy,
+            capabilities,
         ));
+        apply_reserved_reply(&storage, &open_reply);
         let session = Arc::new(CloudflareSession::new(
             Arc::clone(&storage),
             writable,
             meta.catalog_id,
             meta.incarnation,
         ));
+        session.set_fresh_sync(used_live_open);
         let history = HistoryProvider {
             engine: Engine::Cloudflare(Arc::clone(&session)),
             sqlite_writer: None,
@@ -666,6 +707,29 @@ impl CloudflareHandles {
     /// Returns diagnostic counters for this Cloudflare Store session.
     pub fn diagnostics(&self) -> Result<SqlWork, PersistenceError> {
         self.storage.diagnostics()
+    }
+}
+
+struct InlineLeaseGuard {
+    client: Arc<DoClient>,
+    lease_id: Option<String>,
+}
+
+impl InlineLeaseGuard {
+    fn disarm(&mut self) -> Option<String> {
+        self.lease_id.take()
+    }
+}
+
+impl Drop for InlineLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(lease_id) = self.lease_id.take() {
+            let body = JsonValue::object([
+                ("lease_id", JsonValue::Str(lease_id)),
+                ("release", JsonValue::Bool(true)),
+            ]);
+            let _ = self.client.post_checked("/v1/lease/heartbeat", &body);
+        }
     }
 }
 
