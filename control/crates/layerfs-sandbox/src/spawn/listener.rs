@@ -13,8 +13,14 @@ use std::{
 
 /// The daemon's startup line; the address follows it.
 pub(crate) const MARKER: &[u8] = b"LAYERFS_DAEMON_LISTEN ";
-/// Pause between two reads of a starting daemon's output.
-const PAUSE: Duration = Duration::from_millis(10);
+/// Sub-millisecond ramp for reading a starting daemon's output without the
+/// 10 ms fixed sleep tax (`500µs -> 1ms -> 2ms -> 5ms`).
+const POLL_RAMP: [Duration; 4] = [
+    Duration::from_micros(500),
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+];
 
 /// Waits until `log` names the daemon's loopback address, the daemon is no
 /// longer alive (as `alive` reports), or `wait` ends.
@@ -28,6 +34,7 @@ pub(crate) fn await_listener(
     let mut offset = 0u64;
     let mut line = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut step = 0usize;
     loop {
         file.seek(SeekFrom::Start(offset))?;
         loop {
@@ -63,6 +70,8 @@ pub(crate) fn await_listener(
         if Instant::now() >= deadline {
             return Err(io::Error::from(io::ErrorKind::TimedOut).into());
         }
-        std::thread::sleep(PAUSE);
+        let pause = POLL_RAMP[step.min(POLL_RAMP.len() - 1)];
+        step = step.saturating_add(1);
+        std::thread::sleep(pause);
     }
 }

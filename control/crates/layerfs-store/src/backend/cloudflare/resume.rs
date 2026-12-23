@@ -463,3 +463,54 @@ pub fn inspect_project_and_branch(
         ProjectBranchState::MissingBranch
     })
 }
+
+/// Returns `true` when the local `StoreRecord`, saved credentials, `ProjectRecord`,
+/// and replicated `catalog.sqlite` (already containing non-retired rows for
+/// `project` and `branch`) exist on disk and match the requested Cloudflare
+/// configuration (surviving-volume sleep-wake fast-adopt eligibility).
+pub fn has_surviving_catalog(
+    home: &Path,
+    params: &ResumeStoreParams<'_>,
+    project: &str,
+    branch: &str,
+) -> bool {
+    let name = params.store.as_str();
+    let Ok(parsed) = address::parse(params.url, name) else {
+        return false;
+    };
+    let Ok(Some(record)) = StoreRecord::read(home, name) else {
+        return false;
+    };
+    if validate_local_compatibility(&record, name, &parsed).is_err() {
+        return false;
+    }
+    if record.text("url") != Some(params.url) || record.text("user") != Some(params.user) {
+        return false;
+    }
+    if let Some(machine) = params.attach_machine {
+        if !record.is_attached(machine) {
+            return false;
+        }
+    }
+    let creds_match = login::read(home, name).ok().flatten().is_some_and(|s| {
+        s.worker_token() == params.worker_token && s.r2_secret_key() == params.r2_secret_key
+    });
+    if !creds_match {
+        return false;
+    }
+    if !matches!(
+        crate::data::project::record::project::ProjectRecord::read(home, params.store, project),
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    let Ok(cache_dir) = open::cache_dir(Some(home)) else {
+        return false;
+    };
+    layerfs_persistence::CloudflareHandles::local_catalog_has_branch(
+        &cache_dir,
+        &parsed.store_key,
+        project,
+        branch,
+    )
+}

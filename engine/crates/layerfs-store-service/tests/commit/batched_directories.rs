@@ -207,8 +207,10 @@ fn report(kind: Kind, shape: &str, counted: &Counted) {
 /// packs), identical on both backends and before and after F3.
 const ADD_ROOT: &str = "55fdd167f554b2729ee955a44e3fb18c63131035e9b92c9fe4c80b46ab762fb5";
 const ADD_STORED: (u64, u64, u64, u64) = (3_280, 200, 0, 2);
-const AGAIN_ROOT: &str = "994be659e5c0a889deaf8e195d5c17a0b82cd222a536ea5fb944291c4a72da5f";
-const AGAIN_STORED: (u64, u64, u64, u64) = (3_370, 199, 0, 2);
+// `add` now reserves a POOL_BLOCK (4096) from the catalog, shifting `again`'s
+// fresh-Store inode serials and compressed size (same object/pack counts).
+const AGAIN_ROOT: &str = "f5ad8a88cc7c926e12cb45c37f045b7608d4c774bd06ca956286128a3bf3ff45";
+const AGAIN_STORED: (u64, u64, u64, u64) = (3_350, 199, 0, 2);
 const REMOVE_ROOT: &str = "5c99a77b1f47bd51b2890dfd838684b9818c22f47c3747ca03269980e668c2ea";
 const REMOVE_STORED: (u64, u64, u64, u64) = (301, 4, 108, 1);
 

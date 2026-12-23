@@ -24,6 +24,9 @@ pub(crate) fn dispatch(service: &Service, call: &SdkCall) -> Reply {
         "backend.daemon.workspace.list_changed" => {
             super::list_changed::changed(service, &call.args)
         }
+        "backend.daemon.workspace.resolve_expected" => {
+            super::resolve_expected::resolve_expected(service, &call.args)
+        }
         "sandbox.list_workspaces" => return service.inspect(call),
         "sandbox.doctor_workspaces" => return service.diagnostic_workspaces(call),
         method => Err(SdkRefusal {

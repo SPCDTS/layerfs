@@ -40,6 +40,59 @@ pub struct DatabaseProfile {
     pub temp_store: i64,
     pub auto_vacuum: i64,
 }
+/// Applies connection-local profile pragmas to a freshly copied overlay
+/// cloned from an already-verified `template.sqlite`, skipping the 13
+/// redundant PRAGMA/compile_options readbacks while preserving the exact
+/// `MEMORY`/`OFF`/`EXCLUSIVE`/`foreign_keys=ON` invariants.
+pub(crate) fn apply_connection_pragmas(
+    c: &Connection,
+    config: ProfileConfig,
+    work: &RefCell<DatabaseWork>,
+    configuration_calls: &mut u64,
+) -> OverlayResult<DatabaseProfile> {
+    let max_pages = config.max_pages.unwrap_or(u32::MAX - 1);
+    if config.pager_kib == 0 || max_pages < 24 || max_pages == u32::MAX {
+        return Err(OverlayError::Invalid("profile resource settings"));
+    }
+    *configuration_calls += 1;
+    c.busy_timeout(std::time::Duration::ZERO)?;
+    *configuration_calls += 1;
+    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    crate::backing::batch::batch(
+        c,
+        work,
+        &format!(
+            "PRAGMA page_size=4096; PRAGMA auto_vacuum=NONE; PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;
+             PRAGMA locking_mode=EXCLUSIVE; PRAGMA mmap_size=0; PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY; PRAGMA cache_size=-{}; PRAGMA max_page_count={};",
+            config.pager_kib, max_pages
+        ),
+    )?;
+    let sqlite_version = rusqlite::version().to_owned();
+    if !matches!(sqlite_version.as_str(), "3.51.0" | "3.53.2") {
+        return Err(OverlayError::Invalid(
+            "unqualified SQLite physical growth profile",
+        ));
+    }
+    Ok(DatabaseProfile {
+        schema_version: 0,
+        sqlite_version,
+        compile_options: Vec::new(),
+        journal_mode: "memory".to_owned(),
+        locking_mode: "exclusive".to_owned(),
+        synchronous: 0,
+        mmap_size: 0,
+        cache_size: -i64::from(config.pager_kib),
+        page_size: 4096,
+        max_pages: i64::from(max_pages),
+        explicit_page_quota: config.max_pages,
+        foreign_keys: 1,
+        busy_timeout: 0,
+        temp_store: 2,
+        auto_vacuum: 0,
+    })
+}
+
 pub(crate) fn initialize(
     c: &Connection,
     config: ProfileConfig,

@@ -299,8 +299,9 @@ fn four_workspaces_read_concurrently_and_consume_disjoint_scope_ranges() {
         worker.join().unwrap();
     }
     assert_eq!(serials.len(), 32);
-    assert_eq!(store.work().serial_reservations, 4);
-    println!("DIRECT_STORE_MULTI workspaces=4 callers=4 distinct_serials=32 reservations=4 overlay_databases=4 active_readers=5 work={:?}", store.work());
+    // All four workspaces share one POOL_BLOCK = 4096 reservation from the Store's pool.
+    assert_eq!(store.work().serial_reservations, 1);
+    println!("DIRECT_STORE_MULTI workspaces=4 callers=4 distinct_serials=32 reservations=1 overlay_databases=4 active_readers=5 work={:?}", store.work());
     for workspace in &workspaces {
         workspace.close().unwrap();
     }
@@ -336,7 +337,9 @@ fn direct_reads_finish_under_another_process_writer_and_busy_stays_typed() {
         ObjectId::for_bytes(&operation.ports().read_canonical(root).unwrap()),
         root
     );
-    assert!(operation.ports().reserve(1).is_err());
+    // Request more than the 4095 serials left in the in-memory pool so this
+    // reservation must hit the locked catalog writer and surface History::Busy.
+    assert!(operation.ports().reserve(4096).is_err());
     assert!(matches!(
         operation.ports().failure().unwrap().unwrap().as_ref(),
         PortError::History(layerfs_history::HistoryError::Busy)

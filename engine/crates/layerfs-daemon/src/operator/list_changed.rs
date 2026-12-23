@@ -82,6 +82,24 @@ pub(crate) fn changed(service: &Service, args: &SdkValue) -> Answer {
             }
         }
         let mut answer = answer(found, [&word, &phase, &since]);
+        if args.get_bool("includeBranchHead") {
+            if let Ok(snapshot) = workspace.snapshot() {
+                if let Some(branch_snap) = service
+                    .store
+                    .published(|h| h.branch_snapshot(snapshot.branch.id))
+                    .map_err(args::published)?
+                {
+                    if let SdkValue::Map(fields) = &mut answer {
+                        let head = branch_snap
+                            .branch
+                            .head_commit
+                            .map(|id| layerfs_protocol::sdk::hex(id.as_slice()));
+                        fields.push(("branchHeadKnown".to_owned(), SdkValue::Bool(true)));
+                        fields.push(("branchHead".to_owned(), SdkValue::opt_text(head)));
+                    }
+                }
+            }
+        }
         if fits(&answer) {
             return Ok(answer);
         }

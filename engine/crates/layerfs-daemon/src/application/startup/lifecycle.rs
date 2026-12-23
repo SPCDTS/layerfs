@@ -58,8 +58,9 @@ impl State {
 pub struct Application {
     pub(crate) setup: DaemonSetup,
     pub(crate) instance: [u8; 32],
-    /// The build its Hello names ([`own_build`]).
-    pub(crate) build: DaemonBuild,
+    /// The build its Hello names ([`own_build`]), computed off the pre-listen
+    /// critical path on a background thread and joined lazily on first status/Hello.
+    pub(crate) build: BuildHandle,
     pub(crate) owner: Owner,
     /// Fixed shared kernel workers, entered before control readiness.
     pub(super) kernel: Option<Arc<crate::workspace::KernelServing>>,
@@ -86,15 +87,92 @@ impl Drop for Application {
         }
     }
 }
+static BUILD: std::sync::OnceLock<DaemonBuild> = std::sync::OnceLock::new();
+
+enum BuildState {
+    Pending(JoinHandle<std::io::Result<DaemonBuild>>),
+    Joining,
+    Ready(Result<DaemonBuild, (std::io::ErrorKind, String)>),
+}
+
+pub(crate) struct BuildHandle {
+    state: std::sync::Mutex<BuildState>,
+    done: Condvar,
+}
+
+impl BuildHandle {
+    fn spawn() -> Self {
+        let state = if let Some(build) = BUILD.get() {
+            BuildState::Ready(Ok(build.clone()))
+        } else {
+            match std::thread::Builder::new()
+                .name("layerfs-build-id".into())
+                .spawn(own_build)
+            {
+                Ok(worker) => BuildState::Pending(worker),
+                Err(_) => {
+                    BuildState::Ready(own_build().map_err(|err| (err.kind(), err.to_string())))
+                }
+            }
+        };
+        Self {
+            state: std::sync::Mutex::new(state),
+            done: Condvar::new(),
+        }
+    }
+
+    fn get(&self) -> std::io::Result<DaemonBuild> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            match &*guard {
+                BuildState::Ready(Ok(build)) => return Ok(build.clone()),
+                BuildState::Ready(Err((kind, msg))) => {
+                    return Err(std::io::Error::new(*kind, msg.clone()));
+                }
+                BuildState::Joining => {
+                    guard = self
+                        .done
+                        .wait(guard)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                BuildState::Pending(_) => {
+                    let BuildState::Pending(worker) =
+                        std::mem::replace(&mut *guard, BuildState::Joining)
+                    else {
+                        unreachable!();
+                    };
+                    drop(guard);
+                    let result = match worker.join() {
+                        Ok(Ok(build)) => Ok(build),
+                        Ok(Err(err)) => Err((err.kind(), err.to_string())),
+                        Err(_) => Err((
+                            std::io::ErrorKind::Other,
+                            "layerfs-build-id thread panicked".to_owned(),
+                        )),
+                    };
+                    let mut guard = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *guard = BuildState::Ready(result.clone());
+                    self.done.notify_all();
+                    return result.map_err(|(kind, msg)| std::io::Error::new(kind, msg));
+                }
+            }
+        }
+    }
+}
+
 /// The build this daemon runs, as its Hello names it (one-root §3.4): the
 /// sha256 of its own executable, its identity, and the stamp built into it
-/// (`build.rs`), which only words it. Read once per process, when the first
-/// [`Application::start`] begins, before anything could replace the file:
-/// on Linux the running image itself (`/proc/self/exe`), elsewhere the file
-/// at its path. An executable it cannot read fails that start.
+/// (`build.rs`), which only words it. Read once per process, started off the
+/// pre-listen critical path when [`Application::start`] begins: on Linux the
+/// running image itself (`/proc/self/exe`), elsewhere the file at its path.
 fn own_build() -> std::io::Result<DaemonBuild> {
     use sha2::Digest;
-    static BUILD: std::sync::OnceLock<DaemonBuild> = std::sync::OnceLock::new();
     if let Some(build) = BUILD.get() {
         return Ok(build.clone());
     }
@@ -125,8 +203,9 @@ fn finished(mut status: DaemonStatus, session: SessionRead) -> DaemonStatus {
 }
 impl Application {
     pub(super) fn start(setup: DaemonSetup) -> Result<Arc<Self>, ApplicationError> {
-        // its executable as it is now, before anything could replace it
-        let build = own_build().map_err(ApplicationError::Io)?;
+        // Begin hashing our executable off the pre-listen critical path so it
+        // overlaps with Owner::start, Store open, and accept/Noise handshake.
+        let build = BuildHandle::spawn();
         let l = setup.limits;
         let usize_value = |n| {
             usize::try_from(n).map_err(|_| {
@@ -347,15 +426,18 @@ impl Application {
 
     /// Copies actual startup facts. It never opens/refreshes a Store or claims FUSE Ready;
     /// the Store session is what the daemon already knows (`session.rs`).
-    pub fn status(&self) -> DaemonStatus {
+    pub fn status(&self) -> std::io::Result<DaemonStatus> {
         let state = self.state.lock();
-        let (status, session) = self.observation(&state);
+        let (status, session) = self.observation(&state)?;
         drop(state);
-        finished(status, session)
+        Ok(finished(status, session))
     }
     /// The startup facts under the state lock, and the Store session as far
     /// as the lock knows it; [`finished`] completes it after the lock.
-    pub(super) fn observation(&self, state: &State) -> (DaemonStatus, SessionRead) {
+    pub(super) fn observation(
+        &self,
+        state: &State,
+    ) -> std::io::Result<(DaemonStatus, SessionRead)> {
         let startup = &state.startup;
         let store_sqlite = startup
             .installed
@@ -375,9 +457,9 @@ impl Application {
             overlay_sqlite: Some(self.owner.profile().sqlite_version.clone()),
             store_sqlite,
             store_session: StoreSession::Unknown,
-            build: self.build.clone(),
+            build: self.build.get()?,
         };
-        (status, self.store_session(state))
+        Ok((status, self.store_session(state)))
     }
     pub(crate) fn hello(
         &self,
@@ -418,7 +500,9 @@ impl Application {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        let (status, session) = self.observation(&state);
+        let (status, session) = self.observation(&state).map_err(|_| {
+            Failure::Rejected(ControlCode::Failed, "daemon build identity unavailable")
+        })?;
         drop(state);
         Ok(finished(status, session))
     }

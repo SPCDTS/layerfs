@@ -398,7 +398,19 @@ pub fn changed(
     path: &str,
     listing: Listing<'_>,
 ) -> Outcome {
+    changed_with(control, path, listing, false)
+}
+
+fn changed_with(
+    control: &mut layerfs_sandbox::internal::Control,
+    path: &str,
+    listing: Listing<'_>,
+    include_branch_head: bool,
+) -> Outcome {
     let mut args = vec![("path".to_owned(), SdkValue::text(path))];
+    if include_branch_head {
+        args.push(("includeBranchHead".to_owned(), SdkValue::Bool(true)));
+    }
     let text =
         |name: &str, value: Option<&str>| value.map(|v| (name.to_owned(), SdkValue::text(v)));
     args.extend(text("under", listing.under));
@@ -433,12 +445,14 @@ pub fn status_with(
         .observe(&mounted)
         .map_err(refusal::failure)?;
     let status = observed.status;
-    let changes = changed(&mut control, required(path, "path")?, listing)?;
+    let changes = changed_with(&mut control, required(path, "path")?, listing, true)?;
     drop(control);
     let branch = lock(&state.mounts)?
         .get(required(path, "path")?)
         .map(|mount| mount.branch.clone());
-    let head = head_of(status.binding.branch.id, branch.as_deref());
+    let head = super::ipc_head::branch_head_from_changed(&changes)
+        .map(Some)
+        .unwrap_or_else(|| head_of(status.binding.branch.id, branch.as_deref()));
     let mut value = values::status(&status, head);
     if let SdkValue::Map(fields) = &mut value {
         fields.push(("branch".to_owned(), SdkValue::opt_text(branch)));
@@ -553,36 +567,6 @@ fn moved_from_expected(
     Some(with_next(refusal, "conflicts", SdkValue::List(Vec::new())))
 }
 
-/// The full id of the Commit `--expected` names, resolved in the Store: a
-/// prefix more than one Commit starts with is refused `InvalidInput` with
-/// `matches` beside it; one no Commit has, `NoSuchCommit`.
-fn expected_id(text: &str, resolve: &mut Resolve<'_>) -> Result<String, SdkRefusal> {
-    let found = resolve(text).map_err(|refusal| {
-        match (
-            refusal.code == "InvalidInput",
-            refusal.detail.get("matches"),
-        ) {
-            (true, Some(matches)) => {
-                let matches = matches.clone();
-                with_next(refusal, "matches", matches)
-            }
-            _ => refusal,
-        }
-    })?;
-    found.get_text("commit").map(str::to_owned).ok_or_else(|| {
-        layerfs_home::reply::outcome::refused("Failed", "the Store named no Commit for --expected")
-    })
-}
-
-/// [`commit`], the Branch's head read by `head_of` when `expected` (a
-/// Commit id or prefix, resolved by `resolve`) names the head the Commit is
-/// made over: a head that is not it refuses the Commit `Conflict`, naming
-/// the head as `commit`, before anything is captured. The head is the one
-/// `branch get` answers, so a Branch with no Commit of its own is at the
-/// Commit it was forked at (RC-A F2). The expected head also travels with
-/// the Commit: the daemon merges only with it, and the publication checks it
-/// again inside its own transaction, so a head that moves after this read is
-/// refused `HeadMoved` with nothing published, forced or not.
 pub fn commit_with(
     host: &Host,
     path: Option<&str>,
@@ -591,42 +575,50 @@ pub fn commit_with(
 ) -> Outcome {
     let state = sandbox(host)?;
     let path = required(path, "path")?;
-    let expected = expected
-        .map(|text| expected_id(text, resolve))
-        .transpose()?;
-    let expected = expected.as_deref();
     let token = state.token(path)?;
     let mut control = state.controls.lend()?;
-    let status = match expected {
-        Some(_) => Some(
-            workspace(&mut control)
-                .status(token)
-                .map_err(refusal::failure)?,
-        ),
-        None => None,
-    };
     let branch = lock(&state.mounts)?
         .get(path)
         .map(|mount| mount.branch.clone());
-    if let (Some(expected), Some(status)) = (expected, &status) {
-        let head = head_of(status.binding.branch.id, branch.as_deref()).ok_or_else(|| {
-            layerfs_home::reply::outcome::refused(
-                "Unavailable",
-                "the Branch's head could not be read to check --expected; nothing was committed",
-            )
-        })?;
-        if head != expected {
-            let refusal = layerfs_home::reply::outcome::refused(
-                "Conflict",
-                format!(
-                    "the Branch's head is {head}, not --expected {expected}; nothing was committed"
-                ),
-            );
-            let refusal = with_next(refusal, "commit", SdkValue::text(head));
-            return Err(with_next(refusal, "conflicts", SdkValue::List(Vec::new())));
+    let expected = match expected {
+        Some(text) => {
+            let (expected, head) = match super::ipc_head::resolve_expected_via_daemon(
+                &mut control,
+                path,
+                text,
+            )? {
+                Some(pair) => pair,
+                None => {
+                    let expected = super::ipc_head::expected_id_fallback(text, resolve)?;
+                    let status = workspace(&mut control)
+                        .status(token)
+                        .map_err(refusal::failure)?;
+                    let head =
+                            head_of(status.binding.branch.id, branch.as_deref()).ok_or_else(|| {
+                                layerfs_home::reply::outcome::refused(
+                                    "Unavailable",
+                                    "the Branch's head could not be read to check --expected; nothing was committed",
+                                )
+                            })?;
+                    (expected, head)
+                }
+            };
+            if head != expected {
+                let refusal = layerfs_home::reply::outcome::refused(
+                    "Conflict",
+                    format!(
+                        "the Branch's head is {head}, not --expected {expected}; nothing was committed"
+                    ),
+                );
+                let refusal = with_next(refusal, "commit", SdkValue::text(head));
+                return Err(with_next(refusal, "conflicts", SdkValue::List(Vec::new())));
+            }
+            Some(expected)
         }
-    }
+        None => None,
+    };
     let expected = expected
+        .as_deref()
         .map(|text| {
             layerfs_protocol::sdk::unhex(text)
                 .and_then(|bytes| layerfs_history::NodeId::from_slice(&bytes).ok())
