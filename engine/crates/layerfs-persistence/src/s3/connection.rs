@@ -25,9 +25,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// How long an idle connection may wait for its client's next request.
-/// Bounded below Cloudflare's edge keep-alive timeout, and checked by
-/// [`Connection::quiet`] before any request byte is written.
-pub(crate) const KEPT_IDLE: Duration = Duration::from_secs(55);
+/// Bounded safely below common 30s NAT/container-egress silent-drop windows
+/// (where [`Connection::quiet`] cannot see a missing FIN/RST) and Cloudflare's
+/// edge keep-alive timeout, while preserving >10s think-pause reuse.
+pub(crate) const KEPT_IDLE: Duration = Duration::from_secs(25);
 
 const GLOBAL_MAX_PER_ENDPOINT: usize = 32;
 const GLOBAL_MAX_ENDPOINTS: usize = 64;

@@ -1,11 +1,12 @@
 use layerfs_persistence::internals::cloudflare::{
-    do_client_open_once, do_client_stream_snapshot, TestPackCache,
+    do_client_open_once, do_client_stream_snapshot, kept_idle_windows, TestDoClient, TestPackCache,
 };
 use layerfs_storage::port::PersistenceError;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::{Shutdown, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 struct TempDir(std::path::PathBuf);
 impl TempDir {
@@ -228,4 +229,203 @@ fn do_client_rejects_crlf_and_maps_429_unavailable() {
     let (_, res) = do_client_open_once(&format!("http://{addr}"), "store-429", "tok-429", 1);
     assert_eq!(res.unwrap_err(), PersistenceError::BackendUnavailable);
     srv.join().unwrap();
+}
+
+fn read_http_request(reader: &mut BufReader<std::net::TcpStream>) -> bool {
+    let mut len = 0usize;
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {}
+        }
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body).is_ok()
+}
+
+fn write_ok_json(stream: &mut std::net::TcpStream) {
+    let body = r#"{"ok":true}"#;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).unwrap();
+    stream.flush().unwrap();
+}
+
+#[test]
+fn kept_idle_matches_s3_and_stays_below_30s() {
+    let (do_idle, s3_idle) = kept_idle_windows();
+    assert_eq!(do_idle, Duration::from_secs(25));
+    assert_eq!(s3_idle, Duration::from_secs(25));
+}
+
+#[test]
+fn kept_and_global_stale_fin_connections_are_dropped_before_write() {
+    // 1. Per-client `kept` pool drops FIN-closed socket before writing.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let a = Arc::clone(&accepts);
+    let r = Arc::clone(&requests);
+    let srv = std::thread::spawn(move || {
+        let (mut s1, _) = listener.accept().unwrap();
+        a.fetch_add(1, Ordering::SeqCst);
+        let mut r1 = BufReader::new(s1.try_clone().unwrap());
+        assert!(read_http_request(&mut r1));
+        r.fetch_add(1, Ordering::SeqCst);
+        write_ok_json(&mut s1);
+        let _ = s1.shutdown(Shutdown::Both);
+        drop(r1);
+        drop(s1);
+
+        let (mut s2, _) = listener.accept().unwrap();
+        a.fetch_add(1, Ordering::SeqCst);
+        let mut r2 = BufReader::new(s2.try_clone().unwrap());
+        assert!(read_http_request(&mut r2));
+        r.fetch_add(1, Ordering::SeqCst);
+        write_ok_json(&mut s2);
+    });
+
+    let client = TestDoClient::new(
+        &format!("http://{addr}"),
+        "store-1",
+        "tok-1",
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(client.get("/v1/health").is_ok());
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(client.get("/v1/health").is_ok());
+    srv.join().unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+
+    // 2. Process-wide `GLOBAL_DO_KEPT` pool drops FIN-closed socket before writing.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let accepts2 = Arc::new(AtomicUsize::new(0));
+    let requests2 = Arc::new(AtomicUsize::new(0));
+    let a2 = Arc::clone(&accepts2);
+    let r2_cnt = Arc::clone(&requests2);
+    let srv2 = std::thread::spawn(move || {
+        let (mut s1, _) = listener2.accept().unwrap();
+        a2.fetch_add(1, Ordering::SeqCst);
+        let mut r1 = BufReader::new(s1.try_clone().unwrap());
+        assert!(read_http_request(&mut r1));
+        r2_cnt.fetch_add(1, Ordering::SeqCst);
+        write_ok_json(&mut s1);
+        let _ = s1.shutdown(Shutdown::Both);
+        drop(r1);
+        drop(s1);
+
+        let (mut s2, _) = listener2.accept().unwrap();
+        a2.fetch_add(1, Ordering::SeqCst);
+        let mut r2 = BufReader::new(s2.try_clone().unwrap());
+        assert!(read_http_request(&mut r2));
+        r2_cnt.fetch_add(1, Ordering::SeqCst);
+        write_ok_json(&mut s2);
+    });
+
+    let url2 = format!("http://{addr2}");
+    {
+        let c1 = TestDoClient::new(&url2, "store-2", "tok-2", Duration::from_secs(2)).unwrap();
+        assert!(c1.get("/v1/health").is_ok());
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    let c2 = TestDoClient::new(&url2, "store-2", "tok-2", Duration::from_secs(2)).unwrap();
+    assert!(c2.get("/v1/health").is_ok());
+    srv2.join().unwrap();
+    assert_eq!(accepts2.load(Ordering::SeqCst), 2);
+    assert_eq!(requests2.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn timeout_reports_phase_conn_source_idle_ms_and_obeys_one_attempt_rule() {
+    let stall_next = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+
+    let run_case = |mode: &str| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let stall = Arc::clone(&stall_next);
+        let rel = Arc::clone(&release);
+        stall.store(mode == "fresh", Ordering::SeqCst);
+        rel.store(false, Ordering::SeqCst);
+        let req_srv = Arc::clone(&requests);
+        let acc_srv = Arc::clone(&accepts);
+        let expected_reqs = if mode == "fresh" { 1 } else { 2 };
+
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            acc_srv.fetch_add(1, Ordering::SeqCst);
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            for _ in 0..expected_reqs {
+                if !read_http_request(&mut r) {
+                    break;
+                }
+                req_srv.fetch_add(1, Ordering::SeqCst);
+                if stall.load(Ordering::SeqCst) {
+                    while !rel.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return;
+                }
+                write_ok_json(&mut s);
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let make =
+            || TestDoClient::new(&url, "store-t", "tok-t", Duration::from_millis(120)).unwrap();
+        let msg = match mode {
+            "fresh" => make().post_empty("/v1/commit/fused").unwrap_err(),
+            "kept" => {
+                let c = make();
+                assert!(c.get("/v1/health").is_ok());
+                stall_next.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(15));
+                c.post_empty("/v1/commit/fused").unwrap_err()
+            }
+            "global" => {
+                {
+                    let c1 = make();
+                    assert!(c1.get("/v1/health").is_ok());
+                }
+                stall_next.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(15));
+                make().post_empty("/v1/commit/fused").unwrap_err()
+            }
+            _ => unreachable!(),
+        };
+        release.store(true, Ordering::SeqCst);
+        srv.join().unwrap();
+
+        assert!(msg.contains("phase=read_head"), "mode={mode}: {msg}");
+        assert!(msg.contains(&format!("conn={mode}")), "mode={mode}: {msg}");
+        assert!(msg.contains("idle_ms="), "mode={mode}: {msg}");
+        assert!(msg.contains("elapsed_ms="), "mode={mode}: {msg}");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "mode={mode}");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            expected_reqs,
+            "mode={mode}"
+        );
+    };
+
+    run_case("fresh");
+    run_case("kept");
+    run_case("global");
 }

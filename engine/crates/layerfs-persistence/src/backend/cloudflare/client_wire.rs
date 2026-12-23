@@ -6,6 +6,36 @@ use std::io::{self, BufRead, BufReader, Read};
 pub(super) const HEADER_LIMIT: usize = 16 * 1024;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
+#[derive(Debug)]
+pub(super) struct WireError {
+    pub(super) message: String,
+    pub(super) kind: Option<io::ErrorKind>,
+}
+
+impl WireError {
+    pub(super) fn protocol(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: None,
+        }
+    }
+
+    pub(super) fn io(prefix: &str, err: io::Error) -> Self {
+        let kind = err.kind();
+        Self {
+            message: format!("{prefix}: {err}"),
+            kind: Some(kind),
+        }
+    }
+
+    pub(super) fn is_timeout(&self) -> bool {
+        matches!(
+            self.kind,
+            Some(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+        )
+    }
+}
+
 pub(super) fn parse_endpoint(raw: &str) -> Result<Endpoint, DoError> {
     let invalid = || DoError::Invalid(format!("invalid worker_url {raw:?}"));
     let (rest, tls) = if let Some(rest) = raw.strip_prefix("https://") {
@@ -116,33 +146,43 @@ pub(super) fn is_reusable(
 
 pub(super) fn read_head(
     reader: &mut impl BufRead,
-) -> Result<(&'static str, u16, BTreeMap<String, String>), String> {
+) -> Result<(&'static str, u16, BTreeMap<String, String>), WireError> {
     let mut remaining = HEADER_LIMIT;
     let mut buf = Vec::with_capacity(256);
     let version;
     let status;
     {
-        let line = read_http_line_into(reader, &mut remaining, &mut buf)?;
+        let line =
+            read_http_line_into(reader, &mut remaining, &mut buf).map_err(|(m, k)| WireError {
+                message: m,
+                kind: k,
+            })?;
         let mut words = line.splitn(3, ' ');
         version = match words.next() {
             Some("HTTP/1.1") => "HTTP/1.1",
             Some("HTTP/1.0") => "HTTP/1.0",
-            _ => return Err(format!("bad HTTP version in {line:?}")),
+            _ => return Err(WireError::protocol(format!("bad HTTP version in {line:?}"))),
         };
         status = words
             .next()
             .filter(|s| s.len() == 3)
             .and_then(|s| s.parse::<u16>().ok())
             .filter(|s| (200..=599).contains(s))
-            .ok_or_else(|| format!("bad HTTP status in {line:?}"))?;
+            .ok_or_else(|| WireError::protocol(format!("bad HTTP status in {line:?}")))?;
     }
     let mut headers = BTreeMap::new();
     loop {
-        let line = read_http_line_into(reader, &mut remaining, &mut buf)?;
+        let line =
+            read_http_line_into(reader, &mut remaining, &mut buf).map_err(|(m, k)| WireError {
+                message: m,
+                kind: k,
+            })?;
         if line.is_empty() {
             return Ok((version, status, headers));
         }
-        let (name, val) = line.split_once(':').ok_or("malformed reply header")?;
+        let (name, val) = line
+            .split_once(':')
+            .ok_or_else(|| WireError::protocol("malformed reply header"))?;
         headers.insert(name.trim().to_ascii_lowercase(), val.trim().to_owned());
     }
 }
@@ -151,21 +191,21 @@ fn read_http_line_into<'a>(
     reader: &mut impl BufRead,
     remaining: &mut usize,
     buf: &'a mut Vec<u8>,
-) -> Result<&'a str, String> {
+) -> Result<&'a str, (String, Option<io::ErrorKind>)> {
     buf.clear();
     let n = reader
         .take(*remaining as u64 + 1)
         .read_until(b'\n', buf)
-        .map_err(|e| format!("reply read: {e}"))?;
+        .map_err(|e| (format!("reply read: {e}"), Some(e.kind())))?;
     if n == 0 {
-        return Err("connection closed before reply".to_owned());
+        return Err(("connection closed before reply".to_owned(), None));
     }
     if n > *remaining || !buf.ends_with(b"\r\n") {
-        return Err("reply line too long or unterminated".to_owned());
+        return Err(("reply line too long or unterminated".to_owned(), None));
     }
     *remaining -= n;
     buf.truncate(n - 2);
-    std::str::from_utf8(buf).map_err(|_| "reply line not UTF-8".to_owned())
+    std::str::from_utf8(buf).map_err(|_| ("reply line not UTF-8".to_owned(), None))
 }
 
 pub(super) fn read_body_into(
@@ -173,10 +213,10 @@ pub(super) fn read_body_into(
     framing: Framing,
     out: &mut Vec<u8>,
     limit: u64,
-) -> Result<(), String> {
+) -> Result<(), WireError> {
     if let Framing::Length(len) = framing {
         if len > limit {
-            return Err("reply body exceeded limit".to_owned());
+            return Err(WireError::protocol("reply body exceeded limit"));
         }
         let n = len as usize;
         if n == 0 {
@@ -185,7 +225,7 @@ pub(super) fn read_body_into(
         out.resize(n, 0);
         return reader
             .read_exact(out)
-            .map_err(|e| format!("body: truncated content-length body: {e}"));
+            .map_err(|e| WireError::io("body: truncated content-length body", e));
     }
     let mut stream = FramedStream {
         reader,
@@ -195,12 +235,14 @@ pub(super) fn read_body_into(
     };
     let mut buf = [0u8; 16 * 1024];
     loop {
-        let n = stream.read(&mut buf).map_err(|e| format!("body: {e}"))?;
+        let n = stream
+            .read(&mut buf)
+            .map_err(|e| WireError::io("body", e))?;
         if n == 0 {
             return Ok(());
         }
         if (out.len() as u64) + (n as u64) > limit {
-            return Err("reply body exceeded limit".to_owned());
+            return Err(WireError::protocol("reply body exceeded limit"));
         }
         out.extend_from_slice(&buf[..n]);
     }
@@ -255,7 +297,9 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                     let mut line_buf = Vec::with_capacity(32);
                     let size = {
                         let line = read_http_line_into(self.reader, &mut rem, &mut line_buf)
-                            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?;
+                            .map_err(|(e, kind)| {
+                                io::Error::new(kind.unwrap_or(io::ErrorKind::ConnectionAborted), e)
+                            })?;
                         let size_hex = line.split(';').next().unwrap_or("");
                         u64::from_str_radix(size_hex.trim(), 16)
                             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size"))?
@@ -263,7 +307,9 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                     if size == 0 {
                         let mut rem = HEADER_LIMIT;
                         while !read_http_line_into(self.reader, &mut rem, &mut line_buf)
-                            .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, e))?
+                            .map_err(|(e, kind)| {
+                                io::Error::new(kind.unwrap_or(io::ErrorKind::ConnectionAborted), e)
+                            })?
                             .is_empty()
                         {}
                         self.done = true;

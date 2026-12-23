@@ -661,6 +661,57 @@ pub mod cloudflare {
         Ok(lines)
     }
 
+    /// Returns `(do_kept_idle, s3_kept_idle)` for idle-pool window checks.
+    pub fn kept_idle_windows() -> (Duration, Duration) {
+        (client::KEPT_IDLE, crate::s3::kept_idle())
+    }
+
+    /// Thin test handle over [`client::DoClient`] exposing raw `DoError::Unknown` text.
+    pub struct TestDoClient(client::DoClient);
+
+    impl TestDoClient {
+        /// Opens a test client with explicit `io_timeout`.
+        pub fn new(
+            worker_url: &str,
+            store_key: &str,
+            worker_token: &str,
+            io_timeout: Duration,
+        ) -> Result<Self, String> {
+            client::DoClient::new(
+                worker_url,
+                store_key,
+                worker_token,
+                Duration::from_secs(2),
+                io_timeout,
+            )
+            .map(Self)
+            .map_err(|e| format!("{e:?}"))
+        }
+
+        /// Issues a `GET` request, returning the raw `DoError` debug text on failure.
+        pub fn get(&self, path: &str) -> Result<String, String> {
+            self.0
+                .get_checked(path)
+                .map(|v| v.to_json_string())
+                .map_err(|e| match e {
+                    client::DoError::Unknown(msg) => msg,
+                    other => format!("{other:?}"),
+                })
+        }
+
+        /// Issues a `POST` with an empty JSON object, returning `DoError::Unknown` text.
+        pub fn post_empty(&self, path: &str) -> Result<String, String> {
+            let empty = codec::JsonValue::Object(std::collections::BTreeMap::new());
+            self.0
+                .post_checked(path, &empty)
+                .map(|v| v.to_json_string())
+                .map_err(|e| match e {
+                    client::DoError::Unknown(msg) => msg,
+                    other => format!("{other:?}"),
+                })
+        }
+    }
+
     /// Thin test handle over [`pack_cache::PackCache`].
     pub struct TestPackCache(pack_cache::PackCache);
 

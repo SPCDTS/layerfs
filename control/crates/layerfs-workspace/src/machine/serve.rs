@@ -915,33 +915,38 @@ fn dirty(
 /// the fields list, "or more" when the list is cut: the daemon's own
 /// paths stop at 256, so their number is no count.
 pub fn dirty_fields(mut refusal: SdkRefusal, read: Option<&SdkValue>) -> SdkRefusal {
+    let daemon_truncated = refusal.detail.get_bool("truncated");
+    let activity = read.and_then(|found| found.get_text("activity"));
     let (entries, partial) = match read.and_then(|found| found.get("entries")) {
         Some(SdkValue::List(entries)) => (
             entries.iter().map(status_entry).collect(),
-            read.is_some_and(|found| found.get_bool("partial")),
+            read.is_some_and(|found| found.get_bool("partial")) || daemon_truncated,
         ),
         _ => match refusal.detail.get("changed") {
             Some(SdkValue::List(paths)) => (
                 (paths.iter())
                     .map(|path| SdkValue::map([("path", path.clone())]))
                     .collect(),
-                refusal.detail.get_bool("truncated"),
+                daemon_truncated,
             ),
-            _ => (Vec::new(), false),
+            _ => (Vec::new(), daemon_truncated),
         },
     };
     let pending = refusal.detail.get_bool("pendingMerge");
-    let more = if partial { " or more" } else { "" };
-    refusal.message = format!(
-        "{}{more} uncommitted change(s); unmount with discard to drop them",
-        entries.len()
-    );
+    let empty = entries.is_empty();
+    refusal.message = values::dirty_message(entries.len(), partial, pending, activity);
     let (shown, count) = layerfs_home::reply::values::shown(entries, 0, partial);
     let mut refusal = with_next(refusal, "changes", shown);
-    if count != SdkValue::Null {
+    if count != SdkValue::Null && !empty {
         refusal = with_next(refusal, "changes_count", count);
     }
-    with_next(refusal, "pending_merge", SdkValue::Bool(pending))
+    let mut refusal = with_next(refusal, "pending_merge", SdkValue::Bool(pending));
+    if empty {
+        if let Some(state @ ("Uncertain" | "LocalFailure")) = activity {
+            refusal = with_next(refusal, "activity", SdkValue::text(state));
+        }
+    }
+    refusal
 }
 
 /// One change as `workspace status`'s short form shows it: `type` left
