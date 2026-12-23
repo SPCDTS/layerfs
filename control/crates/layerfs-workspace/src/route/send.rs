@@ -551,6 +551,19 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> S
             with_fix(refusal, fix)
         }
         Some("unmount:kernel") if refusal.code == "Busy" => held_fix(refusal, &ws, discard, nfs),
+        Some("admission")
+            if refusal.code == "Unknown"
+                && refusal
+                    .message
+                    .starts_with("original Commit custody retained") =>
+        {
+            let force = format!("layerfs workspace unmount {ws} --discard --force");
+            let fix = format!(
+                "{commit} # resolve the original attempt once; then unmount. \
+                 To relinquish unknown custody and drop local changes instead: {force}"
+            );
+            with_fix(refusal, fix)
+        }
         _ => refusal,
     }
 }

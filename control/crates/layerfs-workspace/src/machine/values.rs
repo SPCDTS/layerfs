@@ -235,15 +235,56 @@ pub fn force_unmounted(outcome: &ForcedOutcome) -> SdkValue {
     ])
 }
 
+/// Human-readable message for a `Dirty` unmount refusal. When no active paths
+/// are listed, never emit the contradictory `"0 uncommitted change(s); unmount
+/// with discard to drop them"`: describe the pending merge, retained Commit
+/// custody, or captured/consolidating Commit state instead.
+pub(crate) fn dirty_message(
+    count: usize,
+    partial: bool,
+    pending: bool,
+    activity: Option<&str>,
+) -> String {
+    if count > 0 {
+        let more = if partial { " or more" } else { "" };
+        return format!("{count}{more} uncommitted change(s); unmount with discard to drop them");
+    }
+    if matches!(activity, Some("Uncertain" | "LocalFailure")) {
+        let state = activity.unwrap_or("Uncertain");
+        return format!(
+            "retained commit state (activity {state}) prevents clean unmount (active paths are empty); \
+             commit to resolve it first, or unmount with --discard --force to relinquish custody"
+        );
+    }
+    match (pending, partial) {
+        (true, true) => {
+            "pending merge and captured or consolidating commit state prevent clean unmount \
+             (active paths are empty); commit to resolve them first"
+                .to_owned()
+        }
+        (true, false) => "pending merge state prevents clean unmount (active paths are empty); \
+             commit or resolve it first"
+            .to_owned(),
+        (false, true) => "captured or consolidating commit state prevents clean unmount \
+             (active paths are empty); commit to resolve it first"
+            .to_owned(),
+        (false, false) => "uncommitted or captured commit state prevents clean unmount \
+             (active paths are empty); commit to resolve it first"
+            .to_owned(),
+    }
+}
+
 /// `sandbox.unmount`: Unmounted, or the `Dirty` refusal naming the paths.
 pub fn unmounted(answer: &Unmounted) -> Result<SdkValue, SdkRefusal> {
     match answer {
         Unmounted::Closed => Ok(SdkValue::map([("kind", SdkValue::text("Unmounted"))])),
         Unmounted::Dirty(report) => Err(SdkRefusal {
             code: "Dirty".to_owned(),
-            message: format!(
-                "{} uncommitted change(s); unmount with discard to drop them",
-                report.paths.len()
+            message: dirty_message(
+                report.paths.len(),
+                report.truncated,
+                report.pending_merge,
+                None,
             ),
             detail: SdkValue::map([
                 (

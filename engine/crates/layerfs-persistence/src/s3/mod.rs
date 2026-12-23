@@ -22,3 +22,7 @@ pub use types::{
     check_metadata, check_name, open_span, Credentials, DiagnosticResolver, Limits, Listed,
     Metadata, RemoteError, Span, Stat, TransferObserver, MAX_LIST_PAGES, MAX_NAME,
 };
+
+pub(crate) fn kept_idle() -> std::time::Duration {
+    connection::KEPT_IDLE
+}

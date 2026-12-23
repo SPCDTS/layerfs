@@ -452,6 +452,178 @@ fn a_held_fuse_mount_names_no_forced_unmount() {
     }
 }
 
+#[test]
+fn dirty_refusal_without_active_paths_never_reports_zero_changes() {
+    use layerfs_sandbox::Unmounted;
+    let empty_read = SdkValue::map([
+        ("entries", SdkValue::List(Vec::new())),
+        ("partial", SdkValue::Bool(false)),
+    ]);
+    let base_refusal = |truncated: bool, pending: bool| layerfs_protocol::sdk::SdkRefusal {
+        code: "Dirty".to_owned(),
+        message: String::new(),
+        detail: SdkValue::map([
+            ("changed", SdkValue::List(Vec::new())),
+            ("pendingMerge", SdkValue::Bool(pending)),
+            ("truncated", SdkValue::Bool(truncated)),
+        ]),
+    };
+
+    // Daemon reported truncated=true (e.g. captured/consolidating state), while
+    // list_changed saw empty active windows with partial=false.
+    let captured = layerfs_workspace::machine::serve::dirty_fields(
+        base_refusal(true, false),
+        Some(&empty_read),
+    );
+    assert!(
+        !captured.message.contains("0 uncommitted change(s)"),
+        "{}",
+        captured.message
+    );
+    assert!(
+        captured.message.contains("captured or consolidating"),
+        "{}",
+        captured.message
+    );
+    assert!(
+        !captured
+            .message
+            .contains("unmount with discard to drop them"),
+        "{}",
+        captured.message
+    );
+    let next = captured.detail.get("next").unwrap();
+    assert_eq!(next.get("changes_count"), None, "{next:?}");
+    assert_eq!(next.get("pending_merge"), Some(&SdkValue::Bool(false)));
+
+    // Pending merge with empty active paths.
+    let merge = layerfs_workspace::machine::serve::dirty_fields(
+        base_refusal(false, true),
+        Some(&empty_read),
+    );
+    assert!(
+        !merge.message.contains("0 uncommitted change(s)"),
+        "{}",
+        merge.message
+    );
+    assert!(merge.message.contains("pending merge"), "{}", merge.message);
+    assert_eq!(
+        merge
+            .detail
+            .get("next")
+            .and_then(|n| n.get("pending_merge")),
+        Some(&SdkValue::Bool(true))
+    );
+
+    // Retained Commit custody activity observed on list_changed.
+    let uncertain_read = SdkValue::map([
+        ("entries", SdkValue::List(Vec::new())),
+        ("partial", SdkValue::Bool(false)),
+        ("activity", SdkValue::text("Uncertain")),
+    ]);
+    let uncertain = layerfs_workspace::machine::serve::dirty_fields(
+        base_refusal(true, false),
+        Some(&uncertain_read),
+    );
+    assert!(
+        !uncertain.message.contains("0 uncommitted change(s)"),
+        "{}",
+        uncertain.message
+    );
+    assert!(
+        uncertain.message.contains("Uncertain"),
+        "{}",
+        uncertain.message
+    );
+    assert!(
+        uncertain.message.contains("--discard --force"),
+        "{}",
+        uncertain.message
+    );
+    assert_eq!(
+        uncertain
+            .detail
+            .get("next")
+            .and_then(|n| n.get_text("activity")),
+        Some("Uncertain")
+    );
+
+    // Older daemon with empty paths and both flags false still avoids "0 uncommitted change(s)".
+    let bare = layerfs_workspace::machine::serve::dirty_fields(
+        base_refusal(false, false),
+        Some(&empty_read),
+    );
+    assert!(
+        !bare.message.contains("0 uncommitted change(s)"),
+        "{}",
+        bare.message
+    );
+
+    // Machine-layer `values::unmounted` also avoids "0 uncommitted change(s)".
+    let report = layerfs_protocol::daemon::DirtyReport {
+        token: layerfs_protocol::daemon::WorkspaceToken {
+            workspace: layerfs_history::WorkspaceId::from_authority([0x11; 32]).unwrap(),
+            namespace: 1,
+        },
+        paths: Vec::new(),
+        inodes: 0,
+        entries: 0,
+        pending_merge: false,
+        truncated: true,
+    };
+    let raw = layerfs_workspace::machine::values::unmounted(&Unmounted::Dirty(Box::new(report)))
+        .unwrap_err();
+    assert!(
+        !raw.message.contains("0 uncommitted change(s)"),
+        "{}",
+        raw.message
+    );
+    assert!(
+        raw.message.contains("captured or consolidating"),
+        "{}",
+        raw.message
+    );
+}
+
+#[test]
+fn unmount_fix_for_retained_commit_custody_names_commit_and_force_discard() {
+    use layerfs_protocol::sdk::SdkRefusal;
+    let refused = |message: &str| SdkRefusal {
+        code: "Unknown".to_owned(),
+        message: message.to_owned(),
+        detail: SdkValue::map([("phase", SdkValue::text("admission"))]),
+    };
+
+    let retained = unmount_fix(
+        refused("original Commit custody retained"),
+        "sb:w",
+        true,
+        true,
+    );
+    let fix = retained.detail.get_text("fix").expect("expected fix");
+    assert!(fix.contains("layerfs workspace commit sb:w"), "{fix}");
+    assert!(
+        fix.contains("layerfs workspace unmount sb:w --discard --force"),
+        "{fix}"
+    );
+
+    let unresolved = unmount_fix(
+        refused("original Commit custody retained; its one resolution did not settle it: timeout"),
+        "sb:w",
+        false,
+        false,
+    );
+    let fix2 = unresolved.detail.get_text("fix").expect("expected fix");
+    assert!(fix2.contains("layerfs workspace commit sb:w"), "{fix2}");
+    assert!(
+        fix2.contains("layerfs workspace unmount sb:w --discard --force"),
+        "{fix2}"
+    );
+
+    let attach = refused("original Attach outcome retained");
+    assert_eq!(unmount_fix(attach.clone(), "sb:w", true, true), attach);
+}
+
 fn refused_commit(
     markers: bool,
     conflicts: Vec<(&str, layerfs_content::merge::ConflictKind, usize)>,

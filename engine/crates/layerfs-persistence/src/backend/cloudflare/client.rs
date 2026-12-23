@@ -11,7 +11,7 @@ use crate::backend::error::BackendError;
 use client_errors::map_http_history_error;
 use client_wire::{
     has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
-    read_head, response_framing, FramedStream, Framing, GzipReader,
+    read_head, response_framing, FramedStream, Framing, GzipReader, WireError,
 };
 use layerfs_history::error::HistoryError;
 use layerfs_storage::port::PersistenceError;
@@ -25,10 +25,66 @@ use std::time::{Duration, Instant};
 
 const SMALL_BODY_LIMIT: u64 = 16 * 1024 * 1024;
 const IO_BUF_SIZE: usize = 64 * 1024;
-const KEPT_IDLE: Duration = Duration::from_secs(55);
+/// Stay safely below common 30s NAT/container-egress silent-drop windows where
+/// non-blocking `quiet()` cannot see a missing FIN/RST, while preserving >10s
+/// agent think-pause reuse.
+pub(crate) const KEPT_IDLE: Duration = Duration::from_secs(25);
 const DEFAULT_MAX_KEPT: usize = 16;
 const GLOBAL_MAX_KEPT_PER_ENDPOINT: usize = 16;
 const GLOBAL_MAX_ENDPOINTS: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConnSource {
+    Fresh,
+    Kept,
+    Global,
+}
+
+impl ConnSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Kept => "kept",
+            Self::Global => "global",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ConnMeta {
+    source: ConnSource,
+    idle_ms: u64,
+}
+
+fn unknown_wire(
+    method: &str,
+    v1_path_and_query: &str,
+    phase: &'static str,
+    meta: ConnMeta,
+    started: Instant,
+    err: WireError,
+) -> DoError {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let detail = format!(
+        "{method} {v1_path_and_query}: phase={phase} conn={} idle_ms={} elapsed_ms={elapsed_ms}: {}",
+        meta.source.as_str(),
+        meta.idle_ms,
+        err.message
+    );
+    if err.is_timeout() {
+        let path = v1_path_and_query
+            .split('?')
+            .next()
+            .unwrap_or(v1_path_and_query);
+        eprintln!(
+            "layerfs-cloudflare: DO request timed out: method={method} path={path} phase={phase} conn={} idle_ms={} elapsed_ms={elapsed_ms} err={}",
+            meta.source.as_str(),
+            meta.idle_ms,
+            err.message
+        );
+    }
+    DoError::Unknown(detail)
+}
 
 type GlobalEndpointKey = (String, u16, bool);
 type GlobalIdleMap = BTreeMap<GlobalEndpointKey, Vec<(Connection, Instant)>>;
@@ -47,7 +103,7 @@ fn global_kept_pool() -> &'static Mutex<GlobalIdleMap> {
     GLOBAL_DO_KEPT.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn global_take(endpoint: &Endpoint, io_timeout: Duration) -> Option<Connection> {
+fn global_take(endpoint: &Endpoint, io_timeout: Duration) -> Option<(Connection, ConnMeta)> {
     let key = (endpoint.host.clone(), endpoint.port, endpoint.tls);
     loop {
         let mut expired = Vec::new();
@@ -68,12 +124,19 @@ fn global_take(endpoint: &Endpoint, io_timeout: Duration) -> Option<Connection> 
         };
         drop(expired);
         let (mut conn, since) = candidate?;
-        if since.elapsed() < KEPT_IDLE
+        let idle = since.elapsed();
+        if idle < KEPT_IDLE
             && conn.quiet()
             && conn.socket().set_read_timeout(Some(io_timeout)).is_ok()
             && conn.socket().set_write_timeout(Some(io_timeout)).is_ok()
         {
-            return Some(conn);
+            return Some((
+                conn,
+                ConnMeta {
+                    source: ConnSource::Global,
+                    idle_ms: idle.as_millis() as u64,
+                },
+            ));
         }
     }
 }
@@ -286,7 +349,7 @@ impl Kept {
         }
     }
 
-    fn take(&self) -> Option<Connection> {
+    fn take(&self) -> Option<(Connection, ConnMeta)> {
         loop {
             let mut expired = Vec::new();
             let candidate = {
@@ -298,8 +361,15 @@ impl Kept {
             };
             drop(expired);
             let (mut conn, since) = candidate?;
-            if since.elapsed() < KEPT_IDLE && conn.quiet() {
-                return Some(conn);
+            let idle = since.elapsed();
+            if idle < KEPT_IDLE && conn.quiet() {
+                return Some((
+                    conn,
+                    ConnMeta {
+                        source: ConnSource::Kept,
+                        idle_ms: idle.as_millis() as u64,
+                    },
+                ));
             }
         }
     }
@@ -466,14 +536,20 @@ impl DoClient {
         Ok(conn)
     }
 
-    fn take_or_connect(&self) -> Result<Connection, DoError> {
-        if let Some(c) = self.kept.take() {
-            return Ok(c);
+    fn take_or_connect(&self) -> Result<(Connection, ConnMeta), DoError> {
+        if let Some(pair) = self.kept.take() {
+            return Ok(pair);
         }
-        if let Some(c) = global_take(&self.endpoint, self.io_timeout) {
-            return Ok(c);
+        if let Some(pair) = global_take(&self.endpoint, self.io_timeout) {
+            return Ok(pair);
         }
-        self.connect()
+        Ok((
+            self.connect()?,
+            ConnMeta {
+                source: ConnSource::Fresh,
+                idle_ms: 0,
+            },
+        ))
     }
 
     fn write_head_buf(
@@ -521,7 +597,7 @@ impl DoClient {
         let metrics = self.metrics.get().filter(|m| m.is_enabled());
         let t0 = metrics.map(|_| Instant::now());
         let res = (|| -> Result<HttpReply, DoError> {
-            let mut conn = self.take_or_connect()?;
+            let (mut conn, conn_meta) = self.take_or_connect()?;
             self.round_trips.fetch_add(1, Ordering::Relaxed);
             let payload = body.unwrap_or(&[]);
             let coalesce = !payload.is_empty() && payload.len() <= COALESCE_BODY_LIMIT;
@@ -537,23 +613,28 @@ impl DoClient {
                 req_buf.extend_from_slice(payload);
             }
 
-            let uncertain =
-                |why: String| DoError::Unknown(format!("{method} {v1_path_and_query}: {why}"));
+            let io_started = Instant::now();
+            let uncertain = |phase: &'static str, err: WireError| {
+                unknown_wire(method, v1_path_and_query, phase, conn_meta, io_started, err)
+            };
             conn.write_all(&req_buf)
-                .map_err(|e| uncertain(format!("send head: {e}")))?;
+                .map_err(|e| uncertain("write_head", WireError::io("send head", e)))?;
             if !coalesce && !payload.is_empty() {
                 conn.write_all(payload)
-                    .map_err(|e| uncertain(format!("send body: {e}")))?;
+                    .map_err(|e| uncertain("write_body", WireError::io("send body", e)))?;
             }
-            conn.flush().map_err(|e| uncertain(format!("flush: {e}")))?;
+            conn.flush()
+                .map_err(|e| uncertain("flush", WireError::io("flush", e)))?;
 
             let mut reader = BufReader::with_capacity(IO_BUF_SIZE, &mut conn);
-            let (version, status, headers) = read_head(&mut reader).map_err(uncertain)?;
-            let framing = response_framing(method, status, &headers).map_err(uncertain)?;
+            let (version, status, headers) =
+                read_head(&mut reader).map_err(|e| uncertain("read_head", e))?;
+            let framing = response_framing(method, status, &headers)
+                .map_err(|e| uncertain("read_head", WireError::protocol(e)))?;
             let until_close = matches!(framing, Framing::Close);
             let mut resp_body = Vec::new();
             read_body_into(&mut reader, framing, &mut resp_body, SMALL_BODY_LIMIT)
-                .map_err(uncertain)?;
+                .map_err(|e| uncertain("read_body", e))?;
             let reusable = is_reusable(version, until_close, &reader, &headers);
             drop(reader);
             if reusable {
@@ -690,7 +771,7 @@ impl DoClient {
             }
             err
         };
-        let mut conn = self.take_or_connect().map_err(fail)?;
+        let (mut conn, conn_meta) = self.take_or_connect().map_err(fail)?;
         self.round_trips.fetch_add(1, Ordering::Relaxed);
         let head = self.write_head_buf(
             "GET",
@@ -700,20 +781,25 @@ impl DoClient {
             0,
             0,
         );
-        let uncertain = |why: String| DoError::Unknown(format!("GET {path}: {why}"));
+        let io_started = Instant::now();
+        let uncertain = |phase: &'static str, err: WireError| {
+            unknown_wire("GET", path, phase, conn_meta, io_started, err)
+        };
         conn.write_all(&head)
-            .map_err(|e| fail(uncertain(format!("send: {e}"))))?;
+            .map_err(|e| fail(uncertain("write_head", WireError::io("send", e))))?;
         conn.flush()
-            .map_err(|e| fail(uncertain(format!("flush: {e}"))))?;
+            .map_err(|e| fail(uncertain("flush", WireError::io("flush", e))))?;
 
         let mut reader = BufReader::with_capacity(IO_BUF_SIZE, &mut conn);
-        let (version, status, headers) = read_head(&mut reader).map_err(|e| fail(uncertain(e)))?;
-        let framing = response_framing("GET", status, &headers).map_err(|e| fail(uncertain(e)))?;
+        let (version, status, headers) =
+            read_head(&mut reader).map_err(|e| fail(uncertain("read_head", e)))?;
+        let framing = response_framing("GET", status, &headers)
+            .map_err(|e| fail(uncertain("read_head", WireError::protocol(e))))?;
         let until_close = matches!(framing, Framing::Close);
         if status != 200 {
             let mut err_body = Vec::new();
             read_body_into(&mut reader, framing, &mut err_body, SMALL_BODY_LIMIT)
-                .map_err(|e| fail(uncertain(e)))?;
+                .map_err(|e| fail(uncertain("read_body", e)))?;
             let reusable = is_reusable(version, until_close, &reader, &headers);
             drop(reader);
             if reusable {
