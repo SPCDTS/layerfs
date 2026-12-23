@@ -854,11 +854,11 @@ impl DoClient {
             bin_reader.into_inner().inner.done
         } else if is_gzip {
             let mut line_reader = BufReader::with_capacity(IO_BUF_SIZE, GzipReader::new(counted));
-            read_snapshot_lines(&mut line_reader, path, &mut on_item).map_err(fail)?;
+            read_snapshot_lines(&mut line_reader, &uncertain, &mut on_item).map_err(fail)?;
             line_reader.into_inner().into_inner().inner.done
         } else {
             let mut line_reader = BufReader::with_capacity(IO_BUF_SIZE, counted);
-            read_snapshot_lines(&mut line_reader, path, &mut on_item).map_err(fail)?;
+            read_snapshot_lines(&mut line_reader, &uncertain, &mut on_item).map_err(fail)?;
             line_reader.into_inner().inner.done
         };
         let reusable = fully_consumed && is_reusable(version, until_close, &reader, &headers);
@@ -876,7 +876,7 @@ impl DoClient {
 
 fn read_snapshot_lines(
     line_reader: &mut impl BufRead,
-    path: &str,
+    uncertain: &dyn Fn(&'static str, WireError) -> DoError,
     on_item: &mut impl FnMut(SnapshotItem<'_>) -> Result<(), DoError>,
 ) -> Result<(), DoError> {
     let mut line = String::new();
@@ -884,7 +884,7 @@ fn read_snapshot_lines(
         line.clear();
         let n = line_reader
             .read_line(&mut line)
-            .map_err(|e| DoError::Unknown(format!("GET {path}: snapshot stream: {e}")))?;
+            .map_err(|e| uncertain("read_body", WireError::io("snapshot stream", e)))?;
         if n == 0 {
             return Ok(());
         }

@@ -297,8 +297,8 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                     let mut line_buf = Vec::with_capacity(32);
                     let size = {
                         let line = read_http_line_into(self.reader, &mut rem, &mut line_buf)
-                            .map_err(|(e, _)| {
-                                io::Error::new(io::ErrorKind::ConnectionAborted, e)
+                            .map_err(|(e, kind)| {
+                                io::Error::new(kind.unwrap_or(io::ErrorKind::ConnectionAborted), e)
                             })?;
                         let size_hex = line.split(';').next().unwrap_or("");
                         u64::from_str_radix(size_hex.trim(), 16)
@@ -307,7 +307,9 @@ impl<R: BufRead> Read for FramedStream<'_, R> {
                     if size == 0 {
                         let mut rem = HEADER_LIMIT;
                         while !read_http_line_into(self.reader, &mut rem, &mut line_buf)
-                            .map_err(|(e, _)| io::Error::new(io::ErrorKind::ConnectionAborted, e))?
+                            .map_err(|(e, kind)| {
+                                io::Error::new(kind.unwrap_or(io::ErrorKind::ConnectionAborted), e)
+                            })?
                             .is_empty()
                         {}
                         self.done = true;

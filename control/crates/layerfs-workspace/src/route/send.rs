@@ -557,10 +557,9 @@ pub fn unmount_fix(refusal: SdkRefusal, ws: &str, discard: bool, nfs: bool) -> S
                     .message
                     .starts_with("original Commit custody retained") =>
         {
-            let force = format!("layerfs workspace unmount {ws} --discard --force");
             let fix = format!(
-                "{commit} # resolve the original attempt once; then unmount. \
-                 To relinquish unknown custody and drop local changes instead: {force}"
+                "{commit} # resolve the original attempt once; then unmount \
+                 (workspace unmount --discard --force keeps relinquish_unknown=false)"
             );
             with_fix(refusal, fix)
         }

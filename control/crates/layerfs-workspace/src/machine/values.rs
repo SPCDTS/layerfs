@@ -249,11 +249,15 @@ pub(crate) fn dirty_message(
         let more = if partial { " or more" } else { "" };
         return format!("{count}{more} uncommitted change(s); unmount with discard to drop them");
     }
-    if matches!(activity, Some("Uncertain" | "LocalFailure")) {
-        let state = activity.unwrap_or("Uncertain");
+    if let Some(state @ ("Uncertain" | "LocalFailure")) = activity {
+        let next = if state == "Uncertain" {
+            "commit to resolve the original attempt once first"
+        } else {
+            "commit to resolve or install it first"
+        };
         return format!(
-            "retained commit state (activity {state}) prevents clean unmount (active paths are empty); \
-             commit to resolve it first, or unmount with --discard --force to relinquish custody"
+            "retained commit state (activity {state}) prevents clean unmount \
+             (active paths are empty); {next}"
         );
     }
     match (pending, partial) {

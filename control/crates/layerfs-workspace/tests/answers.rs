@@ -536,7 +536,12 @@ fn dirty_refusal_without_active_paths_never_reports_zero_changes() {
         uncertain.message
     );
     assert!(
-        uncertain.message.contains("--discard --force"),
+        uncertain.message.contains("resolve the original attempt"),
+        "{}",
+        uncertain.message
+    );
+    assert!(
+        !uncertain.message.contains("--discard --force"),
         "{}",
         uncertain.message
     );
@@ -546,6 +551,43 @@ fn dirty_refusal_without_active_paths_never_reports_zero_changes() {
             .get("next")
             .and_then(|n| n.get_text("activity")),
         Some("Uncertain")
+    );
+
+    let local_fail_read = SdkValue::map([
+        ("entries", SdkValue::List(Vec::new())),
+        ("partial", SdkValue::Bool(false)),
+        ("activity", SdkValue::text("LocalFailure")),
+    ]);
+    let local_fail = layerfs_workspace::machine::serve::dirty_fields(
+        base_refusal(true, false),
+        Some(&local_fail_read),
+    );
+    assert!(
+        !local_fail.message.contains("0 uncommitted change(s)"),
+        "{}",
+        local_fail.message
+    );
+    assert!(
+        local_fail.message.contains("LocalFailure"),
+        "{}",
+        local_fail.message
+    );
+    assert!(
+        !local_fail.message.contains("relinquish"),
+        "{}",
+        local_fail.message
+    );
+    assert!(
+        !local_fail.message.contains("--discard --force"),
+        "{}",
+        local_fail.message
+    );
+    assert_eq!(
+        local_fail
+            .detail
+            .get("next")
+            .and_then(|n| n.get_text("activity")),
+        Some("LocalFailure")
     );
 
     // Older daemon with empty paths and both flags false still avoids "0 uncommitted change(s)".
@@ -586,7 +628,7 @@ fn dirty_refusal_without_active_paths_never_reports_zero_changes() {
 }
 
 #[test]
-fn unmount_fix_for_retained_commit_custody_names_commit_and_force_discard() {
+fn unmount_fix_for_retained_commit_custody_names_commit_resolution() {
     use layerfs_protocol::sdk::SdkRefusal;
     let refused = |message: &str| SdkRefusal {
         code: "Unknown".to_owned(),
@@ -602,10 +644,8 @@ fn unmount_fix_for_retained_commit_custody_names_commit_and_force_discard() {
     );
     let fix = retained.detail.get_text("fix").expect("expected fix");
     assert!(fix.contains("layerfs workspace commit sb:w"), "{fix}");
-    assert!(
-        fix.contains("layerfs workspace unmount sb:w --discard --force"),
-        "{fix}"
-    );
+    assert!(fix.contains("relinquish_unknown=false"), "{fix}");
+    assert!(!fix.contains("To relinquish unknown custody"), "{fix}");
 
     let unresolved = unmount_fix(
         refused("original Commit custody retained; its one resolution did not settle it: timeout"),
@@ -615,10 +655,7 @@ fn unmount_fix_for_retained_commit_custody_names_commit_and_force_discard() {
     );
     let fix2 = unresolved.detail.get_text("fix").expect("expected fix");
     assert!(fix2.contains("layerfs workspace commit sb:w"), "{fix2}");
-    assert!(
-        fix2.contains("layerfs workspace unmount sb:w --discard --force"),
-        "{fix2}"
-    );
+    assert!(fix2.contains("relinquish_unknown=false"), "{fix2}");
 
     let attach = refused("original Attach outcome retained");
     assert_eq!(unmount_fix(attach.clone(), "sb:w", true, true), attach);
