@@ -143,6 +143,9 @@ fn handle_conn(
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let req_line = req_line.trim_end();
         if req_line.is_empty() {
             continue;

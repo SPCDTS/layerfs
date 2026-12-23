@@ -2,6 +2,7 @@
 //! 1-RTT fused commits, and `/v1/history/op` RPCs paired with local `catalog.sqlite`.
 use super::client::{parse_change_entries, DoError};
 use super::codec::{b64_encode, hex_decode, hex_encode, JsonValue};
+use super::fused_inline::{apply_reserved_reply, maybe_lane_reserve_refill_json};
 use super::objects::CloudflareStorage;
 use super::statements::CloudflareCatalogTx;
 use crate::history::graph::{branch, commit, layerstack};
@@ -25,10 +26,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static HOLDER_NONCE: AtomicU64 = AtomicU64::new(1);
-const LANE_PRERESERVE_MIN_PACKS: usize = 8;
-const LANE_PRERESERVE_MIN_ORDINALS: usize = 256;
-const LANE_PRERESERVE_PACKS: i64 = 32;
-const LANE_PRERESERVE_ORDINALS: i64 = 2048;
 
 /// Opened Cloudflare engine session backing [`crate::backend::Engine::Cloudflare`].
 #[derive(Debug)]
@@ -37,6 +34,7 @@ pub(crate) struct CloudflareSession {
     pub(crate) writable: bool,
     pub(crate) incarnation: i64,
     closed: AtomicBool,
+    fresh_sync: AtomicBool,
 }
 
 impl CloudflareSession {
@@ -51,7 +49,24 @@ impl CloudflareSession {
             writable,
             incarnation,
             closed: AtomicBool::new(false),
+            fresh_sync: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn set_fresh_sync(&self, fresh: bool) {
+        self.fresh_sync.store(fresh, Ordering::Release);
+    }
+
+    pub(crate) fn clear_fresh_sync(&self) {
+        self.fresh_sync.store(false, Ordering::Release);
+    }
+
+    pub(crate) fn sync_if_not_fresh(&self) -> HistoryResult<u64> {
+        self.check_open()?;
+        if self.fresh_sync.swap(false, Ordering::AcqRel) {
+            return Ok(self.storage.catalog.applied_seq());
+        }
+        self.sync()
     }
 
     pub(crate) fn close(&self) {
@@ -76,6 +91,7 @@ impl CloudflareSession {
 
     pub(crate) fn sync(&self) -> HistoryResult<u64> {
         self.check_open()?;
+        self.fresh_sync.store(false, Ordering::Release);
         self.storage
             .catalog
             .sync(&self.storage.client)
@@ -124,6 +140,7 @@ impl CloudflareSession {
         mut fields: Vec<(&str, JsonValue)>,
     ) -> HistoryResult<JsonValue> {
         self.check_writable()?;
+        self.clear_fresh_sync();
         fields.push(("op", JsonValue::Str(op.to_owned())));
         fields.push(("catalog_incarnation", JsonValue::Int(self.incarnation)));
         if let Some(token) = self.current_lane_token() {
@@ -162,6 +179,7 @@ impl CloudflareSession {
         probe: Option<(BranchId, Option<CommitId>, LayerId)>,
     ) -> HistoryResult<(CloudflareLaneHold, bool)> {
         self.check_writable()?;
+        self.clear_fresh_sync();
         if self.current_lane_token().is_some() {
             return Err(HistoryError::Integrity("nested publication lane"));
         }
@@ -172,15 +190,6 @@ impl CloudflareSession {
         let mut nonce = Vec::with_capacity(16);
         nonce.extend_from_slice(&seq.to_le_bytes());
         nonce.extend_from_slice(&now.to_le_bytes());
-        let need_reserve = self
-            .storage
-            .pre_reserved
-            .lock()
-            .map(|pre| {
-                pre.rem_packs < LANE_PRERESERVE_MIN_PACKS
-                    || pre.rem_ordinals < LANE_PRERESERVE_MIN_ORDINALS
-            })
-            .unwrap_or(false);
         let mut pairs = vec![
             ("holder_nonce", JsonValue::Str(hex_encode(&nonce))),
             ("ttl_ms", JsonValue::Int(30_000)),
@@ -202,14 +211,8 @@ impl CloudflareSession {
                 ]),
             ));
         }
-        if need_reserve {
-            pairs.push((
-                "reserve",
-                JsonValue::object([
-                    ("packs", JsonValue::Int(LANE_PRERESERVE_PACKS)),
-                    ("ordinals", JsonValue::Int(LANE_PRERESERVE_ORDINALS)),
-                ]),
-            ));
+        if let Some(reserve_json) = maybe_lane_reserve_refill_json(&self.storage) {
+            pairs.push(("reserve", reserve_json));
         }
         let reply = self
             .storage
@@ -217,32 +220,7 @@ impl CloudflareSession {
             .post_checked("/v1/lane/hold", &JsonValue::object(pairs))
             .map_err(DoError::into_history)?;
         self.apply_reply_changes(&reply)?;
-        if let Some(res_obj) = reply.get("reserved") {
-            if let (Some(fp), Some(np), Some(fo), Some(no)) = (
-                res_obj.get_i64("first_pack_id"),
-                res_obj.get_u64("packs"),
-                res_obj.get_u64("first_ordinal"),
-                res_obj.get_u64("ordinals"),
-            ) {
-                if let (Ok(fo_u32), Ok(np_usize), Ok(no_usize)) =
-                    (u32::try_from(fo), usize::try_from(np), usize::try_from(no))
-                {
-                    if (np_usize > 0 || no_usize > 0)
-                        && u32::try_from(no_usize)
-                            .ok()
-                            .and_then(|c| fo_u32.checked_add(c))
-                            .is_some()
-                    {
-                        if let Ok(mut pre) = self.storage.pre_reserved.lock() {
-                            pre.next_pack_id = fp;
-                            pre.rem_packs = np_usize;
-                            pre.next_ordinal = fo_u32;
-                            pre.rem_ordinals = no_usize;
-                        }
-                    }
-                }
-            }
-        }
+        apply_reserved_reply(&self.storage, &reply);
         let token = reply
             .get_str("owner_token")
             .ok_or(HistoryError::UnknownOutcome)?

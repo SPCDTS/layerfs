@@ -15,6 +15,15 @@ import {
   runFusedCommit,
 } from "./commit";
 import {
+  handleFusedInlineCommit,
+  INLINE_PACK_MAX_BYTES,
+  MAX_INLINE_FRAME_BYTES,
+} from "./commit_inline";
+import {
+  applyReserveInTx,
+  parseReserveRequest,
+} from "./lane";
+import {
   DEFAULT_GC_GRACE_MS,
   getGcStatus,
   heartbeatLease,
@@ -245,10 +254,13 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
     );
   }
 
-  private handleOpen(rawBody: unknown): Response {
+  private handleOpen(rawBody: unknown, nowMs: number): Response {
     const body = asRecord(rawBody, "open");
     const sql = this.ctx.storage.sql;
-    const { cfMeta, historyMeta, policy } = requireInitialized(sql);
+    const initPair = requireInitialized(sql);
+    let cfMeta = initPair.cfMeta;
+    const historyMeta = initPair.historyMeta;
+    let policy = initPair.policy;
 
     const discover = body.discover === true;
     const bindingKeyHex = bytesToHex(historyMeta.binding_key);
@@ -293,6 +305,50 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
     if (syncLimit < 1) {
       throw new StoreHttpError(400, "invalid_input", "sync_limit must be >= 1");
     }
+    const reserveReq = parseReserveRequest(body.reserve);
+    const hasLease = body.lease !== undefined && body.lease !== null;
+    if (discover && (reserveReq !== null || hasLease)) {
+      throw new StoreHttpError(
+        400,
+        "invalid_input",
+        "reserve and lease are not allowed when discover is true",
+      );
+    }
+
+    let openReserved: Record<string, unknown> | null = null;
+    let openChangeEntries: ChangeEntry[] = [];
+    let openLease: { lease_id: string; active: boolean; expires_ms: number } | null = null;
+
+    if (reserveReq !== null || hasLease) {
+      this.ctx.storage.transactionSync(() => {
+        const fresh = requireInitialized(sql);
+        cfMeta = fresh.cfMeta;
+        policy = fresh.policy;
+        if (reserveReq !== null) {
+          const appliedRes = applyReserveInTx(
+            sql,
+            policy,
+            reserveReq,
+            nowMs,
+            cfMeta.head_seq,
+          );
+          openReserved = { ...appliedRes.reserved };
+          if (appliedRes.entry !== null) {
+            openChangeEntries = [appliedRes.entry];
+          }
+          cfMeta = getCfStoreMeta(sql)!;
+          policy = getStorePolicy(sql)!;
+        }
+        if (hasLease) {
+          const leaseRes = heartbeatLease(sql, body.lease, nowMs);
+          openLease = {
+            lease_id: leaseRes.lease_id,
+            active: leaseRes.active,
+            expires_ms: leaseRes.expires_ms,
+          };
+        }
+      });
+    }
 
     const responseBody: Record<string, unknown> = {
       ok: true,
@@ -305,6 +361,10 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
       snapshot_seq: cfMeta.snapshot_seq,
       snapshot_key: cfMeta.snapshot_key,
       compacted_seq: cfMeta.compacted_seq,
+      capabilities: {
+        commit_fused_inline: true,
+        inline_pack_max_bytes: INLINE_PACK_MAX_BYTES,
+      },
       history_meta: {
         catalog_id: bytesToHex(historyMeta.catalog_id),
         catalog_incarnation: historyMeta.catalog_incarnation,
@@ -327,6 +387,13 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         trace_salt: bytesToHex(policy.trace_salt),
       },
     };
+    if (openReserved !== null) {
+      responseBody.reserved = openReserved;
+      responseBody.change_entries = openChangeEntries;
+    }
+    if (openLease !== null) {
+      responseBody.lease = openLease;
+    }
 
     const syncAfter =
       sinceSeq !== null
@@ -456,7 +523,15 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
 
       if (method === "POST" && path === "/v1/open") {
         const body = await readJsonBody(request);
-        return this.handleOpen(body);
+        const bodyRec = asRecord(body, "open");
+        if (
+          bodyRec.discover !== true &&
+          ((bodyRec.reserve !== undefined && bodyRec.reserve !== null) ||
+            (bodyRec.lease !== undefined && bodyRec.lease !== null))
+        ) {
+          await this.waitForSnapshotGate();
+        }
+        return this.handleOpen(body, startMs);
       }
 
       if (method === "GET" && path === "/v1/sync") {
@@ -580,6 +655,37 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         const body = await readJsonBody(request);
         await this.waitForSnapshotGate();
         const res = runFusedCommit(this.ctx, body, startMs);
+        return jsonResponse(res.status, res.body, res.headSeq, res.incarnation);
+      }
+
+      if (method === "POST" && path === "/v1/commit/fused-inline") {
+        const lenHeader = request.headers.get("Content-Length");
+        if (lenHeader !== null) {
+          const parsedLen = Number.parseInt(lenHeader, 10);
+          if (Number.isFinite(parsedLen) && parsedLen > MAX_INLINE_FRAME_BYTES) {
+            throw new StoreHttpError(
+              413,
+              "payload_too_large",
+              `inline commit frame exceeds ${MAX_INLINE_FRAME_BYTES} bytes`,
+            );
+          }
+        }
+        const buf = await request.arrayBuffer();
+        if (buf.byteLength > MAX_INLINE_FRAME_BYTES) {
+          throw new StoreHttpError(
+            413,
+            "payload_too_large",
+            `inline commit frame exceeds ${MAX_INLINE_FRAME_BYTES} bytes`,
+          );
+        }
+        await this.waitForSnapshotGate();
+        const res = await handleFusedInlineCommit(
+          this.ctx,
+          this.env.PACKS_BUCKET,
+          buf,
+          startMs,
+          () => this.waitForSnapshotGate(),
+        );
         return jsonResponse(res.status, res.body, res.headSeq, res.incarnation);
       }
 

@@ -258,7 +258,7 @@ impl HistoryCatalog for HistoryProvider {
         branch: &HistoryName,
     ) -> HistoryResult<NamedSnapshot> {
         if let crate::backend::Engine::Cloudflare(session) = &self.engine {
-            session.sync()?;
+            session.sync_if_not_fresh()?;
         }
         self.read_mount_statement(|tx| branch::branch_snapshot_named(tx, stack, branch))
     }

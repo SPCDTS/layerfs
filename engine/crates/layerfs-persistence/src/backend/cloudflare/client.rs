@@ -1,21 +1,19 @@
 //! One-attempt HTTP/1.1 + `native-tls` keep-alive client for the Cloudflare
 //! Store Worker / Durable Object API.
+#[path = "client_errors.rs"]
+mod client_errors;
 #[path = "client_wire.rs"]
 mod client_wire;
 
 use super::codec::JsonValue;
 use super::read_metrics::ReadMetricsRecorder;
 use crate::backend::error::BackendError;
+use client_errors::map_http_history_error;
 use client_wire::{
     has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
     read_head, response_framing, FramedStream, Framing, GzipReader,
 };
-use layerfs_history::error::{
-    GcHolder, HistoryError, HolderKind, HolderState, Missing, MountHolders, MovedState, NameHolder,
-    NameSource, NameTakenState, OpConflict,
-};
-use layerfs_history::records::{GcIntentKind, GcScopeKind};
-use layerfs_history::LayerId;
+use layerfs_history::error::HistoryError;
 use layerfs_storage::port::PersistenceError;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -211,141 +209,6 @@ impl DoError {
             } => map_http_history_error(status, &code, &message, &body),
         }
     }
-}
-
-fn map_http_history_error(
-    status: u16,
-    code: &str,
-    _message: &str,
-    body: &JsonValue,
-) -> HistoryError {
-    match code {
-        "busy" | "lane_lost" => HistoryError::Busy,
-        "stale_store" => HistoryError::StaleStore,
-        "capacity" => HistoryError::Capacity("cloudflare store"),
-        "missing_layer_stack" => HistoryError::Missing(Missing::LayerStack),
-        "missing_branch" => HistoryError::Missing(Missing::Branch),
-        "missing_commit" => HistoryError::Missing(Missing::Commit),
-        "missing_layer" => HistoryError::Missing(Missing::Layer),
-        "not_found" => HistoryError::Missing(Missing::Branch),
-        "not_in_history" => HistoryError::NotInHistory("commit"),
-        "name_taken" => parse_name_taken(body).unwrap_or(HistoryError::Conflict("name taken")),
-        "head_moved" => parse_head_moved(body).unwrap_or(HistoryError::Conflict("head moved")),
-        "stack_moved" | "base_mismatch" | "conflict" | "race" | "exists" => {
-            HistoryError::Conflict("cloudflare conflict")
-        }
-        "mounts_active" => parse_mounts_active(body).unwrap_or(HistoryError::Busy),
-        "busy_op" => parse_op_conflict(body, false)
-            .map(|c| HistoryError::BusyOp(Box::new(c)))
-            .unwrap_or(HistoryError::Busy),
-        "unresolved" => parse_op_conflict(body, true)
-            .map(|c| HistoryError::Unresolved(Box::new(c)))
-            .unwrap_or(HistoryError::Conflict("unresolved gc intent")),
-        "invalid_input" | "invalid_json" | "malformed" => {
-            HistoryError::InvalidInput("cloudflare request")
-        }
-        "integrity" => HistoryError::Integrity("cloudflare integrity"),
-        _ if status >= 500 => HistoryError::UnknownOutcome,
-        _ if status == 401 || status == 429 => HistoryError::OwnershipUnavailable,
-        _ if status == 403 => HistoryError::Integrity("cloudflare authority"),
-        _ => HistoryError::Conflict("cloudflare refusal"),
-    }
-}
-
-fn parse_name_taken(body: &JsonValue) -> Option<HistoryError> {
-    let kind = match body.get_str("holder_kind") {
-        Some("branch") => HolderKind::Branch,
-        _ => HolderKind::Project,
-    };
-    let state = match body.get_str("state") {
-        Some("retired") => HolderState::Retired,
-        _ => HolderState::Live,
-    };
-    let name = body.get_str("name")?.to_owned();
-    Some(HistoryError::NameTaken(Box::new(NameTakenState::new(
-        NameHolder::new(kind, name, state),
-        NameSource::Store,
-    ))))
-}
-
-fn parse_head_moved(body: &JsonValue) -> Option<HistoryError> {
-    let expected_head = match body.opt_str("expected_head")? {
-        Some(hex) => Some(BranchId_commit(hex)?),
-        None => None,
-    };
-    let actual_head = match body.opt_str("actual_head")? {
-        Some(hex) => Some(BranchId_commit(hex)?),
-        None => None,
-    };
-    let expected_base = parse_layer_id(body.get_str("expected_base")?)?;
-    let actual_base = parse_layer_id(body.get_str("actual_base")?)?;
-    Some(HistoryError::HeadMoved(Box::new(MovedState {
-        expected_head,
-        actual_head,
-        expected_base,
-        actual_base,
-    })))
-}
-
-#[allow(non_snake_case)]
-fn BranchId_commit(hex: &str) -> Option<layerfs_history::CommitId> {
-    let bytes = super::codec::hex_decode(hex)?;
-    layerfs_history::CommitId::from_slice(&bytes).ok()
-}
-
-fn parse_layer_id(hex: &str) -> Option<LayerId> {
-    let bytes = super::codec::hex_decode(hex)?;
-    LayerId::from_slice(&bytes).ok()
-}
-
-fn parse_intent_kind(s: &str) -> Option<GcIntentKind> {
-    match s {
-        "mount" => Some(GcIntentKind::Mount),
-        "init" => Some(GcIntentKind::Init),
-        "merge" => Some(GcIntentKind::Merge),
-        "removal" => Some(GcIntentKind::Removal),
-        "compaction" => Some(GcIntentKind::Compaction),
-        _ => None,
-    }
-}
-
-fn parse_scope_kind(s: &str) -> Option<GcScopeKind> {
-    match s {
-        "store" => Some(GcScopeKind::Store),
-        "project" => Some(GcScopeKind::Project),
-        "branch" => Some(GcScopeKind::Branch),
-        _ => None,
-    }
-}
-
-fn parse_mounts_active(body: &JsonValue) -> Option<HistoryError> {
-    let holders_arr = body.get("holders")?.as_array()?;
-    let mut holders = Vec::with_capacity(holders_arr.len());
-    for item in holders_arr {
-        holders.push(GcHolder {
-            kind: parse_intent_kind(item.get_str("kind")?)?,
-            entity: item.get_str("entity")?.to_owned(),
-            workspace: item.opt_str("workspace")?.map(str::to_owned),
-            sandbox: item.opt_str("sandbox")?.map(str::to_owned),
-            machine: item.opt_str("machine")?.map(str::to_owned),
-            op: item.get_str("op")?.to_owned(),
-        });
-    }
-    Some(HistoryError::MountsActive(Box::new(MountHolders::new(
-        holders,
-    ))))
-}
-
-fn parse_op_conflict(body: &JsonValue, uncertain_default: bool) -> Option<OpConflict> {
-    let c = body.get("conflict")?;
-    Some(OpConflict::new(
-        parse_intent_kind(c.get_str("kind")?)?,
-        parse_scope_kind(c.get_str("scope_kind")?)?,
-        c.get_str("entity")?.to_owned(),
-        c.opt_str("phase")?.map(str::to_owned),
-        c.get_str("op")?.to_owned(),
-        c.get_bool("uncertain").unwrap_or(uncertain_default),
-    ))
 }
 
 enum Connection {
@@ -618,7 +481,7 @@ impl DoClient {
         method: &str,
         v1_path_and_query: &str,
         extra_headers: &str,
-        has_json_body: bool,
+        content_type: Option<&str>,
         payload_len: usize,
         extra_cap: usize,
     ) -> Vec<u8> {
@@ -629,6 +492,7 @@ impl DoClient {
             + v1_path_and_query.len()
             + self.common_headers.len()
             + extra_headers.len()
+            + content_type.map_or(0, |ct| ct.len() + 18)
             + 64
             + extra_cap;
         let mut buf = Vec::with_capacity(cap);
@@ -640,8 +504,8 @@ impl DoClient {
         if !extra_headers.is_empty() {
             buf.extend_from_slice(extra_headers.as_bytes());
         }
-        if has_json_body {
-            buf.extend_from_slice(b"Content-Type: application/json\r\n");
+        if let Some(ct) = content_type {
+            let _ = write!(buf, "Content-Type: {ct}\r\n");
         }
         let _ = write!(buf, "Content-Length: {payload_len}\r\n\r\n");
         buf
@@ -651,6 +515,7 @@ impl DoClient {
         &self,
         method: &str,
         v1_path_and_query: &str,
+        content_type: Option<&str>,
         body: Option<&[u8]>,
     ) -> Result<HttpReply, DoError> {
         let metrics = self.metrics.get().filter(|m| m.is_enabled());
@@ -664,7 +529,7 @@ impl DoClient {
                 method,
                 v1_path_and_query,
                 "",
-                body.is_some(),
+                content_type,
                 payload.len(),
                 if coalesce { payload.len() } else { 0 },
             );
@@ -728,22 +593,25 @@ impl DoClient {
         body: Option<&JsonValue>,
     ) -> Result<(u16, BTreeMap<String, String>, JsonValue), DoError> {
         let encoded = body.map(|b| b.to_json_string());
+        let content_type = encoded.as_ref().map(|_| "application/json");
         let reply = self.send_raw(
             method,
             v1_path_and_query,
+            content_type,
             encoded.as_deref().map(str::as_bytes),
         )?;
-        let text = std::str::from_utf8(&reply.body).map_err(|_| {
-            DoError::Unknown(format!("{method} {v1_path_and_query}: non-UTF-8 reply"))
-        })?;
-        let json = if text.trim().is_empty() {
-            JsonValue::Object(BTreeMap::new())
-        } else {
-            JsonValue::parse(text).map_err(|e| {
-                DoError::Unknown(format!("{method} {v1_path_and_query}: invalid JSON: {e}"))
-            })?
-        };
-        Ok((reply.status, reply.headers, json))
+        parse_json_reply(method, v1_path_and_query, reply)
+    }
+
+    pub(crate) fn request_binary_json(
+        &self,
+        method: &str,
+        v1_path_and_query: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<(u16, BTreeMap<String, String>, JsonValue), DoError> {
+        let reply = self.send_raw(method, v1_path_and_query, Some(content_type), Some(body))?;
+        parse_json_reply(method, v1_path_and_query, reply)
     }
 
     pub(crate) fn post_checked(
@@ -828,7 +696,7 @@ impl DoClient {
             "GET",
             path,
             "Accept-Encoding: gzip\r\nX-Layerfs-Accept-Encoding: gzip\r\n",
-            false,
+            None,
             0,
             0,
         );
@@ -939,6 +807,23 @@ fn read_snapshot_lines(
             on_item(SnapshotItem::NdjsonLine(trimmed))?;
         }
     }
+}
+
+fn parse_json_reply(
+    method: &str,
+    v1_path_and_query: &str,
+    reply: HttpReply,
+) -> Result<(u16, BTreeMap<String, String>, JsonValue), DoError> {
+    let text = std::str::from_utf8(&reply.body)
+        .map_err(|_| DoError::Unknown(format!("{method} {v1_path_and_query}: non-UTF-8 reply")))?;
+    let json = if text.trim().is_empty() {
+        JsonValue::Object(BTreeMap::new())
+    } else {
+        JsonValue::parse(text).map_err(|e| {
+            DoError::Unknown(format!("{method} {v1_path_and_query}: invalid JSON: {e}"))
+        })?
+    };
+    Ok((reply.status, reply.headers, json))
 }
 
 pub(crate) fn http_error_from_json(status: u16, body: JsonValue) -> DoError {

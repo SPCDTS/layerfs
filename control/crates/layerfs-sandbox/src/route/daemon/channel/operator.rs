@@ -10,6 +10,8 @@ use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 /// before it is sent.
 /// The daemon's bounded changed-path read of one Workspace.
 pub const CHANGED: &str = "backend.daemon.workspace.list_changed";
+/// Resolves `--expected` and reads the branch head on the daemon's warm Store.
+pub const RESOLVE_EXPECTED: &str = "backend.daemon.workspace.resolve_expected";
 /// The daemon's Store lease status / heartbeat check.
 pub const STORE_LEASE: &str = "backend.daemon.store.lease";
 
@@ -30,8 +32,9 @@ pub fn call(control: &mut Control, method: &str, args: SdkValue) -> SdkResult {
         }
         // a Workspace's changes from one bounded overlay read (call surface
         // 2.0 `workspace.status`, and a Dirty unmount's paths)
-        CHANGED => crate::route::daemon::call::exchange_call(control, method, args),
-        STORE_LEASE => crate::route::daemon::call::exchange_call(control, method, args),
+        CHANGED | RESOLVE_EXPECTED | STORE_LEASE => {
+            crate::route::daemon::call::exchange_call(control, method, args)
+        }
         _ => Err(SdkError::Refused(SdkRefusal {
             code: "UnknownMethod".into(),
             message: format!("no daemon backend method {method}"),

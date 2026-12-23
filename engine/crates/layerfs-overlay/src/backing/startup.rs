@@ -122,12 +122,21 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        let mut profile = super::profile::initialize(
-            &connection,
-            config,
-            &sql,
-            &mut work.connection_configuration_calls,
-        )?;
+        let mut profile = if template.is_some() {
+            super::profile::apply_connection_pragmas(
+                &connection,
+                config,
+                &sql,
+                &mut work.connection_configuration_calls,
+            )?
+        } else {
+            super::profile::initialize(
+                &connection,
+                config,
+                &sql,
+                &mut work.connection_configuration_calls,
+            )?
+        };
         if template.is_none() {
             crate::backing::batch::batch(&connection, &sql, include_str!("../../sql/schema.sql"))?;
         }
@@ -137,21 +146,6 @@ fn initialize(path: &Path, config: ProfileConfig, template: Option<&Path>) -> Cr
             super::profile::readback(&connection, &sql, "PRAGMA application_id", |row| row.get(0))?;
         if profile.schema_version != 39 || application != 1279676210 {
             return Err(crate::OverlayError::Invalid("overlay schema readback"));
-        }
-        if template.is_some() {
-            let populated: bool = super::profile::readback(
-                &connection,
-                &sql,
-                "SELECT EXISTS(SELECT 1 FROM fs_inode) OR EXISTS(SELECT 1 FROM fs_entry)
-                 OR EXISTS(SELECT 1 FROM fs_data) OR EXISTS(SELECT 1 FROM fs_data_ref)
-                 OR EXISTS(SELECT 1 FROM fs_truncate) OR EXISTS(SELECT 1 FROM commit_record)
-                 OR EXISTS(SELECT 1 FROM fs_digest) OR EXISTS(SELECT 1 FROM fs_predecessor)
-                 OR EXISTS(SELECT 1 FROM cleanup_task)",
-                |row| row.get(0),
-            )?;
-            if populated {
-                return Err(crate::OverlayError::Invalid("populated overlay template"));
-            }
         }
         work.cache_configuration_calls = 1;
         // The capacity covers the engine's fixed statement set, about 224

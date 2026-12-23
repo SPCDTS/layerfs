@@ -14,8 +14,8 @@ use layerfs_home::reply::outcome::{refused, Outcome};
 use layerfs_home::secret::wipe;
 use layerfs_protocol::sdk::{SdkRefusal, SdkValue};
 use layerfs_store::backend::cloudflare::resume::{
-    ensure_store, inspect_project_and_branch, ProjectBranchState, ResumeStoreParams,
-    StoreResumeOutcome,
+    ensure_store, has_surviving_catalog, inspect_project_and_branch, ProjectBranchState,
+    ResumeStoreParams, StoreResumeOutcome,
 };
 use layerfs_store::data::branch::{fork, BranchFork};
 use layerfs_store::data::project::init::run::{init, ProjectInit};
@@ -232,8 +232,6 @@ pub fn resume(home: &Path, events: &mut Events<'_>, request: &ResumeRequest) -> 
         Err(err) => return Err(steps.fail("store_probe", t_probe, err)),
     };
 
-    // Probe Store (and initialize only if missing AND explicitly permitted).
-    // Never overwrite credentials/URL on disk before verifying no live daemon holds old secrets.
     let store_params = store_params(
         &config,
         attach_machine.as_deref(),
@@ -241,186 +239,7 @@ pub fn resume(home: &Path, events: &mut Events<'_>, request: &ResumeRequest) -> 
         config.create_if_missing.store,
         false,
     );
-    let preopened_json = match ensure_store(home, &store_params) {
-        Ok(StoreResumeOutcome::Missing { .. }) => {
-            return Ok(steps.missing(
-                "store_probe",
-                "store",
-                t_probe,
-                call_started,
-                format!(
-                    "Cloudflare Store `{}` is not initialized remotely and create_if_missing.store is false",
-                    config.store
-                ),
-            ));
-        }
-        Ok(StoreResumeOutcome::Existing {
-            binding,
-            creds_changed: true,
-            open_reply_json,
-            ..
-        }) => {
-            if let Err(err) =
-                rotate_store_credentials_safely(home, &config, &store_params, &binding)
-            {
-                return Err(steps.fail("store_probe", t_probe, err));
-            }
-            steps.ok("store_probe", t_probe);
-            open_reply_json
-        }
-        Ok(StoreResumeOutcome::Existing {
-            open_reply_json, ..
-        }) => {
-            steps.ok("store_probe", t_probe);
-            open_reply_json
-        }
-        Ok(StoreResumeOutcome::Created { .. }) => {
-            steps.ok("store_probe", t_probe);
-            None
-        }
-        Err(err) => return Err(steps.fail("store_probe", t_probe, err)),
-    };
-    if let Err(err) = check_deadline(deadline, "store_probe") {
-        return Err(steps.fail("store_probe", t_probe, err));
-    }
-
     let qualified_project = format!("{}/{}", config.store, config.project);
-
-    let t_inspect = Instant::now();
-
-    // Inspect project and branch in one read-only catalog sync.
-    let pb_state = match inspect_project_and_branch(
-        home,
-        &config.store,
-        &config.project,
-        &config.branch,
-        deadline,
-        preopened_json.as_deref(),
-    ) {
-        Ok(state) => {
-            steps.ok("store_inspect", t_inspect);
-            state
-        }
-        Err(err) => return Err(steps.fail("store_inspect", t_inspect, err)),
-    };
-    if let Err(err) = check_deadline(deadline, "store_inspect") {
-        return Err(steps.fail("store_inspect", t_inspect, err));
-    }
-
-    let project_ref = ProjectRef::parse(&qualified_project)
-        .map_err(|err| steps.fail("store_inspect", t_inspect, err))?;
-
-    let mut need_branch_fork = false;
-    match pb_state {
-        ProjectBranchState::Ready => {}
-        ProjectBranchState::MissingProject => {
-            if !config.create_if_missing.project {
-                return Ok(steps.missing(
-                    "store_inspect",
-                    "project",
-                    t_inspect,
-                    call_started,
-                    format!(
-                        "project `{qualified_project}` does not exist and create_if_missing.project is false"
-                    ),
-                ));
-            }
-            let t_proj = Instant::now();
-            if let Err(err) = create_project(home, events, &project_ref, config.seed_dir.as_deref())
-            {
-                if config.seed_dir.is_none() && (err.code == "NameTaken" || err.code == "Exists") {
-                    match inspect_project_and_branch(
-                        home,
-                        &config.store,
-                        &config.project,
-                        &config.branch,
-                        deadline,
-                        None,
-                    ) {
-                        Ok(ProjectBranchState::Ready) => {
-                            steps.ok("project_init", t_proj);
-                            need_branch_fork = false;
-                        }
-                        Ok(ProjectBranchState::MissingBranch) => {
-                            steps.ok("project_init", t_proj);
-                            need_branch_fork = true;
-                        }
-                        Ok(ProjectBranchState::MissingProject) => {
-                            return Err(steps.fail("project_init", t_proj, err));
-                        }
-                        Err(inspect_err) => {
-                            return Err(steps.fail("project_init", t_proj, inspect_err));
-                        }
-                    }
-                } else {
-                    return Err(steps.fail("project_init", t_proj, err));
-                }
-            } else {
-                steps.ok("project_init", t_proj);
-                need_branch_fork = true;
-            }
-            if let Err(err) = check_deadline(deadline, "project_init") {
-                return Err(steps.fail("project_init", t_proj, err));
-            }
-        }
-        ProjectBranchState::MissingBranch => {
-            need_branch_fork = true;
-        }
-    }
-
-    if need_branch_fork {
-        if !config.create_if_missing.branch {
-            return Ok(steps.missing(
-                "store_inspect",
-                "branch",
-                t_inspect,
-                call_started,
-                format!(
-                    "branch `{}` in `{qualified_project}` does not exist and create_if_missing.branch is false",
-                    config.branch
-                ),
-            ));
-        }
-        let t_fork = Instant::now();
-        let fork_req = BranchFork {
-            project: qualified_project.clone(),
-            name: config.branch.clone(),
-            from: Some(config.from.clone()),
-            at: None,
-            ensure: true,
-        };
-        if let Err(err) =
-            layerfs_store::admin::open::cache::with_one_shot(true, || fork(home, events, &fork_req))
-        {
-            if err.code == "Exists" || err.code == "NameTaken" {
-                match inspect_project_and_branch(
-                    home,
-                    &config.store,
-                    &config.project,
-                    &config.branch,
-                    deadline,
-                    None,
-                ) {
-                    Ok(ProjectBranchState::Ready) => steps.ok("branch_fork", t_fork),
-                    Ok(_) => return Err(steps.fail("branch_fork", t_fork, err)),
-                    Err(inspect_err) => {
-                        return Err(steps.fail("branch_fork", t_fork, inspect_err));
-                    }
-                }
-            } else {
-                return Err(steps.fail("branch_fork", t_fork, err));
-            }
-        } else {
-            steps.ok("branch_fork", t_fork);
-        }
-        if let Err(err) = check_deadline(deadline, "branch_fork") {
-            return Err(steps.fail("branch_fork", t_fork, err));
-        }
-    }
-    drop(store_lock);
-
-    // Mount the workspace.
-    let t_mount = Instant::now();
     let mount_req = MountRequest {
         project: qualified_project.clone(),
         sandbox: config.sandbox.clone().unwrap_or_default(),
@@ -432,12 +251,222 @@ pub fn resume(home: &Path, events: &mut Events<'_>, request: &ResumeRequest) -> 
         force: config.force,
         caller: request.caller.clone(),
     };
-    let mounted = match mount(home, events, &mount_req) {
-        Ok(m) => {
-            steps.ok("mount", t_mount);
-            m
+
+    // Surviving-volume sleep-wake fast-adopt (`V-02`): when `StoreRecord`,
+    // matching credentials, `ProjectRecord`, and `catalog.sqlite` already
+    // exist on disk containing the target branch (verified read-only with zero
+    // network calls), drop `store_lock`, record `store_probe`, and mount once
+    // directly so the respawned daemon delta-syncs `catalog.sqlite` in 1 RTT.
+    // Every `mount()` error is propagated directly — never swallowed or retried.
+    let (t_mount, mounted) = if has_surviving_catalog(
+        home,
+        &store_params,
+        &config.project,
+        &config.branch,
+    ) {
+        steps.ok("store_probe", t_probe);
+        drop(store_lock);
+        let t_fast_mount = Instant::now();
+        let mounted = match mount(home, events, &mount_req) {
+            Ok(m) => {
+                steps.ok("mount", t_fast_mount);
+                m
+            }
+            Err(err) => return Err(steps.fail("mount", t_fast_mount, err)),
+        };
+        (t_fast_mount, mounted)
+    } else {
+        // Probe Store (and initialize only if missing AND explicitly permitted).
+        // Never overwrite credentials/URL on disk before verifying no live daemon holds old secrets.
+        let preopened_json = match ensure_store(home, &store_params) {
+            Ok(StoreResumeOutcome::Missing { .. }) => {
+                return Ok(steps.missing(
+                    "store_probe",
+                    "store",
+                    t_probe,
+                    call_started,
+                    format!(
+                        "Cloudflare Store `{}` is not initialized remotely and create_if_missing.store is false",
+                        config.store
+                    ),
+                ));
+            }
+            Ok(StoreResumeOutcome::Existing {
+                binding,
+                creds_changed: true,
+                open_reply_json,
+                ..
+            }) => {
+                if let Err(err) =
+                    rotate_store_credentials_safely(home, &config, &store_params, &binding)
+                {
+                    return Err(steps.fail("store_probe", t_probe, err));
+                }
+                steps.ok("store_probe", t_probe);
+                open_reply_json
+            }
+            Ok(StoreResumeOutcome::Existing {
+                open_reply_json, ..
+            }) => {
+                steps.ok("store_probe", t_probe);
+                open_reply_json
+            }
+            Ok(StoreResumeOutcome::Created { .. }) => {
+                steps.ok("store_probe", t_probe);
+                None
+            }
+            Err(err) => return Err(steps.fail("store_probe", t_probe, err)),
+        };
+        if let Err(err) = check_deadline(deadline, "store_probe") {
+            return Err(steps.fail("store_probe", t_probe, err));
         }
-        Err(err) => return Err(steps.fail("mount", t_mount, err)),
+
+        let t_inspect = Instant::now();
+
+        // Inspect project and branch in one read-only catalog sync.
+        let pb_state = match inspect_project_and_branch(
+            home,
+            &config.store,
+            &config.project,
+            &config.branch,
+            deadline,
+            preopened_json.as_deref(),
+        ) {
+            Ok(state) => {
+                steps.ok("store_inspect", t_inspect);
+                state
+            }
+            Err(err) => return Err(steps.fail("store_inspect", t_inspect, err)),
+        };
+        if let Err(err) = check_deadline(deadline, "store_inspect") {
+            return Err(steps.fail("store_inspect", t_inspect, err));
+        }
+
+        let project_ref = ProjectRef::parse(&qualified_project)
+            .map_err(|err| steps.fail("store_inspect", t_inspect, err))?;
+
+        let mut need_branch_fork = false;
+        match pb_state {
+            ProjectBranchState::Ready => {}
+            ProjectBranchState::MissingProject => {
+                if !config.create_if_missing.project {
+                    return Ok(steps.missing(
+                        "store_inspect",
+                        "project",
+                        t_inspect,
+                        call_started,
+                        format!(
+                            "project `{qualified_project}` does not exist and create_if_missing.project is false"
+                        ),
+                    ));
+                }
+                let t_proj = Instant::now();
+                if let Err(err) =
+                    create_project(home, events, &project_ref, config.seed_dir.as_deref())
+                {
+                    if config.seed_dir.is_none()
+                        && (err.code == "NameTaken" || err.code == "Exists")
+                    {
+                        match inspect_project_and_branch(
+                            home,
+                            &config.store,
+                            &config.project,
+                            &config.branch,
+                            deadline,
+                            None,
+                        ) {
+                            Ok(ProjectBranchState::Ready) => {
+                                steps.ok("project_init", t_proj);
+                                need_branch_fork = false;
+                            }
+                            Ok(ProjectBranchState::MissingBranch) => {
+                                steps.ok("project_init", t_proj);
+                                need_branch_fork = true;
+                            }
+                            Ok(ProjectBranchState::MissingProject) => {
+                                return Err(steps.fail("project_init", t_proj, err));
+                            }
+                            Err(inspect_err) => {
+                                return Err(steps.fail("project_init", t_proj, inspect_err));
+                            }
+                        }
+                    } else {
+                        return Err(steps.fail("project_init", t_proj, err));
+                    }
+                } else {
+                    steps.ok("project_init", t_proj);
+                    need_branch_fork = true;
+                }
+                if let Err(err) = check_deadline(deadline, "project_init") {
+                    return Err(steps.fail("project_init", t_proj, err));
+                }
+            }
+            ProjectBranchState::MissingBranch => {
+                need_branch_fork = true;
+            }
+        }
+
+        if need_branch_fork {
+            if !config.create_if_missing.branch {
+                return Ok(steps.missing(
+                    "store_inspect",
+                    "branch",
+                    t_inspect,
+                    call_started,
+                    format!(
+                        "branch `{}` in `{qualified_project}` does not exist and create_if_missing.branch is false",
+                        config.branch
+                    ),
+                ));
+            }
+            let t_fork = Instant::now();
+            let fork_req = BranchFork {
+                project: qualified_project.clone(),
+                name: config.branch.clone(),
+                from: Some(config.from.clone()),
+                at: None,
+                ensure: true,
+            };
+            if let Err(err) = layerfs_store::admin::open::cache::with_one_shot(true, || {
+                fork(home, events, &fork_req)
+            }) {
+                if err.code == "Exists" || err.code == "NameTaken" {
+                    match inspect_project_and_branch(
+                        home,
+                        &config.store,
+                        &config.project,
+                        &config.branch,
+                        deadline,
+                        None,
+                    ) {
+                        Ok(ProjectBranchState::Ready) => steps.ok("branch_fork", t_fork),
+                        Ok(_) => return Err(steps.fail("branch_fork", t_fork, err)),
+                        Err(inspect_err) => {
+                            return Err(steps.fail("branch_fork", t_fork, inspect_err));
+                        }
+                    }
+                } else {
+                    return Err(steps.fail("branch_fork", t_fork, err));
+                }
+            } else {
+                steps.ok("branch_fork", t_fork);
+            }
+            if let Err(err) = check_deadline(deadline, "branch_fork") {
+                return Err(steps.fail("branch_fork", t_fork, err));
+            }
+        }
+        drop(store_lock);
+
+        // Mount the workspace.
+        let t_mount = Instant::now();
+        let mounted = match mount(home, events, &mount_req) {
+            Ok(m) => {
+                steps.ok("mount", t_mount);
+                m
+            }
+            Err(err) => return Err(steps.fail("mount", t_mount, err)),
+        };
+        (t_mount, mounted)
     };
 
     if let Err(err) = check_deadline(deadline, "mount") {

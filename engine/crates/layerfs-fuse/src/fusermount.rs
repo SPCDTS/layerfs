@@ -20,7 +20,7 @@ use std::{
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -85,6 +85,14 @@ pub(crate) fn mount(target: &Path, options: &str) -> Result<OwnedFd, Refused> {
     let words = words(&mut child);
     let received = receive(&ours);
     drop(ours);
+    if let Ok(Some(device)) = received {
+        // The device is sent only after the mount succeeded; reap the helper
+        // off the mount-readiness path so exit polling and stderr EOF drain
+        // never stall returning the fd.
+        reap_in_background(child, started + HELPER_WAIT);
+        drop(words);
+        return Ok(device);
+    }
     let ended = finish(&mut child, started + HELPER_WAIT);
     let said = said(&words, &ended);
     let permission_hint = if said.contains("/dev/fuse")
@@ -96,8 +104,7 @@ pub(crate) fn mount(target: &Path, options: &str) -> Result<OwnedFd, Refused> {
         ""
     };
     let answer = match received {
-        // The device is sent only after the mount succeeded.
-        Ok(Some(device)) => return Ok(device),
+        Ok(Some(_)) => unreachable!("successful device receipt returned above"),
         Ok(None) => format!("{HELPER} sent no device ({said}){permission_hint}"),
         Err(error) => format!("{HELPER} answer unread: {error} ({said}){permission_hint}"),
     };
@@ -183,6 +190,37 @@ fn said(words: &mpsc::Receiver<Vec<u8>>, ended: &Result<ExitStatus, (String, boo
             format!("helper {status}: {}", text.unwrap_or_default())
         }
         Err((detail, _)) => format!("helper {detail}"),
+    }
+}
+/// Reaps a helper that already delivered the FUSE device without blocking the
+/// caller on exit polling or stderr EOF drain. If spawning the reaper thread
+/// fails, falls back to synchronous reaping so the child never leaks a zombie.
+pub(crate) fn reap_in_background(mut child: Child, deadline: Instant) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    let pending = Arc::new(Mutex::new(Some(child)));
+    let worker = Arc::clone(&pending);
+    if thread::Builder::new()
+        .name("layerfs-fusermount-reap".into())
+        .spawn(move || {
+            let child = worker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(mut child) = child {
+                let _ = finish(&mut child, deadline);
+            }
+        })
+        .is_err()
+    {
+        let child = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(mut child) = child {
+            let _ = finish(&mut child, deadline);
+        }
     }
 }
 /// The helper's exit by `deadline`; past it one kill and a [`REAP_WAIT`]

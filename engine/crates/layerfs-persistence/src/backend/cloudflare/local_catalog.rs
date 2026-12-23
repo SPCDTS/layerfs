@@ -151,6 +151,45 @@ impl LocalCatalog {
         Some((seq_i64 as u64, cid, inc, prefix))
     }
 
+    pub(crate) fn probe_has_branch(
+        cache_dir: &Path,
+        store_key: &str,
+        project: &str,
+        branch: &str,
+    ) -> bool {
+        let store_dir = store_cache_dir(cache_dir, store_key);
+        let db_path = store_dir.join("catalog.sqlite");
+        if !db_path.is_file() {
+            return false;
+        }
+        let _shared = acquire_rehydrate_lock_shared_if_exists(&store_dir);
+        let Ok(conn) = open_readonly_probe(&db_path) else {
+            return false;
+        };
+        let Ok(mode) = conn.query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0)) else {
+            return false;
+        };
+        if !mode.eq_ignore_ascii_case("wal") {
+            return false;
+        }
+        conn.query_row(
+            "SELECT 1
+             FROM branch b
+             JOIN layer_stack s ON s.layer_stack_id = b.layer_stack_id
+             WHERE s.name = ?1
+               AND b.name = ?2
+               AND NOT EXISTS (SELECT 1 FROM layer_stack_retired r WHERE r.layer_stack_id = s.layer_stack_id)
+               AND NOT EXISTS (SELECT 1 FROM branch_retired r WHERE r.branch_id = b.branch_id)
+             LIMIT 1",
+            params![project, branch],
+            |_| Ok(()),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
     pub(crate) fn store_dir(&self) -> &Path {
         &self.store_dir
     }
@@ -419,13 +458,17 @@ impl LocalCatalog {
         prepare_existing_catalog_for_replace(&self.db_path)?;
         fs::rename(&staging, &self.db_path).map_err(|_| BackendError::Rejected)?;
         staging_guard.armed = false;
+        // Increment reader generation and clear stale pool immediately after rename
+        // so concurrent readers never observe pre-rename connections even if reopening fails.
+        if let Ok(mut pool) = self.readers.lock() {
+            pool.0 = pool.0.wrapping_add(1);
+            pool.1.clear();
+        }
         // Keep `wal_init_conn` open until after `open_reader_connection` acquires its handle so
         // closing the write handle under `catalog.rehydrate.lock` never triggers last-close WAL teardown races.
         let wal_init_conn = open_connection(&self.db_path, false)?;
         let reader_conn = open_reader_connection(&self.db_path)?;
         if let Ok(mut pool) = self.readers.lock() {
-            pool.0 = pool.0.wrapping_add(1);
-            pool.1.clear();
             pool.1.push(reader_conn);
         }
         if base_seq < meta.head_seq {

@@ -386,7 +386,7 @@ impl FileLengths for StorePorts {
 }
 impl InodeSerials for StorePorts {
     fn reserve(&self, count: u64) -> WorkspaceResult<(u64, u64)> {
-        self.reserve_block(count, count)
+        self.reserve_pooled(count)
     }
 }
 /// Serials one catalog reservation takes for the Store's pool (#352 F-025

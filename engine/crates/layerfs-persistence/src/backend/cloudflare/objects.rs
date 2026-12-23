@@ -5,6 +5,7 @@ mod objects_read;
 use super::client::{parse_change_entries, DoClient, DoError};
 use super::codec::{hex_encode, JsonValue};
 use super::coordination::{check_not_closed, InFlightCoordinator, PackAccessTracker};
+use super::fused_inline::CloudflareCapabilities;
 use super::lease::{CloudflareLeaseStatus, LeaseHandle};
 use super::local_catalog::LocalCatalog;
 use super::merge_scratch::CloudflareScratch;
@@ -73,6 +74,7 @@ pub struct CloudflareStorage {
     pub(crate) access_tracker: Mutex<PackAccessTracker>,
     pub(crate) closed: Arc<AtomicBool>,
     pub(crate) read_policy: CloudflareReadPolicy,
+    pub(crate) capabilities: CloudflareCapabilities,
 }
 
 impl std::fmt::Debug for CloudflareStorage {
@@ -101,6 +103,7 @@ impl CloudflareStorage {
         coordinator: Arc<InFlightCoordinator>,
         closed: Arc<AtomicBool>,
         read_policy: CloudflareReadPolicy,
+        capabilities: CloudflareCapabilities,
     ) -> Self {
         Self {
             client,
@@ -124,6 +127,7 @@ impl CloudflareStorage {
             access_tracker: Mutex::new(PackAccessTracker::default()),
             closed,
             read_policy,
+            capabilities,
         }
     }
 
@@ -150,6 +154,7 @@ impl CloudflareStorage {
             access_tracker: Mutex::new(PackAccessTracker::default()),
             closed: Arc::clone(&self.closed),
             read_policy: self.read_policy,
+            capabilities: self.capabilities,
         }
     }
 
@@ -632,8 +637,14 @@ impl PackPersistence for CloudflareStorage {
                     first_ordinal,
                 });
             }
-            pre.rem_packs = 0;
-            pre.rem_ordinals = 0;
+            if request.packs > pre.rem_packs {
+                pre.rem_packs = 0;
+                pre.next_pack_id = 0;
+            }
+            if request.ordinals > pre.rem_ordinals {
+                pre.rem_ordinals = 0;
+                pre.next_ordinal = 0;
+            }
         }
         let body = JsonValue::object([
             ("packs", JsonValue::Int(request.packs as i64)),

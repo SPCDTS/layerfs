@@ -553,3 +553,153 @@ fn cloudflare_telemetry_exports_all_bounded_sections_without_secrets() {
         assert!(keys.contains(&expected), "missing key {expected}");
     }
 }
+
+#[test]
+fn cloudflare_branch_snapshot_syncs_remote_commit_for_head_and_expected() {
+    let srv = MockServers::start();
+    let src = TempDir::new("sync-src");
+    let init_cache = TempDir::new("sync-init-cache");
+    let daemon_cache = TempDir::new("sync-daemon-cache");
+    let remote_cache = TempDir::new("sync-remote-cache");
+    std::fs::write(src.path().join("hello.txt"), b"v1\n").unwrap();
+
+    let cfg = HistoryCatalogConfig {
+        incarnation: 1,
+        binding_key: b"daemon-cf-sync-test".to_vec(),
+        cursor_key: [0x42; 32],
+    };
+    let init_sel = make_selection(&srv, init_cache.path(), 0, false);
+    let init_handles =
+        CloudflareHandles::create(&init_sel, StoragePolicy::default(), &cfg).unwrap();
+    let init_storage = Storage::new(init_handles.storage.clone()).unwrap();
+    let initialized = Timing::disabled("init", |timer| {
+        init(
+            &init_storage,
+            &init_handles.history,
+            InitRequest {
+                source: src.path(),
+                acquisition: &init_handles.acquisition,
+                stack: LayerStackId::from_authority([0x88; 16]),
+                name: HistoryName::new("cf-sync-stack").unwrap(),
+                scope_seed: [0x99; 32],
+                deadline: Instant::now() + Duration::from_secs(30),
+            },
+            timer,
+        )
+    })
+    .0
+    .unwrap();
+    let br_name = HistoryName::new("work").unwrap();
+    let br_id = BranchId::named(initialized.stack.id, &br_name);
+    init_handles
+        .history
+        .fork(&ForkRequest {
+            stack: initialized.stack.id,
+            branch: br_id,
+            name: br_name,
+            source: ForkSource::Layer(initialized.stack.head_layer),
+        })
+        .unwrap();
+    let base_layer = initialized.stack.head_layer;
+    let base_root = init_handles
+        .history
+        .layer(base_layer)
+        .unwrap()
+        .unwrap()
+        .root;
+    let profile = initialized.stack.profile;
+    let scope = initialized.stack.scope;
+    drop(init_storage);
+    drop(init_handles);
+
+    // Open the daemon's Store before the remote commit exists.
+    let daemon_sel = make_selection(&srv, daemon_cache.path(), 0, false);
+    let daemon_opened = open_store_observed(
+        StoreSelection::Cloudflare(daemon_sel),
+        &cfg.binding_key,
+        cfg.cursor_key,
+        2,
+        8 * 1024 * 1024,
+        Default::default(),
+    )
+    .unwrap();
+    let initial_snap = daemon_opened
+        .store
+        .published(|h| h.branch_snapshot(br_id))
+        .unwrap()
+        .unwrap();
+    assert!(initial_snap.branch.head_commit.is_none());
+
+    // A separate remote writer advances the branch on the DO.
+    let remote_sel = make_selection(&srv, remote_cache.path(), 0, false);
+    let remote =
+        CloudflareHandles::open_writable(&remote_sel, &cfg.binding_key, cfg.cursor_key).unwrap();
+    let req = layerfs_history::records::CommitRequest {
+        branch: br_id,
+        expected_head: None,
+        expected_base: base_layer,
+        expected_root: base_root,
+        candidate_root: layerfs_content::ObjectId::for_bytes(b"remote-root-2"),
+        profile,
+        scope,
+        second_parent: None,
+        required_head: Some(layerfs_history::NodeId::Layer(base_layer)),
+        force: false,
+        meta: layerfs_history::records::CommitMeta {
+            branch: Some(br_id),
+            via: layerfs_history::records::CommitVia::Workspace,
+            message: None,
+            time_ms: 1000,
+            merged_from: None,
+            statistics: layerfs_history::CommitStatistics::default(),
+            lww: Vec::new(),
+            lww_truncated: false,
+            units: Vec::new(),
+            displaced: None,
+            attempt: Some(
+                layerfs_history::identity::CommitAttempt::from_slice(&[0x7a; 16]).unwrap(),
+            ),
+            caller: None,
+        },
+    };
+    let outcome = remote
+        .history
+        .committer()
+        .commit(None, initialized.stack.id, &req, &[])
+        .unwrap();
+    let remote_cid = match outcome {
+        layerfs_history::records::CommitOutcome::Committed { record, .. } => record.id,
+        other => panic!("expected Committed, got {other:?}"),
+    };
+    remote.close();
+
+    // Unsynced local `branch()` read is stale (`None`).
+    let stale = daemon_opened
+        .store
+        .published(|h| h.branch(br_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(stale.head_commit, None);
+
+    // Synced `branch_snapshot()` (used by `list_changed` and `resolve_expected`)
+    // refreshes over the warm DO socket and exposes both the new head and commit.
+    let synced = daemon_opened
+        .store
+        .published(|h| h.branch_snapshot(br_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(synced.branch.head_commit, Some(remote_cid));
+    let stack = daemon_opened
+        .store
+        .published(|h| h.layer_stack(synced.branch.stack))
+        .unwrap()
+        .unwrap();
+    let remote_hex = layerfs_protocol::sdk::hex(remote_cid.as_slice());
+    let resolved =
+        layerfs_store_service::history::resolve::commit(&daemon_opened.store, &stack, &remote_hex)
+            .unwrap();
+    assert_eq!(resolved.text(), remote_hex);
+
+    drop(daemon_opened);
+    drop(srv);
+}

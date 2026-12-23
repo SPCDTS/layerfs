@@ -196,7 +196,10 @@ pub fn check_from(
         Executor::Local => {
             let effective_deadline =
                 deadline.unwrap_or_else(|| Instant::now() + selection.io_timeout);
-            check::check_before(record, &selection, effective_deadline)
+            // Reuse fresh `probe_cache.json` on local host checks unless probing
+            // an unsaved override selection.
+            let allow_cache = override_selection.is_none();
+            check::check_before_with_options(record, &selection, effective_deadline, allow_cache)
         }
         Executor::Worker(mut worker) => {
             let request = SdkValue::map([
