@@ -16,6 +16,7 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     digest BLOB NOT NULL CHECK(length(digest)=32),
     length INTEGER NOT NULL CHECK(length BETWEEN 32 AND 16781312),
     directory BLOB NOT NULL CHECK(length(directory) BETWEEN 24 AND length),
+    published_seq INTEGER NOT NULL DEFAULT 0,
     CHECK(domain=1 OR length<=262144)
   ) STRICT`,
   `CREATE TRIGGER IF NOT EXISTS pack_immutable_update BEFORE UPDATE ON pack BEGIN
@@ -44,13 +45,15 @@ const SCHEMA_STATEMENTS: readonly string[] = [
     pack_id INTEGER NOT NULL REFERENCES pack(pack_id),
     group_number INTEGER NOT NULL CHECK(group_number BETWEEN 0 AND 255),
     record_number INTEGER NOT NULL CHECK(record_number BETWEEN 0 AND 8190),
-    ancestors BLOB CHECK(ancestors IS NULL OR length(ancestors)<=850)
+    ancestors BLOB CHECK(ancestors IS NULL OR length(ancestors)<=850),
+    published_seq INTEGER NOT NULL DEFAULT 0
   ) STRICT, WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS object_location_pack ON object_location(pack_id)`,
   `CREATE TABLE IF NOT EXISTS inode_value_block (
     first_ordinal INTEGER PRIMARY KEY CHECK(first_ordinal BETWEEN 1 AND 4294967295),
     last_ordinal INTEGER NOT NULL CHECK(last_ordinal BETWEEN first_ordinal AND 4294967295 AND last_ordinal-first_ordinal<255),
-    body BLOB NOT NULL CHECK(length(body) BETWEEN 9 AND 4000)
+    body BLOB NOT NULL CHECK(length(body) BETWEEN 9 AND 4000),
+    published_seq INTEGER NOT NULL DEFAULT 0
   ) STRICT`,
   `CREATE TABLE IF NOT EXISTS content_signature (
     slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 8191),
@@ -367,10 +370,28 @@ const SCHEMA_STATEMENTS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS gc_mark_queue_pending ON gc_mark_queue(object_id) WHERE state = 0`,
 ];
 
+const PUBLISHED_SEQ_TABLES: readonly string[] = [
+  "pack",
+  "object_location",
+  "inode_value_block",
+];
+
+function hasTableColumn(sql: SqlStorage, table: string, column: string): boolean {
+  return sql
+    .exec<{ name: string }>(`PRAGMA table_info(${table})`)
+    .toArray()
+    .some((row) => row.name === column);
+}
+
 export function ensureSchema(sql: SqlStorage): void {
   sql.exec("PRAGMA foreign_keys = ON;");
   for (const stmt of SCHEMA_STATEMENTS) {
     sql.exec(stmt);
+  }
+  for (const table of PUBLISHED_SEQ_TABLES) {
+    if (!hasTableColumn(sql, table, "published_seq")) {
+      sql.exec(`ALTER TABLE ${table} ADD COLUMN published_seq INTEGER NOT NULL DEFAULT 0`);
+    }
   }
 }
 

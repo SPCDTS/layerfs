@@ -114,6 +114,8 @@ pub struct CloudflareSelection {
     pub enable_read_metrics: bool,
     /// Read and prefetch coordination strategy.
     pub read_policy: CloudflareReadPolicy,
+    /// Optional Cloudflare Durable Object `locationHint` (`wnam|enam|sam|weur|eeur|apac|oc|afr|me`).
+    pub location_hint: Option<String>,
 }
 
 impl fmt::Debug for CloudflareSelection {
@@ -132,6 +134,7 @@ impl fmt::Debug for CloudflareSelection {
             .field("holder", &self.holder)
             .field("enable_read_metrics", &self.enable_read_metrics)
             .field("read_policy", &self.read_policy)
+            .field("location_hint", &self.location_hint)
             .finish()
     }
 }
@@ -159,6 +162,10 @@ impl CloudflareSelection {
             holder: format!("pid-{}", std::process::id()),
             enable_read_metrics: cloudflare_metrics_env(),
             read_policy: CloudflareReadPolicy::Coordinated,
+            location_hint: std::env::var("LAYERFS_CF_LOCATION_HINT")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         }
     }
 
@@ -232,12 +239,13 @@ impl CloudflareHandles {
         let catalog_id =
             CatalogId::derive(&history.binding_key).map_err(|_| PersistenceError::Malformed)?;
         let client = Arc::new(
-            DoClient::new(
+            DoClient::new_with_location_hint(
                 &selection.worker_url,
                 &selection.store_key,
                 &selection.worker_token,
                 selection.connect_timeout,
                 selection.io_timeout,
+                selection.location_hint.as_deref(),
             )
             .map_err(DoError::into_persistence)?,
         );
@@ -455,12 +463,13 @@ impl CloudflareHandles {
     /// Discovers and returns the Store's `binding_key` via `POST /v1/open { discover: true }`.
     pub fn binding(selection: &CloudflareSelection) -> Result<Vec<u8>, PersistenceError> {
         let client = Arc::new(
-            DoClient::new(
+            DoClient::new_with_location_hint(
                 &selection.worker_url,
                 &selection.store_key,
                 &selection.worker_token,
                 selection.connect_timeout,
                 selection.io_timeout,
+                selection.location_hint.as_deref(),
             )
             .map_err(DoError::into_persistence)?,
         );
@@ -492,12 +501,13 @@ impl CloudflareHandles {
         let client = match existing_client {
             Some(c) => c,
             None => Arc::new(
-                DoClient::new(
+                DoClient::new_with_location_hint(
                     &selection.worker_url,
                     &selection.store_key,
                     &selection.worker_token,
                     selection.connect_timeout,
                     selection.io_timeout,
+                    selection.location_hint.as_deref(),
                 )
                 .map_err(DoError::into_persistence)?,
             ),

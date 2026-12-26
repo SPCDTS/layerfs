@@ -429,3 +429,90 @@ fn timeout_reports_phase_conn_source_idle_ms_and_obeys_one_attempt_rule() {
     run_case("kept");
     run_case("global");
 }
+
+#[test]
+fn do_client_location_hint_header_query_override_and_validation() {
+    fn capture_request(url: &str, explicit: Option<&str>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut raw = String::new();
+            loop {
+                let mut line = String::new();
+                let n = r.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                raw.push_str(&line);
+            }
+            write_ok_json(&mut s);
+            raw
+        });
+        let full_url = url.replace("{addr}", &addr.to_string());
+        let client = TestDoClient::new_with_location_hint(
+            &full_url,
+            "store-loc",
+            "tok-loc",
+            Duration::from_secs(2),
+            explicit,
+        )
+        .unwrap();
+        assert!(client.get("/v1/health").is_ok());
+        srv.join().unwrap()
+    }
+
+    // 1. Default URL sends no X-Layerfs-Location-Hint header.
+    let req_none = capture_request("http://{addr}", None);
+    assert!(req_none.starts_with("GET /stores/store-loc/v1/health HTTP/1.1\r\n"));
+    assert!(!req_none
+        .to_ascii_lowercase()
+        .contains("x-layerfs-location-hint:"));
+
+    // 2. Query param ?location=ENAM strips query from path and sends normalized header.
+    let req_query = capture_request("http://{addr}/edge?foo=1&location=ENAM", None);
+    assert!(req_query.starts_with("GET /edge/stores/store-loc/v1/health HTTP/1.1\r\n"));
+    assert!(req_query.contains("X-Layerfs-Location-Hint: enam\r\n"));
+
+    // 3. No slash before ?location=weur works too.
+    let req_noslash = capture_request("http://{addr}?location=weur", None);
+    assert!(req_noslash.starts_with("GET /stores/store-loc/v1/health HTTP/1.1\r\n"));
+    assert!(req_noslash.contains("X-Layerfs-Location-Hint: weur\r\n"));
+
+    // 4. Explicit location_hint overrides URL query param.
+    let req_override = capture_request("http://{addr}?location=wnam", Some(" APAC "));
+    assert!(req_override.contains("X-Layerfs-Location-Hint: apac\r\n"));
+    assert!(!req_override.contains("X-Layerfs-Location-Hint: wnam\r\n"));
+
+    // 5. Invalid values rejected strictly.
+    for bad in ["mars", "", "enam\r\nX-Injected: 1"] {
+        assert!(
+            TestDoClient::new_with_location_hint(
+                "http://127.0.0.1:1",
+                "s",
+                "t",
+                Duration::from_secs(1),
+                Some(bad),
+            )
+            .is_err(),
+            "expected error for explicit hint {bad:?}"
+        );
+    }
+    assert!(TestDoClient::new_with_location_hint(
+        "http://127.0.0.1:1?location=mars",
+        "s",
+        "t",
+        Duration::from_secs(1),
+        None,
+    )
+    .is_err());
+    assert!(TestDoClient::new_with_location_hint(
+        "http://127.0.0.1:1?location=",
+        "s",
+        "t",
+        Duration::from_secs(1),
+        None,
+    )
+    .is_err());
+}

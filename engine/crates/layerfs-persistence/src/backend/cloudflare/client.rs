@@ -11,7 +11,8 @@ use crate::backend::error::BackendError;
 use client_errors::map_http_history_error;
 use client_wire::{
     has_ctl_or_crlf, is_reusable, parse_endpoint, percent_encode_segment, read_body_into,
-    read_head, response_framing, FramedStream, Framing, GzipReader, WireError,
+    read_head, response_framing, validate_location_hint, FramedStream, Framing, GzipReader,
+    WireError,
 };
 use layerfs_history::error::HistoryError;
 use layerfs_storage::port::PersistenceError;
@@ -190,6 +191,7 @@ pub(crate) struct Endpoint {
     pub(crate) host_header: String,
     pub(crate) base_path: String,
     pub(crate) tls: bool,
+    pub(crate) location_hint: Option<String>,
 }
 
 #[derive(Debug)]
@@ -451,7 +453,28 @@ impl DoClient {
         connect_timeout: Duration,
         io_timeout: Duration,
     ) -> Result<Self, DoError> {
-        let endpoint = parse_endpoint(worker_url)?;
+        Self::new_with_location_hint(
+            worker_url,
+            store_key,
+            worker_token,
+            connect_timeout,
+            io_timeout,
+            None,
+        )
+    }
+
+    pub(crate) fn new_with_location_hint(
+        worker_url: &str,
+        store_key: &str,
+        worker_token: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        location_hint: Option<&str>,
+    ) -> Result<Self, DoError> {
+        let mut endpoint = parse_endpoint(worker_url)?;
+        if let Some(hint) = location_hint {
+            endpoint.location_hint = Some(validate_location_hint(hint)?);
+        }
         if has_ctl_or_crlf(&endpoint.host_header) {
             return Err(DoError::Invalid("invalid worker endpoint host".to_owned()));
         }
@@ -471,8 +494,12 @@ impl DoClient {
         };
         let encoded_key = percent_encode_segment(store_key);
         let store_path_prefix = format!("{}/stores/{encoded_key}", endpoint.base_path);
+        let location_header = match &endpoint.location_hint {
+            Some(hint) => format!("X-Layerfs-Location-Hint: {hint}\r\n"),
+            None => String::new(),
+        };
         let common_headers = format!(
-            " HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {worker_token}\r\nX-Layerfs-Store: {store_key}\r\nConnection: keep-alive\r\n",
+            " HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {worker_token}\r\nX-Layerfs-Store: {store_key}\r\n{location_header}Connection: keep-alive\r\n",
             endpoint.host_header
         );
         Ok(Self {

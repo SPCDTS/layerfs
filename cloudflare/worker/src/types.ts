@@ -3,7 +3,21 @@ export interface WorkerEnv {
   PACKS_BUCKET: R2Bucket;
   LAYERFS_AUTH_TOKEN?: string;
   LAYERFS_GC_GRACE_MS?: string;
+  LAYERFS_AUTO_SNAPSHOT_INTERVAL?: string;
+  LAYERFS_DEFAULT_LOCATION_HINT?: string;
 }
+
+export const VALID_LOCATION_HINTS: ReadonlySet<string> = new Set<DurableObjectLocationHint>([
+  "wnam",
+  "enam",
+  "sam",
+  "weur",
+  "eeur",
+  "apac",
+  "oc",
+  "afr",
+  "me",
+]);
 
 export class StoreHttpError extends Error {
   readonly status: number;

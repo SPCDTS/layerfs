@@ -14,10 +14,12 @@ import { bytesToB64, bytesToHex, StoreHttpError, toBytes, toOptBytes, toSqlBlob 
 const TEXT_ENCODER = new TextEncoder();
 const EMPTY_BYTES = new Uint8Array(0);
 const SNAPSHOT_PAGE_ROWS = 256;
+const SNAPSHOT_BULK_PAGE_ROWS = 2048;
 const SNAPSHOT_CHUNK_CHARS = 64 * 1024;
 const BIN_BATCH_TARGET_BYTES = 1024 * 1024;
 const R2_MULTIPART_PART_BYTES = 5 * 1024 * 1024;
 export const MAX_SYNC_CAPTURE_BYTES = 2 * 1024 * 1024;
+export const AUTO_SNAPSHOT_COMPACT_WINDOW = 512;
 
 interface TableDumpSpec {
   table: string;
@@ -85,45 +87,6 @@ const SNAPSHOT_TABLES: readonly TableDumpSpec[] = [
       next_history_serial: r.next_history_serial,
       schema_source: r.schema_source,
       schema_definition: r.schema_definition,
-    }),
-  },
-  {
-    table: "pack",
-    from: "pack",
-    cols: "pack_id, domain, digest, length, directory",
-    orderCols: ["pack_id"],
-    mapRow: (r) => ({
-      pack_id: r.pack_id,
-      domain: r.domain,
-      digest: bytesToHex(toBytes(r.digest)),
-      length: r.length,
-      directory_b64: bytesToB64(toBytes(r.directory)),
-    }),
-  },
-  {
-    table: "object_location",
-    from: "object_location",
-    cols: "object_id, role, canonical_length, pack_id, group_number, record_number, ancestors",
-    orderCols: ["object_id"],
-    mapRow: (r) => ({
-      object_id: bytesToHex(toBytes(r.object_id)),
-      role: r.role,
-      canonical_length: r.canonical_length,
-      pack_id: r.pack_id,
-      group_number: r.group_number,
-      record_number: r.record_number,
-      ancestors_b64: b64OrNull(r.ancestors),
-    }),
-  },
-  {
-    table: "inode_value_block",
-    from: "inode_value_block",
-    cols: "first_ordinal, last_ordinal, body",
-    orderCols: ["first_ordinal"],
-    mapRow: (r) => ({
-      first_ordinal: r.first_ordinal,
-      last_ordinal: r.last_ordinal,
-      body_b64: bytesToB64(toBytes(r.body)),
     }),
   },
   {
@@ -362,10 +325,57 @@ const SNAPSHOT_TABLES: readonly TableDumpSpec[] = [
   },
 ];
 
+// Bulk append-only tables streamed in Phase 2 after gate release, strictly
+// isolated by `published_seq <= snapshotSeq` so concurrent post-gate publishes
+// (even with pre-reserved pack_id/ordinals) never leak into either artifact.
+const PHASE2_BULK_TABLES: readonly TableDumpSpec[] = [
+  {
+    table: "pack",
+    from: "pack",
+    cols: "pack_id, domain, digest, length, directory",
+    orderCols: ["pack_id"],
+    mapRow: (r) => ({
+      pack_id: r.pack_id,
+      domain: r.domain,
+      digest: bytesToHex(toBytes(r.digest)),
+      length: r.length,
+      directory_b64: bytesToB64(toBytes(r.directory)),
+    }),
+  },
+  {
+    table: "object_location",
+    from: "object_location",
+    cols: "object_id, role, canonical_length, pack_id, group_number, record_number, ancestors",
+    orderCols: ["object_id"],
+    mapRow: (r) => ({
+      object_id: bytesToHex(toBytes(r.object_id)),
+      role: r.role,
+      canonical_length: r.canonical_length,
+      pack_id: r.pack_id,
+      group_number: r.group_number,
+      record_number: r.record_number,
+      ancestors_b64: b64OrNull(r.ancestors),
+    }),
+  },
+  {
+    table: "inode_value_block",
+    from: "inode_value_block",
+    cols: "first_ordinal, last_ordinal, body",
+    orderCols: ["first_ordinal"],
+    mapRow: (r) => ({
+      first_ordinal: r.first_ordinal,
+      last_ordinal: r.last_ordinal,
+      body_b64: bytesToB64(toBytes(r.body)),
+    }),
+  },
+];
+
 function readTablePage(
   sql: SqlStorage,
   spec: TableDumpSpec,
   lastKeys: SqlStorageValue[] | null,
+  pageRows: number = SNAPSHOT_PAGE_ROWS,
+  maxPublishedSeq: number | null = null,
 ): Record<string, SqlStorageValue>[] {
   if (spec.orderCols.length === 0) {
     return sql
@@ -374,11 +384,30 @@ function readTablePage(
   }
   if (spec.orderCols.length === 1) {
     const k = spec.orderCols[0];
+    if (maxPublishedSeq !== null) {
+      if (!lastKeys) {
+        return sql
+          .exec<Record<string, SqlStorageValue>>(
+            `SELECT ${spec.cols} FROM ${spec.from} WHERE published_seq <= ? ORDER BY ${k} LIMIT ?`,
+            maxPublishedSeq,
+            pageRows,
+          )
+          .toArray();
+      }
+      return sql
+        .exec<Record<string, SqlStorageValue>>(
+          `SELECT ${spec.cols} FROM ${spec.from} WHERE published_seq <= ? AND ${k} > ? ORDER BY ${k} LIMIT ?`,
+          maxPublishedSeq,
+          lastKeys[0],
+          pageRows,
+        )
+        .toArray();
+    }
     if (!lastKeys) {
       return sql
         .exec<Record<string, SqlStorageValue>>(
           `SELECT ${spec.cols} FROM ${spec.from} ORDER BY ${k} LIMIT ?`,
-          SNAPSHOT_PAGE_ROWS,
+          pageRows,
         )
         .toArray();
     }
@@ -386,7 +415,7 @@ function readTablePage(
       .exec<Record<string, SqlStorageValue>>(
         `SELECT ${spec.cols} FROM ${spec.from} WHERE ${k} > ? ORDER BY ${k} LIMIT ?`,
         lastKeys[0],
-        SNAPSHOT_PAGE_ROWS,
+        pageRows,
       )
       .toArray();
   }
@@ -395,7 +424,7 @@ function readTablePage(
     return sql
       .exec<Record<string, SqlStorageValue>>(
         `SELECT ${spec.cols} FROM ${spec.from} ORDER BY ${k1}, ${k2} LIMIT ?`,
-        SNAPSHOT_PAGE_ROWS,
+        pageRows,
       )
       .toArray();
   }
@@ -404,7 +433,7 @@ function readTablePage(
       `SELECT ${spec.cols} FROM ${spec.from} WHERE (${k1}, ${k2}) > (?, ?) ORDER BY ${k1}, ${k2} LIMIT ?`,
       lastKeys[0],
       lastKeys[1],
-      SNAPSHOT_PAGE_ROWS,
+      pageRows,
     )
     .toArray();
 }
@@ -427,6 +456,7 @@ export async function createSnapshot(
   compact: boolean,
   onSqlReadComplete?: () => void,
   maxSyncCaptureBytes: number = MAX_SYNC_CAPTURE_BYTES,
+  compactWindow = 0,
 ): Promise<{
   snapshot_seq: number;
   snapshot_key: string;
@@ -441,10 +471,10 @@ export async function createSnapshot(
   const captureBudget = Math.max(0, Math.floor(maxSyncCaptureBytes));
   const binRowBuf = new BinBuf(64 * 1024);
 
-  // Pre-capture point-in-time SQLite pages inside transactionSync up to captureBudget
-  // (2 MiB default, covering typical workspaces with 0 ms write stall during R2 upload).
-  // If the catalog exceeds captureBudget, resume streaming remaining pages in O(1) RAM
-  // while keeping snapshotMutationGate held until the final SQLite page is read.
+  // Phase 1 (`transactionSync`): capture `snapshotSeq` and small/mutable catalog &
+  // history tables within `captureBudget` (2 MiB default). Once Phase 1 completes,
+  // `onSqlReadComplete` releases `snapshotMutationGate` immediately before Phase 2
+  // streams bulk tables filtered by `published_seq <= snapshotSeq` in O(1) DO RAM.
   const collected = ctx.storage.transactionSync(() => {
     const { cfMeta, historyMeta } = requireInitialized(sql);
     const snapshotSeq = cfMeta.head_seq;
@@ -542,11 +572,6 @@ export async function createSnapshot(
       }
     }
 
-    chunkBuf += `${JSON.stringify({
-      type: "footer",
-      snapshot_seq: snapshotSeq,
-      row_count: rowCount,
-    })}\n`;
     flushSyncNdjson(true);
 
     return {
@@ -643,23 +668,23 @@ export async function createSnapshot(
       await writer.write(chunk);
     }
 
-    if (!collected.sqlComplete) {
-      let chunkBuf = "";
-      const flushAsyncNdjson = async (force: boolean): Promise<void> => {
-        if (chunkBuf.length === 0 || (!force && chunkBuf.length < SNAPSHOT_CHUNK_CHARS)) {
-          return;
-        }
-        const encoded = TEXT_ENCODER.encode(chunkBuf);
-        chunkBuf = "";
-        await writer.write(encoded);
-      };
+    let chunkBuf = "";
+    const flushAsyncNdjson = async (force: boolean): Promise<void> => {
+      if (chunkBuf.length === 0 || (!force && chunkBuf.length < SNAPSHOT_CHUNK_CHARS)) {
+        return;
+      }
+      const encoded = TEXT_ENCODER.encode(chunkBuf);
+      chunkBuf = "";
+      await writer.write(encoded);
+    };
 
+    if (!collected.sqlComplete) {
       for (let tableIdx = collected.resumeTableIdx; tableIdx < SNAPSHOT_TABLES.length; tableIdx++) {
         const spec = SNAPSHOT_TABLES[tableIdx];
         const tableId = SNAPSHOT_TABLE_IDS[spec.table];
         let lastKeys = tableIdx === collected.resumeTableIdx ? collected.resumeLastKeys : null;
         while (true) {
-          const rows = readTablePage(sql, spec, lastKeys);
+          const rows = readTablePage(sql, spec, lastKeys, SNAPSHOT_PAGE_ROWS, null);
           if (rows.length === 0) {
             break;
           }
@@ -692,16 +717,55 @@ export async function createSnapshot(
           lastKeys = spec.orderCols.map((col) => toBindKey(tail[col]));
         }
       }
-
       notifySqlReadComplete();
-
-      chunkBuf += `${JSON.stringify({
-        type: "footer",
-        snapshot_seq: snapshotSeq,
-        row_count: rowCount,
-      })}\n`;
-      await flushAsyncNdjson(true);
     }
+
+    // Phase 2 (after gate release): stream bulk immutable tables in 2,048-row pages
+    // isolated by `published_seq <= snapshotSeq` directly into R2 multipart uploads.
+    for (const spec of PHASE2_BULK_TABLES) {
+      const tableId = SNAPSHOT_TABLE_IDS[spec.table];
+      let lastKeys: SqlStorageValue[] | null = null;
+      while (true) {
+        const rows = readTablePage(sql, spec, lastKeys, SNAPSHOT_BULK_PAGE_ROWS, snapshotSeq);
+        if (rows.length === 0) {
+          break;
+        }
+        binRowBuf.reset();
+        let batchRows = 0;
+        for (const row of rows) {
+          if (batchRows > 0 && binRowBuf.length() >= BIN_BATCH_TARGET_BYTES) {
+            await binUploader.writeHashed(buildBinBatchFrame(tableId, batchRows, binRowBuf));
+            batchRows = 0;
+          }
+          encodeBinRow(spec.table, row, binRowBuf);
+          batchRows += 1;
+          chunkBuf += `${JSON.stringify({
+            type: "row",
+            table: spec.table,
+            row: spec.mapRow(row),
+          })}\n`;
+          rowCount += 1;
+          if (chunkBuf.length >= SNAPSHOT_CHUNK_CHARS) {
+            await flushAsyncNdjson(true);
+          }
+        }
+        if (batchRows > 0) {
+          await binUploader.writeHashed(buildBinBatchFrame(tableId, batchRows, binRowBuf));
+        }
+        if (spec.orderCols.length === 0 || rows.length < SNAPSHOT_BULK_PAGE_ROWS) {
+          break;
+        }
+        const tail = rows[rows.length - 1];
+        lastKeys = spec.orderCols.map((col) => toBindKey(tail[col]));
+      }
+    }
+
+    chunkBuf += `${JSON.stringify({
+      type: "footer",
+      snapshot_seq: snapshotSeq,
+      row_count: rowCount,
+    })}\n`;
+    await flushAsyncNdjson(true);
 
     await writer.close();
     const [, finishedBinBytes] = await Promise.all([
@@ -729,7 +793,8 @@ export async function createSnapshot(
         snapshotKey,
       );
     }
-    const compactedRows = compact ? compactChangeLog(sql, snapshotSeq) : 0;
+    const compactUpTo = Math.max(0, snapshotSeq - Math.max(0, compactWindow));
+    const compactedRows = compact ? compactChangeLog(sql, compactUpTo) : 0;
     const latest = getCfStoreMeta(sql)!;
     return {
       headSeq: latest.head_seq,
