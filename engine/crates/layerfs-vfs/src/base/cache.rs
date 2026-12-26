@@ -270,7 +270,8 @@ const EVICTED_GHOST_CHARGE: usize = 32;
 const PROBATION_DIVISOR: usize = 4;
 
 pub(crate) struct Cache {
-    objects: BTreeMap<ObjectId, (Vec<u8>, u64)>,
+    /// Normal-LRU canonical objects: `(bytes, age, cached_subdirs)`.
+    objects: BTreeMap<ObjectId, (Vec<u8>, u64, Option<u64>)>,
     /// Speculative small-file sibling prefetches: `(bytes, fifo_seq, used)`.
     /// Bounded strictly to `probation_limit` (`capacity / 4`) and evicted in
     /// insertion FIFO order; 1st demand hit marks `used = true` in place,
@@ -405,7 +406,7 @@ impl Cache {
                 continue;
             };
             let freed = match tag {
-                OBJECT => self.objects.remove(&id).map(|(old, _)| {
+                OBJECT => self.objects.remove(&id).map(|(old, _, _)| {
                     let charge = old.len() + OBJECT_CHARGE;
                     if super::fetch::is_canonical_metadata(&old) {
                         self.charged -= charge;
@@ -483,7 +484,7 @@ impl Cache {
         self.portable.len()
     }
     pub(crate) fn get(&mut self, id: ObjectId, remaining: usize) -> ContentResult<Option<Vec<u8>>> {
-        if let Some((value, age)) = self.objects.get_mut(&id) {
+        if let Some((value, age, _)) = self.objects.get_mut(&id) {
             if value.len() > remaining {
                 return Err(ContentError::BoundedCapacityExceeded {
                     what: "base cached demand bytes",
@@ -523,7 +524,7 @@ impl Cache {
             self.probation_charged = self.probation_charged.saturating_sub(charge);
             self.epoch = self.epoch.saturating_add(1);
             let out = value.clone();
-            self.objects.insert(id, (value, self.epoch));
+            self.objects.insert(id, (value, self.epoch, None));
             self.ages.insert((self.epoch, OBJECT, id), ());
             return Ok(Some(out));
         }
@@ -540,7 +541,7 @@ impl Cache {
         limit: usize,
         read: impl FnOnce(&[u8]) -> ContentResult<Option<T>>,
     ) -> ContentResult<Option<T>> {
-        if let Some((value, age)) = self.objects.get_mut(&id) {
+        if let Some((value, age, _)) = self.objects.get_mut(&id) {
             if value.len() > limit {
                 return Ok(None);
             }
@@ -572,25 +573,36 @@ impl Cache {
             let charge = value.len() + OBJECT_CHARGE;
             self.probation_charged = self.probation_charged.saturating_sub(charge);
             self.epoch = self.epoch.saturating_add(1);
-            self.objects.insert(id, (value, self.epoch));
+            self.objects.insert(id, (value, self.epoch, None));
             self.ages.insert((self.epoch, OBJECT, id), ());
             return Ok(Some(out));
         }
         Ok(None)
+    }
+    /// Cached child-directory count attached to a resident canonical entry.
+    pub(crate) fn resident_subdirs(&self, id: ObjectId) -> Option<u64> {
+        self.objects.get(&id).and_then(|(_, _, subdirs)| *subdirs)
+    }
+    /// Attaches a derived or constructed child-directory count to an already
+    /// resident canonical directory entry; does nothing if not resident.
+    pub(crate) fn set_resident_subdirs(&mut self, id: ObjectId, subdirs: u64) {
+        if let Some((_, _, cached)) = self.objects.get_mut(&id) {
+            *cached = Some(subdirs);
+        }
     }
     /// A cached object's canonical length, without a copy or a recency
     /// update (#272).
     pub(crate) fn canonical_len(&self, id: ObjectId) -> Option<usize> {
         self.objects
             .get(&id)
-            .map(|(value, _)| value.len())
+            .map(|(value, _, _)| value.len())
             .or_else(|| self.probation.get(&id).map(|(value, _, _)| value.len()))
     }
     /// Whether the object is cached and no longer than `limit`.
     pub(crate) fn within(&self, id: ObjectId, limit: usize) -> bool {
         self.objects
             .get(&id)
-            .is_some_and(|(value, _)| value.len() <= limit)
+            .is_some_and(|(value, _, _)| value.len() <= limit)
             || self
                 .probation
                 .get(&id)
@@ -670,7 +682,7 @@ impl Cache {
         let evicted = self.make_room(charge);
         self.epoch = self.epoch.saturating_add(1);
         self.charged += charge;
-        self.objects.insert(id, (value(), self.epoch));
+        self.objects.insert(id, (value(), self.epoch, None));
         self.ages.insert((self.epoch, OBJECT, id), ());
         Some(evicted)
     }

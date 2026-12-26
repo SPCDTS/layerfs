@@ -19,7 +19,7 @@ pub(super) const DEMAND_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const CANONICAL_BYTES: usize = 16 * 1024 * 1024;
 /// Largest object a memory-only read copies. Such a read runs inside an owner
 /// job; a larger object is left to the ordinary demand outside it.
-const RESIDENT_BYTES: usize = 64 * 1024;
+const RESIDENT_BYTES: usize = 512 * 1024;
 
 /// Bytes a sequential base read fetches past its window (layerfs-project
 /// #97, owner-approved 2026-11-06), so the following windows find their
@@ -561,7 +561,7 @@ impl CanonicalClient {
     pub(crate) const fn is_resident(&self) -> bool {
         self.resident
     }
-    /// Answers one bounded slice of a resident whole-file payload (`<= 64 KiB`)
+    /// Answers one bounded slice of a resident whole-file payload (`<= 512 KiB`)
     /// in a single copy without touching the Store. Counts as a demand hit
     /// (participating in probation promotion) and advances sequential sibling
     /// tracking when `offset == 0 && length > 0`. Returns `Ok(None)` if not
@@ -634,9 +634,14 @@ impl CanonicalClient {
         state.work.portable_metadata_reads = state.work.portable_metadata_reads.saturating_add(1);
         Ok(metadata)
     }
-    /// The remembered child-directory count of one directory content root.
+    /// The remembered child-directory count of one directory content root,
+    /// falling back to the count cached on its resident canonical entry.
     pub(crate) fn directory_count(&self, root: ObjectId) -> ContentResult<Option<u64>> {
-        Ok(self.state()?.counts.get(root))
+        let mut state = self.state()?;
+        if let Some(count) = state.counts.get(root) {
+            return Ok(Some(count));
+        }
+        Ok(state.cache.resident_subdirs(root))
     }
     /// Remembers one count a Commit constructed, without counting a scan.
     pub(crate) fn remember_constructed_count(
@@ -644,13 +649,16 @@ impl CanonicalClient {
         root: ObjectId,
         count: u64,
     ) -> ContentResult<()> {
-        self.state()?.counts.insert(root, count);
+        let mut state = self.state()?;
+        state.counts.insert(root, count);
+        state.cache.set_resident_subdirs(root, count);
         Ok(())
     }
     /// Remembers one derived count; the least recently used one makes room.
     pub(crate) fn remember_directory_count(&self, root: ObjectId, count: u64) -> ContentResult<()> {
         let mut state = self.state()?;
         state.counts.insert(root, count);
+        state.cache.set_resident_subdirs(root, count);
         state.work.directory_count_scans = state.work.directory_count_scans.saturating_add(1);
         Ok(())
     }

@@ -384,7 +384,7 @@ impl BaseView {
             .flatten();
         (Some(value), length)
     }
-    /// Single-copy slice of a resident whole-file payload (`<= 64 KiB`) when
+    /// Single-copy slice of a resident whole-file payload (`<= 512 KiB`) when
     /// this view uses a memory-only client. Returns `Ok(None)` when absent,
     /// oversized, or chunked; errors propagate.
     pub(crate) fn resident_whole_file(

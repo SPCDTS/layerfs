@@ -803,3 +803,163 @@ fn probation_caps_speculative_payloads_to_one_quarter_and_promotes_on_second_hit
     assert!(after_pressure.charged_cache_bytes <= allowance);
     assert!(after_pressure.speculative_unused_evictions > before_pressure);
 }
+
+#[test]
+fn non_alphabetical_import_graph_prefetch_supports_64kib_and_caps_at_1mib() {
+    let store = Store::default();
+    let scope = scope_for_seed([53; 32]);
+    let dir_meta = metadata(&store, InodeKind::Directory);
+    let file_meta = metadata(&store, InodeKind::RegularFile);
+    let mut inodes = vec![
+        InodeUpdate {
+            serial: 1,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"import-root"),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 2,
+            value: InodeValue {
+                kind: InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"import-dir"),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        },
+    ];
+    let file_size = 60 * 1024; // > 8 KiB, <= 64 KiB
+    let oversized = 64 * 1024 + 1; // > 64 KiB, must be excluded from sibling prefetch
+    let count = 30_u64; // 30 * 60 KiB = 1.8 MiB > 1 MiB batch cap
+    let mut changes = Vec::new();
+    for i in 0..count {
+        let mut data = vec![(i as u8).wrapping_mul(7).wrapping_add(1); file_size];
+        data[..8].copy_from_slice(&i.to_le_bytes());
+        let root = file(&store, &data);
+        inodes.push(InodeUpdate {
+            serial: 3 + i,
+            value: InodeValue {
+                kind: InodeKind::RegularFile,
+                content_root: root,
+                metadata_root: InodeMetadata::Root(file_meta),
+                namespace_ref_count: 0,
+            },
+        });
+        changes.push((name(&format!("mod_{i:02}.js")), Some(3 + i)));
+    }
+    let big_serial = 3 + count;
+    let big_data = vec![0xab_u8; oversized];
+    let big_root = file(&store, &big_data);
+    inodes.push(InodeUpdate {
+        serial: big_serial,
+        value: InodeValue {
+            kind: InodeKind::RegularFile,
+            content_root: big_root,
+            metadata_root: InodeMetadata::Root(file_meta),
+            namespace_ref_count: 0,
+        },
+    });
+    changes.push((name("mod_99_big.js"), Some(big_serial)));
+    let directories = vec![
+        DirectoryUpdate {
+            parent: 1,
+            changes: vec![(name("src"), Some(2))],
+        },
+        DirectoryUpdate { parent: 2, changes },
+    ];
+    let new: Vec<_> = (1..=big_serial).collect();
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &directories,
+            inodes: &inodes,
+            new_inodes: &new,
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+    let cache = Arc::new(CanonicalCache::new(16 * 1024 * 1024));
+    let client = Arc::new(CanonicalClient::with_cache(
+        Arc::new(store.clone()),
+        Some(Arc::new(store.clone())),
+        cache.clone(),
+    ));
+    let view = BaseView::open(client, root, scope).unwrap();
+    VisitFacts::default()
+        .supply(&view, &[Need::Name(2, name("mod_00.js"))], None)
+        .unwrap();
+
+    let read_mod = |n: u64| {
+        let mut buf = Vec::new();
+        view.plan_read(3 + n, 0, file_size as u32)
+            .unwrap()
+            .emit(&mut buf)
+            .unwrap();
+        assert_eq!(buf.len(), file_size);
+        assert_eq!(&buf[..8], &n.to_le_bytes());
+    };
+    let diag = || cache.diagnostics().unwrap();
+    let start = diag();
+
+    // Non-alphabetical import-graph reads near the end of the directory:
+    // 1st miss (mod_28) fetches 1 file only.
+    read_mod(28);
+    assert_eq!(diag().payload_batches - start.payload_batches, 1);
+
+    // 2nd non-alphabetical miss (mod_26, moving backwards!) triggers a batch
+    // prefetch of 8 files (mod_26, mod_27, mod_29, wrapping to mod_00..mod_04).
+    read_mod(26);
+    let after_batch = diag();
+    assert_eq!(after_batch.payload_batches - start.payload_batches, 2);
+    let batch_bytes = after_batch.payload_bytes - start.payload_bytes;
+    assert!(
+        batch_bytes <= 1024 * 1024,
+        "batch exceeded 1 MiB: {batch_bytes}"
+    );
+
+    // Both forward (27, 29) and wrapped-around (0..=4) 60 KiB siblings hit cache!
+    for n in [27, 29, 0, 1, 2, 3, 4] {
+        read_mod(n);
+    }
+    assert_eq!(
+        diag().payload_batches - start.payload_batches,
+        2,
+        "non-alphabetical 60 KiB siblings (forward + wrap) must be served from cache"
+    );
+
+    // The 64 KiB + 1 file must NOT have been prefetched.
+    let before_big = diag().payload_batches;
+    let mut big_buf = Vec::new();
+    view.plan_read(big_serial, 0, oversized as u32)
+        .unwrap()
+        .emit(&mut big_buf)
+        .unwrap();
+    assert_eq!(big_buf.len(), oversized);
+    assert_eq!(diag().payload_batches - before_big, 1);
+
+    // Advance sequentially from mod_04 -> mod_05 (ramp=32) to prove total
+    // prefetched bytes in one batch are strictly bounded by 1 MiB even when
+    // remaining eligible 60 KiB files exceed 1 MiB.
+    let before_ramp = diag();
+    read_mod(5);
+    let after_ramp = diag();
+    assert_eq!(after_ramp.payload_batches - before_ramp.payload_batches, 1);
+    let ramp_bytes = after_ramp.payload_bytes - before_ramp.payload_bytes;
+    assert!(
+        ramp_bytes > 8 * file_size as u64,
+        "ramp batch should fetch > 8 files, got {ramp_bytes} bytes"
+    );
+    assert!(
+        ramp_bytes <= 1024 * 1024,
+        "ramp batch must stay <= 1 MiB, got {ramp_bytes} bytes"
+    );
+}
