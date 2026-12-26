@@ -73,6 +73,9 @@ pub(crate) struct ReadSet {
     opening_control: Mutex<()>,
     /// The one idle reader opened after readiness was claimed (#64).
     prefill_claimed: std::sync::atomic::AtomicBool,
+    /// Optional spawner enabling parallel derived `StoreReader` slots per
+    /// `ReadSession` (Cloudflare only; never used for Postgres/SQLite).
+    slot_spawner: std::sync::OnceLock<super::reader::ReaderSpawner>,
 }
 impl ReadSet {
     /// `control`, when given, is the control reader opened at start; without
@@ -103,7 +106,11 @@ impl ReadSet {
             shared,
             opening_control: Mutex::new(()),
             prefill_claimed: std::sync::atomic::AtomicBool::new(false),
+            slot_spawner: std::sync::OnceLock::new(),
         })
+    }
+    pub(crate) fn set_slot_spawner(&self, spawner: super::reader::ReaderSpawner) {
+        let _ = self.slot_spawner.set(spawner);
     }
     /// Opens one idle reader ahead of the first mount (#64, owner decision
     /// 2026-11-06: one eager reader, opened after the daemon reported
@@ -192,7 +199,12 @@ impl ReadSet {
         let (index, result) = match candidate.filter(|(_, reader)| reader.usable()) {
             Some((index, reader)) => {
                 self.counts.readers_reused.fetch_add(1, Ordering::Relaxed);
-                let session = ReadSession::new(index, reader, self.counts.clone());
+                let session = ReadSession::with_spawner(
+                    index,
+                    reader,
+                    self.counts.clone(),
+                    self.slot_spawner.get().cloned(),
+                );
                 (index, Ok(Arc::new(session)))
             }
             None => {
@@ -218,10 +230,11 @@ impl ReadSet {
                     if reader.storage.policy() != self.policy {
                         return Err(StorageError::Integrity("Workspace reader policy"));
                     }
-                    Ok(Arc::new(ReadSession::new(
+                    Ok(Arc::new(ReadSession::with_spawner(
                         index,
                         reader,
                         self.counts.clone(),
+                        self.slot_spawner.get().cloned(),
                     )))
                 });
                 (index, result)
@@ -294,7 +307,12 @@ impl ReadSet {
                 "control reader policy",
             ))));
         }
-        let session = Arc::new(ReadSession::new(0, reader, self.counts.clone()));
+        let session = Arc::new(ReadSession::with_spawner(
+            0,
+            reader,
+            self.counts.clone(),
+            self.slot_spawner.get().cloned(),
+        ));
         let mut state = self
             .state
             .lock()

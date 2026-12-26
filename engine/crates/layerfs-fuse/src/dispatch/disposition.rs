@@ -1,10 +1,9 @@
 //! Fixed startup resources and exact terminal request/worker dispositions.
 use std::{any::Any, error::Error, fmt, future::Future, pin::Pin};
 
-/// Plain receive workers per Workspace. Two lets one request proceed while
-/// another waits on a Store read; a second worker also contends for the one
-/// Workspace lock, so more workers slow writers of the same Workspace.
-pub const RECEIVE_SLOTS: usize = 2;
+/// Plain receive workers per Workspace. Eight lets concurrent FUSE requests
+/// proceed across pooled Store readers while others wait on Store or R2 I/O.
+pub const RECEIVE_SLOTS: usize = 8;
 /// Largest input a FUSE request carries: this router's own write and read
 /// window plus room for its headers. It stays the 128 KiB window the mount
 /// negotiates as `max_write`, independent of the larger NFS transfer window:

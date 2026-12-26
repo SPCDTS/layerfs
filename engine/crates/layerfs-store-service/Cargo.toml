@@ -85,6 +85,10 @@ path = "tests/standalone/allocators_raced_b.rs"
 name = "allocators_raced_c"
 path = "tests/standalone/allocators_raced_c.rs"
 
+[[test]]
+name = "read_session_concurrency"
+path = "tests/standalone/read_session_concurrency.rs"
+
 [features]
 # Test-only fault switches for reclaim thread panic recovery tests (#214).
 # Never a default feature; checked by the boundary guard.

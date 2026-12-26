@@ -2,14 +2,26 @@
 use crate::store::{handle::Counts, PortError, ReadAdmissionError};
 use layerfs_content::ObjectId;
 use layerfs_history::{BranchId, BranchSnapshot, HistoryCatalog};
-use layerfs_storage::{read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage};
+use layerfs_storage::{
+    read::CapturedLocators, Diagnostics, KeptReads, ReadCache, Storage, StorageResult,
+};
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, OnceLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+/// Maximum pooled `(StoreReader, KeptReads)` slots per `ReadSession`, matching
+/// `LocalCatalog`'s 8 WAL reader connections.
+pub(crate) const MAX_KEPT_SLOTS: usize = 8;
+
+/// Optional factory creating additional derived `StoreReader` slots for
+/// concurrent storage reads within one `ReadSession` (e.g. Cloudflare's
+/// `derive_read_only()`, which shares the same `LocalCatalog`, `PackCache`,
+/// `DoClient`, and `S3Client` with zero extra connections or round trips).
+pub(crate) type ReaderSpawner = Arc<dyn Fn() -> StorageResult<StoreReader> + Send + Sync>;
 
 pub struct StoreReader {
     pub(crate) storage: Storage,
@@ -60,50 +72,161 @@ impl Drop for StoreReader {
     }
 }
 
-struct State {
-    reader: Option<StoreReader>,
-    /// A Workspace reader's storage caches, kept across its demands for as
-    /// long as it is mounted (see [`ReadSession::cached`]).
+struct ReaderSlot {
+    reader: StoreReader,
+    /// This slot's kept storage caches, reused across ordinary demands for as
+    /// long as it stays within [`KeptReads::ORDINARY_BYTES`].
     cache: Option<KeptReads>,
+    is_primary: bool,
 }
+
+struct Pool {
+    slots: Vec<ReaderSlot>,
+    history: Option<Arc<dyn HistoryCatalog>>,
+    total_slots: usize,
+    in_flight: usize,
+    stopped: bool,
+}
+
 pub(crate) struct ReadSession {
     pub index: usize,
-    state: Mutex<State>,
+    reopens: bool,
+    spawner: Option<ReaderSpawner>,
+    pool: Mutex<Pool>,
+    ready: Condvar,
     counts: Arc<Counts>,
     failure: OnceLock<Arc<PortError>>,
     pub requests: AtomicU64,
     pub wait_ns: AtomicU64,
 }
+
+struct SlotGuard<'a> {
+    session: &'a ReadSession,
+    slot: Option<ReaderSlot>,
+}
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.session
+                .failure
+                .get_or_init(|| Arc::new(PortError::Poisoned));
+        }
+        let Some(mut slot) = self.slot.take() else {
+            return;
+        };
+        let mut to_drop = None;
+        {
+            let mut pool = self.session.pool.lock().unwrap_or_else(|p| p.into_inner());
+            pool.in_flight -= 1;
+            let quarantined = self.session.failure.get().is_some();
+            if pool.stopped && !quarantined {
+                slot.cache = None;
+                if slot.is_primary {
+                    pool.slots.push(slot);
+                } else {
+                    pool.total_slots -= 1;
+                    to_drop = Some(slot);
+                }
+            } else {
+                pool.slots.push(slot);
+            }
+            if (pool.stopped && pool.in_flight == 0) || quarantined {
+                self.session.ready.notify_all();
+            } else {
+                self.session.ready.notify_one();
+            }
+        }
+        drop(to_drop);
+    }
+}
+
+struct ReservationGuard<'a> {
+    session: &'a ReadSession,
+    active: bool,
+}
+impl Drop for ReservationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if std::thread::panicking() {
+            self.session
+                .failure
+                .get_or_init(|| Arc::new(PortError::Poisoned));
+        }
+        let quarantined = self.session.failure.get().is_some();
+        let mut pool = self.session.pool.lock().unwrap_or_else(|p| p.into_inner());
+        pool.total_slots -= 1;
+        pool.in_flight -= 1;
+        if (pool.stopped && pool.in_flight == 0) || quarantined {
+            self.session.ready.notify_all();
+        } else {
+            self.session.ready.notify_one();
+        }
+    }
+}
+
+struct HistoryGuard<'a>(&'a ReadSession);
+impl Drop for HistoryGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.failure.get_or_init(|| Arc::new(PortError::Poisoned));
+        }
+        let quarantined = self.0.failure.get().is_some();
+        let mut pool = self.0.pool.lock().unwrap_or_else(|p| p.into_inner());
+        pool.in_flight -= 1;
+        if (pool.stopped && pool.in_flight == 0) || quarantined {
+            self.0.ready.notify_all();
+        }
+    }
+}
+
+fn is_explicit_oversized(budget: usize) -> bool {
+    budget != usize::MAX && budget > KeptReads::ORDINARY_BYTES
+}
+
 impl ReadSession {
     pub fn new(index: usize, reader: StoreReader, counts: Arc<Counts>) -> Self {
+        Self::with_spawner(index, reader, counts, None)
+    }
+    pub fn with_spawner(
+        index: usize,
+        reader: StoreReader,
+        counts: Arc<Counts>,
+        spawner: Option<ReaderSpawner>,
+    ) -> Self {
+        let reopens = reader.reopens;
+        let history = reader.history.clone();
         Self {
             index,
-            state: Mutex::new(State {
-                reader: Some(reader),
-                cache: None,
+            reopens,
+            spawner,
+            pool: Mutex::new(Pool {
+                slots: vec![ReaderSlot {
+                    reader,
+                    cache: None,
+                    is_primary: true,
+                }],
+                history: Some(history),
+                total_slots: 1,
+                in_flight: 0,
+                stopped: false,
             }),
+            ready: Condvar::new(),
             counts,
             failure: OnceLock::new(),
             requests: AtomicU64::new(0),
             wait_ns: AtomicU64::new(0),
         }
     }
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, Arc<PortError>> {
-        self.state.lock().map_err(|_| {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Pool>, Arc<PortError>> {
+        self.pool.lock().map_err(|_| {
             self.failure
                 .get_or_init(|| Arc::new(PortError::Poisoned))
                 .clone()
         })
     }
-
-    fn attempt<T>(
-        &self,
-        call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
-    ) -> Result<T, Arc<PortError>> {
-        let before = Instant::now();
-        let mut state = self.lock()?;
-        let State { reader, cache } = &mut *state;
-        let waited = before.elapsed();
+    fn record_wait(&self, waited: Duration) {
         layerfs_telemetry::timer::waits::add(
             layerfs_telemetry::timer::waits::Wait::ReadSession,
             waited,
@@ -112,18 +235,132 @@ impl ReadSession {
             waited.as_nanos().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
-        if let Some(error) = self.failure.get() {
-            return Err(error.clone());
+    }
+    fn checkout(&self) -> Result<SlotGuard<'_>, Arc<PortError>> {
+        let before = Instant::now();
+        let mut pool = self.lock()?;
+        loop {
+            if let Some(error) = self.failure.get() {
+                self.record_wait(before.elapsed());
+                return Err(error.clone());
+            }
+            if pool.stopped {
+                self.record_wait(before.elapsed());
+                return Err(Arc::new(PortError::ReadAdmission(
+                    ReadAdmissionError::Stopped,
+                )));
+            }
+            if let Some(slot) = pool.slots.pop() {
+                pool.in_flight += 1;
+                drop(pool);
+                self.record_wait(before.elapsed());
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                return Ok(SlotGuard {
+                    session: self,
+                    slot: Some(slot),
+                });
+            }
+            if let Some(spawner) = &self.spawner {
+                if pool.total_slots < MAX_KEPT_SLOTS {
+                    pool.total_slots += 1;
+                    pool.in_flight += 1;
+                    let spawner = spawner.clone();
+                    drop(pool);
+                    let mut reservation = ReservationGuard {
+                        session: self,
+                        active: true,
+                    };
+                    let reader = spawner().map_err(|error| {
+                        let error = Arc::new(PortError::Storage(error));
+                        if uncertain(&error) && !self.reopens {
+                            let first = self.failure.get_or_init(|| error).clone();
+                            self.ready.notify_all();
+                            first
+                        } else {
+                            error
+                        }
+                    })?;
+                    reservation.active = false;
+                    let guard = SlotGuard {
+                        session: self,
+                        slot: Some(ReaderSlot {
+                            reader,
+                            cache: None,
+                            is_primary: false,
+                        }),
+                    };
+                    self.record_wait(before.elapsed());
+                    if let Some(error) = self.failure.get() {
+                        return Err(error.clone());
+                    }
+                    let stopped = self.lock()?.stopped;
+                    if stopped {
+                        return Err(Arc::new(PortError::ReadAdmission(
+                            ReadAdmissionError::Stopped,
+                        )));
+                    }
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    return Ok(guard);
+                }
+            }
+            pool = self.ready.wait(pool).map_err(|_| {
+                self.failure
+                    .get_or_init(|| Arc::new(PortError::Poisoned))
+                    .clone()
+            })?;
         }
-        let reader = reader
-            .as_ref()
-            .ok_or_else(|| Arc::new(PortError::ReadAdmission(ReadAdmissionError::Stopped)))?;
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        let reopens = reader.reopens;
-        call(reader, cache, &self.counts).map_err(|error| {
+    }
+
+    fn attempt<T>(
+        &self,
+        call: impl FnOnce(&StoreReader, &mut Option<KeptReads>, &Counts) -> Result<T, PortError>,
+    ) -> Result<T, Arc<PortError>> {
+        let mut guard = self.checkout()?;
+        let slot = guard.slot.as_mut().expect("checked-out slot present");
+        let reopens = slot.reader.reopens;
+        call(&slot.reader, &mut slot.cache, &self.counts).map_err(|error| {
             let error = Arc::new(error);
             if uncertain(&error) && !reopens {
-                self.failure.get_or_init(|| error).clone()
+                let first = self.failure.get_or_init(|| error).clone();
+                self.ready.notify_all();
+                first
+            } else {
+                error
+            }
+        })
+    }
+
+    fn attempt_history<T>(
+        &self,
+        call: impl FnOnce(&dyn HistoryCatalog) -> Result<T, PortError>,
+    ) -> Result<T, Arc<PortError>> {
+        let before = Instant::now();
+        let history = {
+            let mut pool = self.lock()?;
+            self.record_wait(before.elapsed());
+            if let Some(error) = self.failure.get() {
+                return Err(error.clone());
+            }
+            if pool.stopped {
+                return Err(Arc::new(PortError::ReadAdmission(
+                    ReadAdmissionError::Stopped,
+                )));
+            }
+            let history = pool
+                .history
+                .clone()
+                .ok_or_else(|| Arc::new(PortError::ReadAdmission(ReadAdmissionError::Stopped)))?;
+            pool.in_flight += 1;
+            history
+        };
+        let _guard = HistoryGuard(self);
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        call(history.as_ref()).map_err(|error| {
+            let error = Arc::new(error);
+            if uncertain(&error) && !self.reopens {
+                let first = self.failure.get_or_init(|| error).clone();
+                self.ready.notify_all();
+                first
             } else {
                 error
             }
@@ -131,17 +368,37 @@ impl ReadSession {
     }
     /// One object demand within `budget` canonical bytes, refused before
     /// any fetch otherwise (#272; `usize::MAX` for the Store's own bound).
+    /// Explicit oversized demands (`budget != usize::MAX && budget >
+    /// KeptReads::ORDINARY_BYTES`) bypass the slot's kept cache so reading a
+    /// large asset leaves every warm cache slot intact.
     pub fn objects(
         &self,
         ids: &[ObjectId],
         captured: Option<&Arc<CapturedLocators>>,
         budget: usize,
     ) -> Result<Vec<Vec<u8>>, Arc<PortError>> {
+        let bypass = is_explicit_oversized(budget);
         self.attempt(|handle, cache, counts| {
             counts.objects.fetch_add(1, Ordering::Relaxed);
             counts
                 .object_ids
                 .fetch_add(ids.len() as u64, Ordering::Relaxed);
+            if bypass {
+                return match captured {
+                    Some(locators) => {
+                        let mut scratch = KeptReads::new();
+                        handle
+                            .storage
+                            .read_captured_kept(&mut scratch, ids, locators, budget)
+                            .map_err(PortError::Storage)
+                    }
+                    None => handle
+                        .storage
+                        .reader()
+                        .and_then(|reader| reader.read_objects_within(ids, budget))
+                        .map_err(PortError::Storage),
+                };
+            }
             self.cached(cache, |cache| match (cache, captured) {
                 (Some(cache), Some(locators)) => handle
                     .storage
@@ -151,7 +408,7 @@ impl ReadSession {
             })
         })
     }
-    /// Per-object results using the mounted reader's ordinary kept pack cache.
+    /// Per-object results using the checked-out slot's ordinary kept pack cache.
     pub fn objects_each(
         &self,
         ids: &[ObjectId],
@@ -167,8 +424,8 @@ impl ReadSession {
             })
         })
     }
-    /// [`Self::objects`] through a caller's caches; the lock is held for
-    /// this one demand only.
+    /// [`Self::objects`] through a caller's caches; the slot is checked out
+    /// for this one demand only.
     pub fn objects_with(
         &self,
         cache: &mut ReadCache,
@@ -235,8 +492,8 @@ impl ReadSession {
                 .map_err(PortError::Storage)
         })
     }
-    /// [`Self::file_lengths`] through a caller's caches (#818 R4); the lock
-    /// is held for this one demand only.
+    /// [`Self::file_lengths`] through a caller's caches (#818 R4); the slot
+    /// is checked out for this one demand only.
     pub fn lengths_with(
         &self,
         cache: &mut ReadCache,
@@ -265,19 +522,13 @@ impl ReadSession {
             })
         })
     }
-    /// One demand through this session's kept caches. A Workspace reader
-    /// keeps one [`KeptReads`] from its first demand until it is released,
-    /// so a later demand reuses the pack bodies, decoded groups and pooled
-    /// values an earlier one read instead of a fresh reader's. Its rows never
-    /// change once visible and every object is authenticated as before; it
-    /// keeps only what was read, never an absence. It is kept only after a
+    /// One demand through this slot's kept caches. Each Workspace reader slot
+    /// keeps one [`KeptReads`] across its demands so later demands reuse pack
+    /// bodies, decoded groups and pooled values. It is kept only after a
     /// demand that succeeded and left at most [`KeptReads::ORDINARY_BYTES`]
-    /// (3 MiB; each demand's decode arena is its own, as before); otherwise
-    /// it is dropped and the
-    /// next demand starts empty. Session 0 is the Store's control reader
-    /// (`ReadSet::new`), which serves every SDK call and Store-level
-    /// operation: it keeps none, and each of its demands reads through a
-    /// fresh reader as before.
+    /// (3 MiB); otherwise only *this* slot's cache is dropped without wiping
+    /// any other warm pooled slot. Session 0 is the Store's control reader
+    /// (`ReadSet::new`), which keeps none.
     fn cached<T>(
         &self,
         slot: &mut Option<KeptReads>,
@@ -298,9 +549,8 @@ impl ReadSession {
         &self,
         branch: BranchId,
     ) -> Result<Option<(BranchSnapshot, layerfs_history::HistoryName)>, Arc<PortError>> {
-        self.attempt(|handle, _, _| {
-            handle
-                .history
+        self.attempt_history(|history| {
+            history
                 .branch_snapshot_with_stack_name(branch)
                 .map_err(PortError::History)
         })
@@ -312,9 +562,8 @@ impl ReadSession {
         project: &layerfs_history::HistoryName,
         branch: &layerfs_history::HistoryName,
     ) -> Result<layerfs_history::NamedSnapshot, Arc<PortError>> {
-        self.attempt(|handle, _, _| {
-            handle
-                .history
+        self.attempt_history(|history| {
+            history
                 .branch_snapshot_named(project, branch)
                 .map_err(PortError::History)
         })
@@ -324,27 +573,52 @@ impl ReadSession {
         &self,
         lookup: impl FnOnce(&dyn HistoryCatalog) -> layerfs_history::HistoryResult<T>,
     ) -> Result<T, Arc<PortError>> {
-        self.attempt(|handle, _, _| lookup(handle.history.as_ref()).map_err(PortError::History))
+        self.attempt_history(|history| lookup(history).map_err(PortError::History))
     }
     pub fn close(&self) -> Result<(), Arc<PortError>> {
         self.release().map(drop)
     }
-    /// Closes this session and hands back its reader, which served without
-    /// a failure; a failed or poisoned session keeps its cause and gives none.
+    /// Closes this session, waits for any in-flight reads to finish, drops
+    /// derived extra slots outside the lock, and hands back the primary reader.
+    /// A failed or poisoned session keeps its cause and gives none.
     pub fn release(&self) -> Result<Option<StoreReader>, Arc<PortError>> {
-        let mut state = self.lock()?;
-        if let Some(cause) = self.failure.get() {
-            return Err(cause.clone());
-        }
-        state.cache = None;
-        Ok(state.reader.take())
+        let (primary, extras) = {
+            let mut pool = self.lock()?;
+            pool.stopped = true;
+            self.ready.notify_all();
+            while pool.in_flight > 0 {
+                pool = self.ready.wait(pool).map_err(|_| {
+                    self.failure
+                        .get_or_init(|| Arc::new(PortError::Poisoned))
+                        .clone()
+                })?;
+            }
+            if let Some(cause) = self.failure.get() {
+                return Err(cause.clone());
+            }
+            pool.history = None;
+            let mut primary = None;
+            let mut extras = Vec::new();
+            for mut slot in pool.slots.drain(..) {
+                slot.cache = None;
+                if slot.is_primary {
+                    primary = Some(slot.reader);
+                } else {
+                    extras.push(slot.reader);
+                }
+            }
+            pool.total_slots = 0;
+            (primary, extras)
+        };
+        drop(extras);
+        Ok(primary)
     }
     pub fn quarantined(&self) -> bool {
-        self.failure.get().is_some() || self.state.is_poisoned()
+        self.failure.get().is_some() || self.pool.is_poisoned()
     }
     pub fn failure(&self) -> Option<Arc<PortError>> {
         self.failure.get().cloned().or_else(|| {
-            self.state.is_poisoned().then(|| {
+            self.pool.is_poisoned().then(|| {
                 self.failure
                     .get_or_init(|| Arc::new(PortError::Poisoned))
                     .clone()
@@ -352,12 +626,12 @@ impl ReadSession {
         })
     }
     pub fn diagnostics(&self) -> Option<Diagnostics> {
-        self.state
-            .try_lock()
-            .ok()?
-            .reader
-            .as_ref()
-            .map(|r| r.storage.diagnostics())
+        let pool = self.pool.try_lock().ok()?;
+        pool.slots
+            .iter()
+            .find(|slot| slot.is_primary)
+            .or_else(|| pool.slots.first())
+            .map(|slot| slot.reader.storage.diagnostics())
     }
 }
 fn uncertain(error: &PortError) -> bool {
