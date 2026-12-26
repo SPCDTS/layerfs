@@ -670,6 +670,26 @@ pub mod cloudflare {
     pub struct TestDoClient(client::DoClient);
 
     impl TestDoClient {
+        /// Opens a test client with explicit `io_timeout` and optional `location_hint`.
+        pub fn new_with_location_hint(
+            worker_url: &str,
+            store_key: &str,
+            worker_token: &str,
+            io_timeout: Duration,
+            location_hint: Option<&str>,
+        ) -> Result<Self, String> {
+            client::DoClient::new_with_location_hint(
+                worker_url,
+                store_key,
+                worker_token,
+                Duration::from_secs(2),
+                io_timeout,
+                location_hint,
+            )
+            .map(Self)
+            .map_err(|e| format!("{e:?}"))
+        }
+
         /// Opens a test client with explicit `io_timeout`.
         pub fn new(
             worker_url: &str,

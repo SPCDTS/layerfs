@@ -36,6 +36,33 @@ impl WireError {
     }
 }
 
+pub(crate) const VALID_LOCATION_HINTS: &[&str] = &[
+    "wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me",
+];
+
+pub(crate) fn validate_location_hint(raw: &str) -> Result<String, DoError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if VALID_LOCATION_HINTS.contains(&normalized.as_str()) {
+        Ok(normalized)
+    } else {
+        Err(DoError::Invalid(format!(
+            "invalid location hint {raw:?}; expected one of wnam|enam|sam|weur|eeur|apac|oc|afr|me"
+        )))
+    }
+}
+
+fn extract_location_query(query: &str) -> Result<Option<String>, DoError> {
+    let mut found = None;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "location" {
+                found = Some(validate_location_hint(v)?);
+            }
+        }
+    }
+    Ok(found)
+}
+
 pub(super) fn parse_endpoint(raw: &str) -> Result<Endpoint, DoError> {
     let invalid = || DoError::Invalid(format!("invalid worker_url {raw:?}"));
     let (rest, tls) = if let Some(rest) = raw.strip_prefix("https://") {
@@ -45,8 +72,12 @@ pub(super) fn parse_endpoint(raw: &str) -> Result<Endpoint, DoError> {
     } else {
         return Err(invalid());
     };
+    let (rest_no_query, location_hint) = match rest.split_once('?') {
+        Some((before, query)) => (before, extract_location_query(query)?),
+        None => (rest, None),
+    };
     let default_port = if tls { 443 } else { 80 };
-    let (authority, base_path) = match rest.split_once('/') {
+    let (authority, base_path) = match rest_no_query.split_once('/') {
         Some((auth, path)) => {
             let trimmed = path.trim_end_matches('/');
             let base = if trimmed.is_empty() {
@@ -56,7 +87,7 @@ pub(super) fn parse_endpoint(raw: &str) -> Result<Endpoint, DoError> {
             };
             (auth, base)
         }
-        None => (rest, String::new()),
+        None => (rest_no_query, String::new()),
     };
     if authority.is_empty() || authority.contains('@') {
         return Err(invalid());
@@ -84,6 +115,7 @@ pub(super) fn parse_endpoint(raw: &str) -> Result<Endpoint, DoError> {
         host_header: authority.to_owned(),
         base_path,
         tls,
+        location_hint,
     })
 }
 

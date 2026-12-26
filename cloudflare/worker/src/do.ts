@@ -4,7 +4,7 @@ import {
   appendChange,
   DEFAULT_INLINE_SYNC_LIMIT,
   MAX_INLINE_SYNC_BYTES,
-  readSyncPage,
+  readSyncPageRaw,
   readSyncPageWithMeta,
 } from "./changelog";
 import {
@@ -42,7 +42,26 @@ import {
   SCHEMA_VERSION,
   SERVER_VERSION,
 } from "./schema";
-import { createSnapshot, fetchSnapshotStream } from "./snapshot";
+import {
+  AUTO_SNAPSHOT_COMPACT_WINDOW,
+  createSnapshot,
+  fetchSnapshotStream,
+  MAX_SYNC_CAPTURE_BYTES,
+} from "./snapshot";
+
+export const DEFAULT_AUTO_SNAPSHOT_INTERVAL = 256;
+export const AUTO_SNAPSHOT_DELAY_MS = 5_000;
+
+async function scheduleAlarmEarliest(
+  ctx: DurableObjectState,
+  targetMs: number,
+): Promise<void> {
+  const existing = await ctx.storage.getAlarm();
+  if (existing !== null && existing <= targetMs) {
+    return;
+  }
+  await ctx.storage.setAlarm(targetMs);
+}
 import {
   asRecord,
   bytesEqual,
@@ -85,6 +104,7 @@ async function readJsonBody(request: Request): Promise<unknown> {
 
 export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
   private snapshotMutationGate: Promise<void> | null = null;
+  private snapshotInFlight: Promise<void> | null = null;
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -96,6 +116,88 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
   private async waitForSnapshotGate(): Promise<void> {
     while (this.snapshotMutationGate) {
       await this.snapshotMutationGate;
+    }
+  }
+
+  private autoSnapshotInterval(): number {
+    const raw = this.env.LAYERFS_AUTO_SNAPSHOT_INTERVAL;
+    if (raw === undefined || raw.trim().length === 0) {
+      return DEFAULT_AUTO_SNAPSHOT_INTERVAL;
+    }
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      return DEFAULT_AUTO_SNAPSHOT_INTERVAL;
+    }
+    return parsed;
+  }
+
+  private shouldAutoSnapshot(interval: number): boolean {
+    if (interval <= 0) {
+      return false;
+    }
+    const rows = this.ctx.storage.sql
+      .exec<{ head_seq: number; snapshot_seq: number }>(
+        "SELECT head_seq, snapshot_seq FROM cf_store_meta WHERE id = 1",
+      )
+      .toArray();
+    return rows.length > 0 && rows[0].head_seq - rows[0].snapshot_seq >= interval;
+  }
+
+  private hasActiveGcRun(): boolean {
+    const rows = this.ctx.storage.sql
+      .exec<{ state: string }>("SELECT state FROM gc_run WHERE id = 1")
+      .toArray();
+    return rows.length > 0 && rows[0].state !== "idle";
+  }
+
+  private async maybeScheduleAutoSnapshot(): Promise<void> {
+    const interval = this.autoSnapshotInterval();
+    if (!this.shouldAutoSnapshot(interval)) {
+      return;
+    }
+    await scheduleAlarmEarliest(this.ctx, Date.now() + AUTO_SNAPSHOT_DELAY_MS);
+  }
+
+  private async runSnapshotWithGate(
+    compact: boolean,
+    compactWindow = 0,
+  ): Promise<Awaited<ReturnType<typeof createSnapshot>>> {
+    await this.waitForSnapshotGate();
+    while (this.snapshotInFlight) {
+      await this.snapshotInFlight;
+    }
+    let unlockGate!: () => void;
+    const gatePromise = new Promise<void>((resolve) => {
+      unlockGate = resolve;
+    });
+    this.snapshotMutationGate = gatePromise;
+    let released = false;
+    const releaseGate = (): void => {
+      if (!released) {
+        released = true;
+        if (this.snapshotMutationGate === gatePromise) {
+          this.snapshotMutationGate = null;
+        }
+        unlockGate();
+      }
+    };
+    const snapPromise = createSnapshot(
+      this.ctx,
+      this.env.PACKS_BUCKET,
+      compact,
+      releaseGate,
+      MAX_SYNC_CAPTURE_BYTES,
+      compactWindow,
+    );
+    this.snapshotInFlight = snapPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    try {
+      return await snapPromise;
+    } finally {
+      releaseGate();
+      this.snapshotInFlight = null;
     }
   }
 
@@ -524,14 +626,18 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
       if (method === "POST" && path === "/v1/open") {
         const body = await readJsonBody(request);
         const bodyRec = asRecord(body, "open");
-        if (
+        const wroteOpen =
           bodyRec.discover !== true &&
           ((bodyRec.reserve !== undefined && bodyRec.reserve !== null) ||
-            (bodyRec.lease !== undefined && bodyRec.lease !== null))
-        ) {
+            (bodyRec.lease !== undefined && bodyRec.lease !== null));
+        if (wroteOpen) {
           await this.waitForSnapshotGate();
         }
-        return this.handleOpen(body, startMs);
+        const resp = this.handleOpen(body, startMs);
+        if (wroteOpen && resp.ok) {
+          await this.maybeScheduleAutoSnapshot();
+        }
+        return resp;
       }
 
       if (method === "GET" && path === "/v1/sync") {
@@ -542,40 +648,22 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         if (!Number.isFinite(afterSeq) || !Number.isFinite(limit)) {
           throw new StoreHttpError(400, "invalid_input", "after_seq and limit must be integers");
         }
-        const page = readSyncPage(this.ctx.storage.sql, afterSeq, limit);
-        return jsonResponse(200, { ...page }, page.head_seq, page.incarnation);
+        const page = readSyncPageRaw(this.ctx.storage.sql, afterSeq, limit);
+        return new Response(page.body, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Layerfs-Seq": String(page.head_seq),
+            "X-Layerfs-Incarnation": String(page.incarnation),
+          },
+        });
       }
 
       if (method === "POST" && path === "/v1/snapshot") {
         const body = asRecord(await readJsonBody(request), "snapshot");
         const compact = body.compact === true;
-        await this.waitForSnapshotGate();
-        let unlockGate!: () => void;
-        const gatePromise = new Promise<void>((resolve) => {
-          unlockGate = resolve;
-        });
-        this.snapshotMutationGate = gatePromise;
-        let released = false;
-        const releaseGate = (): void => {
-          if (!released) {
-            released = true;
-            if (this.snapshotMutationGate === gatePromise) {
-              this.snapshotMutationGate = null;
-            }
-            unlockGate();
-          }
-        };
-        try {
-          const snap = await createSnapshot(
-            this.ctx,
-            this.env.PACKS_BUCKET,
-            compact,
-            releaseGate,
-          );
-          return jsonResponse(200, snap, snap.head_seq, snap.incarnation);
-        } finally {
-          releaseGate();
-        }
+        const snap = await this.runSnapshotWithGate(compact, 0);
+        return jsonResponse(200, snap, snap.head_seq, snap.incarnation);
       }
 
       if (method === "GET" && path === "/v1/snapshot") {
@@ -621,7 +709,9 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
       if (method === "POST" && path === "/v1/reserve") {
         const body = await readJsonBody(request);
         await this.waitForSnapshotGate();
-        return this.handleReserve(body, startMs);
+        const resp = this.handleReserve(body, startMs);
+        await this.maybeScheduleAutoSnapshot();
+        return resp;
       }
 
       if (method === "POST" && path === "/v1/lane/hold") {
@@ -630,6 +720,9 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         const res = this.ctx.storage.transactionSync(() =>
           holdLane(this.ctx.storage.sql, body, startMs),
         );
+        if (res.change_entries.length > 0) {
+          await this.maybeScheduleAutoSnapshot();
+        }
         return jsonResponse(200, res, res.head_seq, res.incarnation);
       }
 
@@ -648,6 +741,9 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         const res = this.ctx.storage.transactionSync(() =>
           publishBatch(this.ctx.storage.sql, body, startMs),
         );
+        if (res.change_entries.length > 0) {
+          await this.maybeScheduleAutoSnapshot();
+        }
         return jsonResponse(200, res, res.head_seq, res.incarnation);
       }
 
@@ -655,6 +751,9 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         const body = await readJsonBody(request);
         await this.waitForSnapshotGate();
         const res = runFusedCommit(this.ctx, body, startMs);
+        if (res.status === 200) {
+          await this.maybeScheduleAutoSnapshot();
+        }
         return jsonResponse(res.status, res.body, res.headSeq, res.incarnation);
       }
 
@@ -686,6 +785,9 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
           startMs,
           () => this.waitForSnapshotGate(),
         );
+        if (res.status === 200) {
+          await this.maybeScheduleAutoSnapshot();
+        }
         return jsonResponse(res.status, res.body, res.headSeq, res.incarnation);
       }
 
@@ -702,6 +804,9 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
         const body = await readJsonBody(request);
         await this.waitForSnapshotGate();
         const res = executeHistoryOp(this.ctx, body, startMs);
+        if (res.change_entries.length > 0) {
+          await this.maybeScheduleAutoSnapshot();
+        }
         return jsonResponse(200, res, res.head_seq, res.incarnation);
       }
 
@@ -774,15 +879,38 @@ export class LayerfsStoreDO extends DurableObject<WorkerEnv> {
   }
 
   override async alarm(): Promise<void> {
-    await this.waitForSnapshotGate();
     const defaultGrace = this.env.LAYERFS_GC_GRACE_MS
       ? Number.parseInt(this.env.LAYERFS_GC_GRACE_MS, 10)
       : DEFAULT_GC_GRACE_MS;
-    await runGcAlarmStep(
-      this.ctx,
-      this.env.PACKS_BUCKET,
-      Number.isFinite(defaultGrace) ? defaultGrace : DEFAULT_GC_GRACE_MS,
-      Date.now(),
-    );
+    const graceMs = Number.isFinite(defaultGrace) ? defaultGrace : DEFAULT_GC_GRACE_MS;
+
+    if (this.hasActiveGcRun()) {
+      await this.waitForSnapshotGate();
+      while (this.snapshotInFlight) {
+        await this.snapshotInFlight;
+      }
+      await runGcAlarmStep(this.ctx, this.env.PACKS_BUCKET, graceMs, Date.now());
+    }
+
+    const interval = this.autoSnapshotInterval();
+    if (
+      !this.hasActiveGcRun() &&
+      interval > 0 &&
+      this.shouldAutoSnapshot(interval) &&
+      !this.snapshotInFlight
+    ) {
+      try {
+        await this.runSnapshotWithGate(true, AUTO_SNAPSHOT_COMPACT_WINDOW);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "unknown auto-snapshot error";
+        logEvent("error", "auto_snapshot_failed", { error: msg });
+      }
+    }
+
+    if (this.hasActiveGcRun()) {
+      await scheduleAlarmEarliest(this.ctx, Date.now() + 10);
+    } else if (interval > 0 && this.shouldAutoSnapshot(interval)) {
+      await scheduleAlarmEarliest(this.ctx, Date.now() + AUTO_SNAPSHOT_DELAY_MS);
+    }
   }
 }

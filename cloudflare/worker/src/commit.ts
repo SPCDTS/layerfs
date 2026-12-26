@@ -399,12 +399,14 @@ export function runFusedCommit(
       }
 
       let pubPayload: Record<string, unknown> | null = null;
+      let pubPublishedSeq: number | null = null;
       if (validatedTail) {
         const applied = applyValidatedPublication(sql, validatedTail, nowMs, false);
         if (applied.lost.length > 0) {
           throw new FusedRaceAbort("publication_lost", applied.lost);
         }
         pubPayload = applied.payload;
+        pubPublishedSeq = applied.publishedSeq;
       }
 
       const insertedHints = insertBindingHintBlocks(sql, hintBlocks);
@@ -543,6 +545,9 @@ export function runFusedCommit(
         },
         nowMs,
       );
+      if (pubPublishedSeq !== null && change.seq !== pubPublishedSeq) {
+        throw new StoreHttpError(500, "integrity", "fused published_seq did not match change_log.seq");
+      }
 
       const changeEntries: ChangeEntry[] = [change];
       let headSeq = change.seq;

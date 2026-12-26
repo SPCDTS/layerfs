@@ -1,5 +1,5 @@
 import { deriveAncestorsForBatch, ObjectPublishCandidate } from "./ancestors";
-import { appendChange } from "./changelog";
+import { appendChange, nextChangeSeq } from "./changelog";
 import { wasmValidatePackDirectory } from "./wasm";
 import {
   insertRowsChunked,
@@ -249,6 +249,7 @@ export function validatePublicationInput(raw: PublicationInput): ValidatedPublic
 export interface AppliedPublication {
   lost: string[];
   insertedCount: number;
+  publishedSeq: number;
   changeEntry: ChangeEntry | null;
   payload: Record<string, unknown>;
 }
@@ -292,6 +293,7 @@ export function applyValidatedPublication(
   nowMs: number,
   emitChange = true,
 ): AppliedPublication {
+  const publishedSeq = nextChangeSeq(sql);
   const newPacks: ParsedPackRow[] = [];
   if (batch.packs.length > 0) {
     const existingPacks = selectByKeysChunked<
@@ -324,10 +326,10 @@ export function applyValidatedPublication(
     }
     insertRowsChunked(
       sql,
-      "INSERT INTO pack (pack_id, domain, digest, length, directory)",
-      5,
+      "INSERT INTO pack (pack_id, domain, digest, length, directory, published_seq)",
+      6,
       newPacks,
-      (p) => [p.packId, p.domain, toSqlBlob(p.digest), p.length, toSqlBlob(p.directory)],
+      (p) => [p.packId, p.domain, toSqlBlob(p.digest), p.length, toSqlBlob(p.directory), publishedSeq],
     );
   }
 
@@ -351,8 +353,8 @@ export function applyValidatedPublication(
     }
     insertRowsChunked(
       sql,
-      "INSERT INTO object_location (object_id, role, canonical_length, pack_id, group_number, record_number, ancestors)",
-      7,
+      "INSERT INTO object_location (object_id, role, canonical_length, pack_id, group_number, record_number, ancestors, published_seq)",
+      8,
       winners,
       (w) => [
         toSqlBlob(w.candidate.objectId),
@@ -362,6 +364,7 @@ export function applyValidatedPublication(
         w.candidate.groupNumber,
         w.candidate.recordNumber,
         toOptSqlBlob(w.ancestors),
+        publishedSeq,
       ],
     );
   }
@@ -370,10 +373,10 @@ export function applyValidatedPublication(
     checkInodeValueOverlapChunked(sql, batch.inodeValues);
     insertRowsChunked(
       sql,
-      "INSERT INTO inode_value_block (first_ordinal, last_ordinal, body)",
-      3,
+      "INSERT INTO inode_value_block (first_ordinal, last_ordinal, body, published_seq)",
+      4,
       batch.inodeValues,
-      (b) => [b.firstOrdinal, b.lastOrdinal, toSqlBlob(b.body)],
+      (b) => [b.firstOrdinal, b.lastOrdinal, toSqlBlob(b.body), publishedSeq],
     );
   }
 
@@ -496,10 +499,14 @@ export function applyValidatedPublication(
 
   const changeEntry =
     emitChange && hasMutation ? appendChange(sql, "publish", changePayload, nowMs) : null;
+  if (changeEntry !== null && changeEntry.seq !== publishedSeq) {
+    throw new StoreHttpError(500, "integrity", "published_seq did not match change_log.seq");
+  }
 
   return {
     lost: lostHex,
     insertedCount: winners.length,
+    publishedSeq,
     changeEntry,
     payload: changePayload,
   };

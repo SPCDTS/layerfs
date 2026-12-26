@@ -721,7 +721,8 @@ fn open_cloudflare(
 ) -> StorageResult<OpenedStore> {
     use layerfs_persistence::CloudflareHandles;
     let writer = CloudflareHandles::open_writable(selection, binding, cursor_key)?;
-    let reader_template = writer.derive_read_only()?;
+    let reader_template = Arc::new(writer.derive_read_only()?);
+    let slot_template = reader_template.clone();
     let observations = registry();
     let registry = observations.clone();
     let factory: crate::store::ReaderFactory = Arc::new(move |index| {
@@ -729,6 +730,13 @@ fn open_cloudflare(
         let provider: Weak<dyn Observed> = Arc::downgrade(&opened.storage) as Weak<_>;
         let reader = StoreReader::new(Storage::new(opened.storage)?, Arc::new(opened.history));
         observe(&registry, index, provider, reader)
+    });
+    let slot_spawner: crate::workspace::bind::reader::ReaderSpawner = Arc::new(move || {
+        let opened = slot_template.derive_read_only()?;
+        Ok(StoreReader::new(
+            Storage::new(opened.storage)?,
+            Arc::new(opened.history),
+        ))
     });
     let committer = writer.history.committer();
     let store = Arc::new(
@@ -743,7 +751,8 @@ fn open_cloudflare(
         .with_merge_scratch(writer.storage.merge_scratch())
         .with_committer(committer)
         .with_mount_on_writer()
-        .with_cloudflare(writer.storage.clone()),
+        .with_cloudflare(writer.storage.clone())
+        .with_reader_spawner(slot_spawner),
     );
     Ok(OpenedStore {
         store,

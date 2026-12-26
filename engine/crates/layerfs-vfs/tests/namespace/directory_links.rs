@@ -722,3 +722,135 @@ fn remembered_counts_are_bounded_and_an_evicted_one_is_derived_again() {
     b.overlay.kernel_forget(mount, 100, 1).unwrap();
     b.overlay.revoke_kernel_mount(mount).unwrap();
 }
+
+#[test]
+fn cached_subdirs_stays_accurate_on_overlay_changes_and_refused_lookup() {
+    let b = Bench::over("links-refused-overlay", tree(), 16 * 1024 * 1024);
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let base = b.workspace.base().unwrap();
+    let negative = |child: &str, facts: &VisitFacts| {
+        let visit = b
+            .workspace
+            .kernel_read_visit(
+                resident(&b),
+                mount,
+                1,
+                None,
+                lookup(child),
+                Arc::new(facts.clone()),
+            )
+            .unwrap();
+        let demand = b.demand();
+        let outcome = visit.perform(&b.overlay);
+        assert_eq!(b.demand(), demand, "an owner visit asked the provider");
+        outcome.decision
+    };
+
+    // Cold negative lookup on base root (4 initial subdirs) needs facts.
+    let Some(KernelReadDecision::Needs(needs)) = negative("absent-1", &VisitFacts::default())
+    else {
+        panic!("cold negative lookup must ask for missing facts")
+    };
+    let mut facts = VisitFacts::default();
+    facts.supply(&base, &needs, None).unwrap();
+    let scans_after_cold = b.cache.diagnostics().unwrap().directory_count_scans;
+    assert_eq!(scans_after_cold, 1);
+    let Some(KernelReadDecision::Refused {
+        refusal: Refusal::Missing,
+        directory: Some(dir),
+    }) = negative("absent-1", &facts)
+    else {
+        panic!("supplied negative lookup must return Refused with refused_directory")
+    };
+    assert_eq!(dir.serial, 1);
+    assert_eq!(dir.subdirs, 4);
+    assert_eq!(dir.nlink, b.stat(1).unwrap().namespace_refs);
+
+    // Distinct negative lookup in the same base directory resolves in 1 visit
+    // with zero additional directory_count_scans and intact refused_directory.
+    let demand_before = b.demand();
+    let Some(KernelReadDecision::Refused {
+        refusal: Refusal::Missing,
+        directory: Some(dir2),
+    }) = negative("absent-2", &VisitFacts::default())
+    else {
+        panic!("warm negative lookup must resolve in one resident visit")
+    };
+    assert_eq!(dir2.subdirs, 4);
+    assert_eq!(dir2.nlink, dir.nlink);
+    assert_eq!(b.demand(), demand_before);
+    assert_eq!(
+        b.cache.diagnostics().unwrap().directory_count_scans,
+        scans_after_cold
+    );
+
+    // Local overlay mkdir increments parent subdirs (+1); refused_directory
+    // reflects the overlay row while immutable base still reports 4.
+    let added = made(&b, mkdir(1, "added")).serial;
+    let Some(KernelReadDecision::Refused {
+        refusal: Refusal::Missing,
+        directory: Some(after_mkdir),
+    }) = negative("absent-3", &VisitFacts::default())
+    else {
+        panic!("negative lookup after overlay mkdir must return refused_directory")
+    };
+    assert_eq!(after_mkdir.subdirs, 5);
+    assert_eq!(b.stat(1).unwrap().subdirs, 5);
+    assert_eq!(base.subdirs(base.inode(1).unwrap().value).unwrap(), 4);
+
+    // Local overlay rmdir decrements parent subdirs (-1).
+    let _ = b.applied(rmdir(1, "added"), T2);
+    let Some(KernelReadDecision::Refused {
+        refusal: Refusal::Missing,
+        directory: Some(after_rmdir),
+    }) = negative("absent-4", &VisitFacts::default())
+    else {
+        panic!("negative lookup after overlay rmdir must return refused_directory")
+    };
+    assert_eq!(after_rmdir.subdirs, 4);
+    assert_eq!(b.stat(1).unwrap().subdirs, 4);
+    assert_eq!(
+        b.cache.diagnostics().unwrap().directory_count_scans,
+        scans_after_cold
+    );
+    let _ = added;
+    b.overlay.revoke_kernel_mount(mount).unwrap();
+}
+
+#[test]
+fn resident_directory_entry_keeps_subdirs_after_directory_counts_eviction() {
+    let capacity = DIRECTORY_COUNT_CAPACITY as u64;
+    let b = Bench::over(
+        "links-resident-subdirs",
+        many(capacity + 1),
+        32 * 1024 * 1024,
+    );
+    let base = b.workspace.base().unwrap();
+    let root_value = base.inode(1).unwrap().value;
+    let d0_value = base.inode(100).unwrap().value;
+
+    // Derive root and d00000 so both their canonical objects are resident and
+    // their subdirs counts are attached to the resident entries.
+    assert_eq!(base.subdirs(root_value).unwrap(), capacity + 1);
+    assert_eq!(base.subdirs(d0_value).unwrap(), 2);
+    let base_scans = b.cache.diagnostics().unwrap().directory_count_scans;
+    assert_eq!(base_scans, 2);
+
+    // Evict root and d00000 from DirectoryCounts (LRU capacity = 16,384)
+    // while the 32 MiB canonical cache retains their canonical root objects.
+    for index in 1..=capacity {
+        let value = base.inode(100 + index).unwrap().value;
+        let _ = base.subdirs(value).unwrap();
+    }
+    let after_fill = b.cache.diagnostics().unwrap();
+    assert_eq!(after_fill.directory_counts, DIRECTORY_COUNT_CAPACITY);
+    assert_eq!(after_fill.directory_count_scans, capacity + 2);
+
+    // Resident canonical directory entries still answer subdirs with 0 scans!
+    assert_eq!(base.subdirs(root_value).unwrap(), capacity + 1);
+    assert_eq!(base.subdirs(d0_value).unwrap(), 2);
+    assert_eq!(
+        b.cache.diagnostics().unwrap().directory_count_scans,
+        capacity + 2
+    );
+}

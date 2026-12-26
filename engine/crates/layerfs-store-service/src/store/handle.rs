@@ -254,6 +254,13 @@ impl Store {
         self.cloudflare = Some(cloudflare);
         self
     }
+    pub(crate) fn with_reader_spawner(
+        self,
+        spawner: crate::workspace::bind::reader::ReaderSpawner,
+    ) -> Self {
+        self.readers.set_slot_spawner(spawner);
+        self
+    }
     /// Returns the Cloudflare DO mount lease status, refreshing via one heartbeat if `refresh` is true.
     pub fn cloudflare_lease(
         &self,

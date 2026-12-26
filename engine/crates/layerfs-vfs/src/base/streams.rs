@@ -7,13 +7,14 @@ use std::{
 };
 
 /// Small-file sibling prefetch bounds (#288 A2, disjoint from chunked read-ahead).
-pub(crate) const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 8 * 1024;
+pub(crate) const SIBLING_SMALL_FILE_MAX_BYTES: u64 = 64 * 1024;
 const SIBLING_ENTRY_CHARGE: usize = 192;
 const SIBLING_GROUP_CHARGE: usize = 256;
 pub(crate) const SIBLING_BUDGET_DIVISOR: usize = 16;
 pub(crate) const SIBLING_RAMP_START: usize = 8;
 const SIBLING_RAMP_MID: usize = 32;
 const SIBLING_RAMP_MAX: usize = 128;
+const SIBLING_MISS_TRIGGER: usize = 2;
 pub(crate) const SIBLING_PREFETCH_BYTES: u64 = 1024 * 1024;
 pub(crate) const SIBLING_PREFETCH_MIN_CACHE: usize = 4 * 1024 * 1024;
 
@@ -48,6 +49,8 @@ struct SiblingGroup {
     entries: BTreeMap<Arc<[u8]>, SmallFile>,
     last: Option<Arc<[u8]>>,
     ramp: usize,
+    /// Non-resident reads in this directory since the last prefetch or reset.
+    misses: usize,
     last_use: u64,
     bytes: usize,
 }
@@ -57,6 +60,7 @@ impl SiblingGroup {
             entries: BTreeMap::new(),
             last: None,
             ramp: SIBLING_RAMP_START,
+            misses: 0,
             last_use: epoch,
             bytes: SIBLING_GROUP_CHARGE,
         }
@@ -227,6 +231,7 @@ impl Streams {
         if let Some(group) = self.sibling_groups.get_mut(&dir) {
             if !group.sequential(&name) && group.last.as_ref() != Some(&name) {
                 group.ramp = SIBLING_RAMP_START;
+                group.misses = 0;
             }
             group.last = Some(name);
         }
@@ -234,9 +239,12 @@ impl Streams {
         self.touch_dir(dir);
     }
 
-    /// Plans a bounded batch for a sequential read of a known binding.
-    /// The demanded object is first and each object ID appears once even
-    /// when distinct sibling names share an identical payload.
+    /// Plans a bounded batch for a read of a known binding.
+    /// Triggers on sequential reads, cross-directory carry-over, or after at
+    /// least `SIBLING_MISS_TRIGGER` non-resident reads in the same directory
+    /// regardless of alphabetical order (wrapping to earlier siblings when
+    /// needed). The demanded object is first and each object ID appears once
+    /// even when distinct sibling names share an identical payload.
     pub(crate) fn plan_sibling_batch(
         &mut self,
         binding: Binding,
@@ -267,13 +275,21 @@ impl Streams {
         let inherited = carried_ramp
             .filter(|_| group.entries.first_key_value().map(|(first, _)| first) == Some(&name));
         group.last = Some(name.clone());
+        let wrap = !sequential && inherited.is_none();
         let count = if sequential {
+            group.misses = 0;
             group.ramp
         } else if let Some(ramp) = inherited {
+            group.misses = 0;
             ramp
         } else {
             group.ramp = SIBLING_RAMP_START;
-            return Vec::new();
+            group.misses = group.misses.saturating_add(1);
+            if group.misses < SIBLING_MISS_TRIGGER {
+                return Vec::new();
+            }
+            group.misses = 0;
+            SIBLING_RAMP_START
         };
         group.ramp = if count == SIBLING_RAMP_START {
             SIBLING_RAMP_MID
@@ -284,16 +300,34 @@ impl Streams {
         let mut ids = Vec::with_capacity(count);
         let mut distinct = BTreeSet::new();
         let mut bytes = 0_u64;
-        for (_, entry) in group.entries.range(name..).take(count) {
-            if !ids.is_empty() && is_cached(entry.root) || !distinct.insert(entry.root) {
-                continue;
+        let mut try_push = |entry: &SmallFile| -> bool {
+            if ids.len() >= count {
+                return false;
+            }
+            if (!ids.is_empty() && is_cached(entry.root)) || !distinct.insert(entry.root) {
+                return true;
             }
             let width = entry.length + WHOLE_FILE_CANONICAL_OVERHEAD as u64;
-            if bytes + width > budget {
+            if bytes.saturating_add(width) > budget {
+                return false;
+            }
+            bytes = bytes.saturating_add(width);
+            ids.push(entry.root);
+            true
+        };
+        let mut stopped = false;
+        for (_, entry) in group.entries.range(name.clone()..) {
+            if !try_push(entry) {
+                stopped = true;
                 break;
             }
-            bytes += width;
-            ids.push(entry.root);
+        }
+        if wrap && !stopped {
+            for (_, entry) in group.entries.range(..name) {
+                if !try_push(entry) {
+                    break;
+                }
+            }
         }
         ids
     }

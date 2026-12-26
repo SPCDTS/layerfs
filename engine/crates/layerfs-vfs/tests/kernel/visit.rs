@@ -1084,7 +1084,7 @@ fn a_visit_through_a_read_only_descriptor_is_refused_and_changes_nothing() {
 
 #[test]
 fn a_resident_client_answers_only_from_memory_and_only_small_objects() {
-    const LIMIT: usize = 64 * 1024;
+    const LIMIT: usize = 512 * 1024;
     let f = common::fixture();
     let cache = Arc::new(CanonicalCache::new(CACHE));
     let upstream = CanonicalClient::with_cache(Arc::new(f.store.clone()), None, cache.clone());
@@ -1241,4 +1241,132 @@ fn a_refused_lookup_answers_the_directory_its_job_read() {
         }
     }
     panic!("the missing lookup was not decided in four visits");
+}
+
+#[test]
+fn large_directory_over_64kib_resolves_negative_lookup_in_single_resident_visit() {
+    use layerfs_content::filesystem::{build_filesystem, scope_for_seed, InodeUpdate};
+    use layerfs_content::object::inode_leaf::{InodeMetadata, InodeValue};
+
+    let store = common::Store::default();
+    let scope = scope_for_seed([77; 32]);
+    let dir_meta = common::metadata(
+        &store,
+        layerfs_content::object::inode_leaf::InodeKind::Directory,
+    );
+    let file_meta = common::metadata(
+        &store,
+        layerfs_content::object::inode_leaf::InodeKind::RegularFile,
+    );
+    let payload = common::file(&store, b"x");
+    let inodes = vec![
+        InodeUpdate {
+            serial: 1,
+            value: InodeValue {
+                kind: layerfs_content::object::inode_leaf::InodeKind::Directory,
+                content_root: ObjectId::for_bytes(b"large-root"),
+                metadata_root: InodeMetadata::Root(dir_meta),
+                namespace_ref_count: 0,
+            },
+        },
+        InodeUpdate {
+            serial: 2,
+            value: InodeValue {
+                kind: layerfs_content::object::inode_leaf::InodeKind::RegularFile,
+                content_root: payload,
+                metadata_root: InodeMetadata::Root(file_meta),
+                namespace_ref_count: 0,
+            },
+        },
+    ];
+    // ~420 entries with 180-byte names => > 75 KiB of directory entries (multi-page > 64 KiB).
+    let mut changes = Vec::new();
+    for i in 0..420_u64 {
+        let entry_name = format!("entry-{i:04}-{}", "a".repeat(169));
+        assert_eq!(entry_name.len(), 180);
+        changes.push((name(&entry_name), Some(2)));
+    }
+    let directories = vec![DirectoryUpdate { parent: 1, changes }];
+    let mut sink = store.clone();
+    let mut objects = FilesystemObjects::new(&store, &mut sink);
+    let root = build_filesystem(
+        &mut objects,
+        &FilesystemInput {
+            base: None,
+            scope,
+            root_serial: 1,
+            directories: &directories,
+            inodes: &inodes,
+            new_inodes: &[1, 2],
+            resources: FilesystemResources::default(),
+        },
+        None,
+    )
+    .unwrap()
+    .root;
+    let fixture = common::Fixture {
+        store,
+        scope,
+        root,
+        bytes: Vec::new(),
+    };
+    let b = Bench::over("large-dir-resident-neg", fixture, 16 * 1024 * 1024);
+    let mount = b.overlay.create_kernel_mount(1).unwrap();
+    let base = b.workspace.base().unwrap();
+
+    // Verify canonical object between 64 KiB and 512 KiB is also resident.
+    let big_bytes: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+    let big_id = ObjectId::for_bytes(&big_bytes);
+    b.fixture
+        .store
+        .objects
+        .lock()
+        .unwrap()
+        .insert(big_id, big_bytes.clone());
+    let upstream =
+        CanonicalClient::with_cache(Arc::new(b.fixture.store.clone()), None, b.cache.clone());
+    assert_eq!(upstream.read_canonical(big_id).unwrap(), big_bytes);
+    assert_eq!(resident(&b).read_canonical(big_id).unwrap(), big_bytes);
+
+    // Cold negative lookup populates base directory count & root pages.
+    let mut facts = VisitFacts::default();
+    let missing_a = format!("missing-a-{}", "z".repeat(170));
+    let Seen::Needs(needs) = observe(&b, resident(&b), mount, 1, lookup(1, &missing_a), &facts)
+    else {
+        panic!("cold negative lookup on large dir should need facts")
+    };
+    facts.supply(&base, &needs, None).unwrap();
+    let scans = b.cache.diagnostics().unwrap().directory_count_scans;
+    assert_eq!(scans, 1);
+
+    // Warm distinct negative lookup resolves in a single resident owner visit
+    // with 0 provider demands and 0 additional directory_count_scans.
+    let missing_b = format!("missing-b-{}", "z".repeat(170));
+    let demand_before = b.demand();
+    let visit = b
+        .workspace
+        .kernel_read_visit(
+            resident(&b),
+            mount,
+            1,
+            None,
+            lookup(1, &missing_b),
+            Arc::new(VisitFacts::default()),
+        )
+        .unwrap();
+    let outcome = visit.perform(&b.overlay);
+    assert_eq!(b.demand(), demand_before);
+    assert_eq!(b.cache.diagnostics().unwrap().directory_count_scans, scans);
+    match outcome.decision {
+        Some(KernelReadDecision::Refused {
+            refusal: Refusal::Missing,
+            directory: Some(dir),
+        }) => {
+            assert_eq!(dir.serial, 1);
+            assert_eq!(dir.entries, 420);
+            assert_eq!(dir.subdirs, 0);
+        }
+        other => panic!("expected single-visit Refused with directory, got {other:?}"),
+    }
+    b.overlay.revoke_kernel_mount(mount).unwrap();
 }
